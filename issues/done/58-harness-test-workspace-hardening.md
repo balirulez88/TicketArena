@@ -8,7 +8,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** obsolete
+
+**Closed:** 2026-11-28, as obsolete without being built (user decision): the legacy Ralph harness (`ralph-loop.sh`, `scripts/ralph-*`, the Docker sandbox) is frozen at the `harness-v1` tag and replaced by the devflow plugin; it is not extended or fixed (CLAUDE.md), so this harness work will not be done. Its findings TD-087 to TD-095 stay in the frozen `docs/technical-debt.md` as the harness-v1 record.
 
 - [ ] TD-087: on Linux, where signals are delivered, a scenario in `scripts/ralph-test-workspace.test.mjs` sends `SIGTERM` and `SIGINT` to a child that imports the module and asserts the session was removed by the handler, not by a later run's recovery. Sabotage: deleting the handler turns it red.
 - [ ] TD-088: a Docker scenario in `scripts/sandbox.test.sh` runs the harness suite in the `--tools` stage on the sandbox volume and fails if it exceeds a stated share of the 1800 s limit.

@@ -21,6 +21,7 @@ The harness parses these files, so the format is strict:
 | `done`            | Merged as a green slice; archived in `issues/done/`                                                                   |
 | `blocked`         | The harness rejected it; needs a human (see the local `refs/ralph/rejected/*` ref: never pushed by default, ADR 0021) |
 | `ready-for-human` | Approved, but a human implements it (harness and trust-boundary work); Ralph never selects it                         |
+| `obsolete`        | Closed without being built; archived in `issues/done/` with a `**Closed:**` line giving the reason                    |
 
 ## Lifecycle
 

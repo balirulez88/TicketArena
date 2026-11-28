@@ -8,7 +8,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** obsolete
+
+**Closed:** 2026-11-28, as obsolete without being built (user decision): the legacy Ralph harness (`ralph-loop.sh`, `scripts/ralph-*`, the Docker sandbox) is frozen at the `harness-v1` tag and replaced by the devflow plugin; it is not extended or fixed (CLAUDE.md), so this harness work will not be done. Its findings TD-059 and TD-060 stay in the frozen `docs/technical-debt.md` as the harness-v1 record. One item outlives the harness and is **not** closed with this ticket: the rejected branch `rejected/12-lock-timeout-and-deadlock-retry-20261106-132615` (d456fda) is still on the public remote; removing it remains a maintainer decision (`docs/index.md`, Open decisions).
 
 - [ ] TD-059: the host imports a rejected run's work under `refs/ralph/rejected/<slug>-<run-id>`, outside `refs/heads/`; the batch detects rejections there; `ralph-loop.sh` outside the sandbox keeps `refs/heads/rejected/` (tests for the batch, the importer and a real Docker rejection).
 - [ ] TD-059: `ralph-replay.mjs` (ADR 0018) accepts a candidate under `refs/ralph/rejected/` and still refuses anything outside the quarantine namespaces (tests for both).

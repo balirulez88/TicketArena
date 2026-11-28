@@ -117,6 +117,7 @@ async function sagaRunner(deliveredAt: () => Date, options: { dropFirstAcks?: nu
   const consumer = `booking-saga-late-delivery-case${sequence}`;
   const { counted, metrics } = recordingMetrics();
   let acksToDrop = options.dropFirstAcks ?? 0;
+  const deliveries: { streamSeq: number; deliveryCount: number }[] = [];
   const crashingBus: MessageBus = {
     ensureTopology: () => bus.ensureTopology(),
     publish: (input) => bus.publish(input),
@@ -125,16 +126,19 @@ async function sagaRunner(deliveredAt: () => Date, options: { dropFirstAcks?: nu
       const subscription = await bus.subscribe(spec);
       return {
         fetch: async (fetchOptions) =>
-          (await subscription.fetch(fetchOptions)).map((message) => ({
-            ...message,
-            ack: () => {
-              if (acksToDrop > 0) {
-                acksToDrop -= 1;
-                return;
-              }
-              message.ack();
-            },
-          })),
+          (await subscription.fetch(fetchOptions)).map((message) => {
+            deliveries.push({ streamSeq: message.streamSeq, deliveryCount: message.deliveryCount });
+            return {
+              ...message,
+              ack: () => {
+                if (acksToDrop > 0) {
+                  acksToDrop -= 1;
+                  return;
+                }
+                message.ack();
+              },
+            };
+          }),
       };
     },
   };
@@ -144,7 +148,9 @@ async function sagaRunner(deliveredAt: () => Date, options: { dropFirstAcks?: nu
     service: "booking",
     consumer,
     filterSubject: subject,
-    ackWaitMs: 500,
+    // Long enough that the first handling (a cold connection included) is acked in time: the only
+    // redelivery is then the one a dropped ack causes, which `awaitRedelivery` asserts.
+    ackWaitMs: 3_000,
     handler: createPaymentSagaHandler({
       clock: { now: deliveredAt },
       newId: randomUUID,
@@ -155,7 +161,36 @@ async function sagaRunner(deliveredAt: () => Date, options: { dropFirstAcks?: nu
     await bus.publish({ subject, data: JSON.stringify(envelope), msgId: envelope.id });
     await runner.pollOnce();
   };
-  return { runner, deliver, counted, consumer };
+  /**
+   * Polls until the broker hands the first delivery's message back (its ack was dropped, so it
+   * returns after `ackWaitMs`). Asserts it is the same stream sequence, now delivery 2, so the
+   * assertions after it are about a real redelivery and not a test that never saw one.
+   */
+  const awaitRedelivery = async () => {
+    const [first] = deliveries;
+    if (first === undefined) {
+      throw new Error("nothing was delivered yet");
+    }
+    await expect
+      .poll(
+        async () => {
+          await runner.pollOnce();
+          return deliveries.length;
+        },
+        { timeout: 10_000, interval: 100 },
+      )
+      .toBeGreaterThanOrEqual(2);
+    expect(deliveries.slice(0, 2)).toEqual([
+      { streamSeq: first.streamSeq, deliveryCount: 1 },
+      { streamSeq: first.streamSeq, deliveryCount: 2 },
+    ]);
+    // A very slow machine can outlast ackWait once more (delivery 3); it is still the same
+    // message, and every assertion after this must hold however many times it came back.
+    expect(new Set(deliveries.map((delivery) => delivery.streamSeq))).toEqual(
+      new Set([first.streamSeq]),
+    );
+  };
+  return { runner, deliver, awaitRedelivery, counted, consumer };
 }
 
 function statusOf(orderId: string) {
@@ -200,6 +235,28 @@ describe("on time is capture time, not delivery time", () => {
       expect(saga.counted).toEqual([]);
     },
   );
+
+  it("confirms an on-time capture delivered after grace while the order is still PENDING_PAYMENT because the sweeper has not expired it yet", async () => {
+    const { order, seatId } = await pendingOrder();
+    // Delivered past deadline + grace, but no sweep has run: grace is best-effort (ADR 0006).
+    const deliveredAt = new Date(order.paymentDeadline.getTime() + 2 * SETTLEMENT_GRACE_MS);
+    const saga = await sagaRunner(() => deliveredAt);
+    const payment = paymentSucceeded(order, {
+      capturedAt: new Date(order.paymentDeadline.getTime() - 1_000),
+    });
+    expect(await statusOf(order.id)).toBe("PENDING_PAYMENT");
+
+    await saga.deliver(payment.envelope);
+
+    expect(await statusOf(order.id)).toBe("CONFIRMED");
+    expect((await prisma.seat.findUniqueOrThrow({ where: { id: seatId } })).status).toBe("SOLD");
+    expect(await ledgerOf(order.id)).toEqual([
+      { paymentId: payment.paymentId, disposition: "APPLIED", refundReason: null },
+    ]);
+    expect(await bookingEventsOf(order.id, "payment.refund_requested")).toEqual([]);
+    expect(await bookingEventsOf(order.id, "order.confirmed")).toHaveLength(1);
+    expect(saga.counted).toEqual([]);
+  });
 
   it("AT-18: an on-time capture delivered after grace leaves the order EXPIRED, refunds it once and counts late_delivery_refund once", async () => {
     const { order, seatId, eventId } = await pendingOrder();
@@ -341,8 +398,7 @@ describe("duplicate delivery of the same payment event", () => {
 
     await saga.deliver(payment.envelope);
     // The first ack was lost, so the broker redelivers the same message after ackWait.
-    await new Promise((resolve) => setTimeout(resolve, 700));
-    await saga.runner.pollOnce();
+    await saga.awaitRedelivery();
 
     expect(
       await prisma.processedMessage.findMany({
@@ -373,11 +429,19 @@ describe("duplicate delivery of the same payment event", () => {
     });
 
     await saga.deliver(payment.envelope);
-    await new Promise((resolve) => setTimeout(resolve, 700));
-    await saga.runner.pollOnce();
+    await saga.awaitRedelivery();
 
     expect(await prisma.processedMessage.count({ where: { consumer: saga.consumer } })).toBe(1);
+    expect(await statusOf(order.id)).toBe("EXPIRED");
+    expect(await ledgerOf(order.id)).toEqual([
+      {
+        paymentId: payment.paymentId,
+        disposition: "REFUND_REQUESTED",
+        refundReason: "late_delivery",
+      },
+    ]);
     expect(await bookingEventsOf(order.id, "payment.refund_requested")).toHaveLength(1);
+    expect(await bookingEventsOf(order.id, "order.confirmed")).toEqual([]);
     expect(saga.counted).toEqual([{ metric: "late_delivery_refund", eventId }]);
   });
 });

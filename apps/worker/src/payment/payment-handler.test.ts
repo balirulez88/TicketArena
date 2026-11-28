@@ -572,94 +572,114 @@ describe("mock Payment handler", () => {
     expect(await failedEventsFor(placed.orderId)).toEqual([]);
   });
 
-  it("TD-053: two order.placed for one order that race on separate connections yield one attempt and one payment.succeeded, both acked", async () => {
-    const settlements: Settlement[] = [];
-    const placed = orderPlaced("buyer@example.com");
-    const repeat = { ...placed.envelope, id: randomUUID() };
-    // Each runner gets its own client (pool) and application_name, so the test can see when each
-    // one's transaction is blocked on a lock.
-    const clientNamed = (name: string) => {
-      const url = new URL(database.url);
-      url.searchParams.set("application_name", name);
-      return createPrismaClient({ connectionString: url.toString(), driver: "pg" });
-    };
-    const firstName = `payment_race_first_${sequence}`;
-    const repeatName = `payment_race_repeat_${sequence}`;
-    const firstPrisma = clientNamed(firstName);
-    const repeatPrisma = clientNamed(repeatName);
-    const blockedOnLock = async (...names: string[]) => {
-      const [row] = await prisma.$queryRaw<{ count: bigint }[]>`
+  it.each([
+    { email: "buyer@example.com", attempts: 1 },
+    // +double@ writes attempt 2 only in the transaction whose attempt 1 insert won, so the race
+    // must still yield exactly its two captures, not three or four.
+    { email: "buyer+double@example.com", attempts: 2 },
+  ])(
+    "TD-053: two order.placed (distinct event ids) for one $email order that race on separate connections yield $attempts attempt(s) with distinct payment ids and as many payment.succeeded, both acked",
+    async ({ email, attempts: expectedAttempts }) => {
+      const settlements: Settlement[] = [];
+      const placed = orderPlaced(email);
+      const repeat = { ...placed.envelope, id: randomUUID() };
+      // Each runner gets its own client (pool) and application_name, so the test can see when each
+      // one's transaction is blocked on a lock.
+      const clientNamed = (name: string) => {
+        const url = new URL(database.url);
+        url.searchParams.set("application_name", name);
+        return createPrismaClient({ connectionString: url.toString(), driver: "pg" });
+      };
+      const firstName = `payment_race_first_${sequence}`;
+      const repeatName = `payment_race_repeat_${sequence}`;
+      const firstPrisma = clientNamed(firstName);
+      const repeatPrisma = clientNamed(repeatName);
+      const blockedOnLock = async (...names: string[]) => {
+        const [row] = await prisma.$queryRaw<{ count: bigint }[]>`
         SELECT count(*) AS "count" FROM pg_stat_activity
         WHERE "application_name" = ANY(${names}) AND "wait_event_type" = 'Lock'`;
-      return Number(row?.count ?? 0n);
-    };
-    let release: () => void = () => undefined;
-    const released = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let locked: () => void = () => undefined;
-    const outboxLocked = new Promise<void>((resolve) => {
-      locked = resolve;
-    });
-    try {
-      // Holding back outbox inserts parks the first delivery after its attempt insert, inside its
-      // still-open transaction, so the repeat's attempt insert meets an uncommitted row.
-      const outboxGate = prisma.$transaction(
-        async (tx) => {
-          await tx.$executeRaw`LOCK TABLE payment.outbox_events IN SHARE MODE`;
-          locked();
-          await released;
-        },
-        { timeout: 30_000 },
-      );
-      await outboxLocked;
-      const first = await paymentRunner({
-        runnerPrisma: firstPrisma,
-        runnerBus: observedBus(settlements),
+        return Number(row?.count ?? 0n);
+      };
+      let release: () => void = () => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
       });
-      const second = await paymentRunner({
-        runnerPrisma: repeatPrisma,
-        runnerBus: observedBus(settlements),
+      let locked: () => void = () => undefined;
+      const outboxLocked = new Promise<void>((resolve) => {
+        locked = resolve;
       });
-      await bus.publish({
-        subject: first.subject,
-        data: JSON.stringify(placed.envelope),
-        msgId: placed.envelope.id,
-      });
-      await bus.publish({
-        subject: second.subject,
-        data: JSON.stringify(repeat),
-        msgId: repeat.id,
-      });
+      try {
+        // Holding back outbox inserts parks the first delivery after its attempt insert, inside its
+        // still-open transaction, so the repeat's attempt insert meets an uncommitted row.
+        const outboxGate = prisma.$transaction(
+          async (tx) => {
+            await tx.$executeRaw`LOCK TABLE payment.outbox_events IN SHARE MODE`;
+            locked();
+            await released;
+          },
+          { timeout: 30_000 },
+        );
+        await outboxLocked;
+        const first = await paymentRunner({
+          runnerPrisma: firstPrisma,
+          runnerBus: observedBus(settlements),
+        });
+        const second = await paymentRunner({
+          runnerPrisma: repeatPrisma,
+          runnerBus: observedBus(settlements),
+        });
+        await bus.publish({
+          subject: first.subject,
+          data: JSON.stringify(placed.envelope),
+          msgId: placed.envelope.id,
+        });
+        await bus.publish({
+          subject: second.subject,
+          data: JSON.stringify(repeat),
+          msgId: repeat.id,
+        });
 
-      const firstPoll = first.runner.pollOnce();
-      await expect.poll(() => blockedOnLock(firstName), { timeout: 10_000 }).toBe(1);
-      const repeatPoll = second.runner.pollOnce();
-      // Both transactions are open at once: the repeat waits on the first's uncommitted attempt.
-      await expect.poll(() => blockedOnLock(firstName, repeatName), { timeout: 10_000 }).toBe(2);
-      release();
-      await Promise.all([outboxGate, firstPoll, repeatPoll]);
+        const firstPoll = first.runner.pollOnce();
+        await expect.poll(() => blockedOnLock(firstName), { timeout: 10_000 }).toBe(1);
+        const repeatPoll = second.runner.pollOnce();
+        // Both transactions are open at once: the repeat waits on the first's uncommitted attempt.
+        await expect.poll(() => blockedOnLock(firstName, repeatName), { timeout: 10_000 }).toBe(2);
+        release();
+        await Promise.all([outboxGate, firstPoll, repeatPoll]);
 
-      expect(settlements.map(({ msgId, settled }) => [msgId, settled]).sort()).toEqual(
-        [
-          [placed.envelope.id, "ack"],
-          [repeat.id, "ack"],
-        ].sort(),
-      );
-      expect(
-        await prisma.paymentProcessedMessage.count({
-          where: { messageId: { in: [placed.envelope.id, repeat.id] } },
-        }),
-      ).toBe(2);
-      expect(await prisma.paymentAttempt.count({ where: { orderId: placed.orderId } })).toBe(1);
-      expect(await succeededEventsFor(placed.orderId)).toBe(1);
-      expect(await failedEventsFor(placed.orderId)).toEqual([]);
-    } finally {
-      release();
-      await firstPrisma.$disconnect();
-      await repeatPrisma.$disconnect();
-    }
-  });
+        expect(settlements.map(({ msgId, settled }) => [msgId, settled]).sort()).toEqual(
+          [
+            [placed.envelope.id, "ack"],
+            [repeat.id, "ack"],
+          ].sort(),
+        );
+        expect(
+          await prisma.paymentProcessedMessage.count({
+            where: { messageId: { in: [placed.envelope.id, repeat.id] } },
+          }),
+        ).toBe(2);
+        const attempts = await prisma.paymentAttempt.findMany({
+          where: { orderId: placed.orderId },
+        });
+        expect(attempts).toHaveLength(expectedAttempts);
+        expect(new Set(attempts.map((attempt) => attempt.paymentId)).size).toBe(expectedAttempts);
+        const succeeded = await prisma.paymentOutboxEvent.findMany({
+          where: {
+            eventType: "payment.succeeded",
+            payload: { path: ["orderId"], equals: placed.orderId },
+          },
+        });
+        expect(succeeded.map((event) => event.aggregateId).sort()).toEqual(
+          attempts.map((attempt) => attempt.paymentId).sort(),
+        );
+        expect(await failedEventsFor(placed.orderId)).toEqual([]);
+      } finally {
+        release();
+        await firstPrisma.$disconnect();
+        await repeatPrisma.$disconnect();
+      }
+    },
+  );
 
   it("TD-053: skips the repeat of a failed attempt too, without a second payment.failed", async () => {
     const placed = await deliver("buyer+fail@example.com");

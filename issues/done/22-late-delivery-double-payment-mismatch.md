@@ -22,3 +22,10 @@ Regression coverage (each test seen failing first, or named as already green wit
 - [ ] A late successful payment: a `payment.succeeded` captured on time but delivered after the order expired leaves the order `EXPIRED`, requests exactly one refund for that payment and increments `late_delivery_refund` once; captured on time and delivered within grace confirms the order.
 - [ ] Two distinct successful payments for the same order (two payment ids): exactly one is `APPLIED` and confirms the order, the other is refunded exactly once, whichever is delivered first.
 - [ ] Duplicate delivery of the same payment event (same payment id and event id, redelivered by the broker): the order is confirmed once, no refund is requested, no counter increments twice and no second outbox event is emitted.
+
+## Review fix (PR #22): tighter regression tests
+
+- Both broker redelivery tests (`apps/worker/src/late-delivery-double-payment-flow.test.ts`, "duplicate delivery of the same payment event") now assert that the same stream sequence came back with `deliveryCount` 2 before asserting confirmation, refunds, metrics and outbox events. The saga runner's `ackWaitMs` is 3 s, so the only redelivery is the one the dropped ack causes: with no ack dropped both tests fail.
+- `apps/worker/src/payment/payment-handler.test.ts`: the TD-053 race test is parametrized over `buyer+double@`. Two `order.placed` with distinct event ids for one order, racing on separate connections, yield exactly two attempts, two distinct payment ids and two `payment.succeeded`.
+- `apps/worker/src/late-delivery-double-payment-flow.test.ts`: "confirms an on-time capture delivered after grace while the order is still PENDING_PAYMENT because the sweeper has not expired it yet".
+- The four ticket 22 assumptions are answered in `.devflow/questions.md`.

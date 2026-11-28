@@ -1066,3 +1066,51 @@ Does an on-time capture delivered after deadline+grace but before the sweeper ra
 Assumed: Yes, per ADR 0006; documented as part of the best-effort grace, no code change
 
 Answer: Decided (2026-11-28, PR #22 review): Yes: an on-time capture delivered after deadline + grace still confirms while the order is PENDING_PAYMENT and the sweeper has not expired it (ADR 0006, best-effort grace). Proven by a flow test.
+
+## 2026-11-28 21:23 ticket 39
+
+Which NATS sync_interval is the durability-cost baseline?
+
+Assumed: The nats-server default (2 min), mounted from a separate config; the repo's own setting is always and nats.conf is never edited
+
+Answer: (open)
+
+## 2026-11-28 21:23 ticket 39
+
+How is the queue storm set up?
+
+Assumed: The worker runs with MAX_ACTIVE=10000 so admitRate is the only limit; admitted buyers keep polling so their admissions stay readable in Redis
+
+Answer: (open)
+
+## 2026-11-28 21:23 ticket 39
+
+How do hot-seat buyers get admitted?
+
+Assumed: The event's queue is closed so buyers are admitted at once through the real flow; for 40 s winners release and race again, then check out, to give the relay enough traffic
+
+Answer: (open)
+
+## 2026-11-28 21:23 ticket 39
+
+How is relay publish latency measured?
+
+Assumed: From the gap between consecutive publishedAt stamps within one relay tick (one PubAck plus one UPDATE), with no production code change
+
+Answer: (open)
+
+## 2026-11-28 21:23 ticket 39
+
+Which reading of 'admissions never exceed admitRate' is the criterion?
+
+Assumed: The strict 1 s sliding window; the token-bucket bound (ADR 0008) is recorded too. The storm is recorded FAILED either way at 5k VUs
+
+Answer: (open)
+
+## 2026-11-28 21:23 ticket 39
+
+May the disposable local load stack use fixed throwaway secrets?
+
+Assumed: Yes, local only, never deployed
+
+Answer: (open)

@@ -4,7 +4,9 @@
 
 **Blocked by:** 31, 54, 55, 56, 57 (ticket 12 was split into 54–57; every part must be done)
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-11-28 on devflow/run-202611282016 (run 202611282016)
 
 **Tooling:** the user approved (2026-11-28) pulling and running the official `grafana/k6` Docker image (pulled: `grafana/k6:2.4.0`, k6 v2.4.0; pin that tag); k6 runs from that image against the local TicketArena stack (Docker Compose), not from a host install.
 

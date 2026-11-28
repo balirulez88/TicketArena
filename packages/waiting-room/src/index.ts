@@ -25,6 +25,8 @@ export type {
   ReapRequest,
   SlotAdmission,
 } from "./ports";
+// The key layout, for read-only tooling (the load-test report) that must not duplicate it.
+export { queueKeys } from "./queue-scripts";
 export {
   ADMISSION_TTL_MS,
   createQueueService,

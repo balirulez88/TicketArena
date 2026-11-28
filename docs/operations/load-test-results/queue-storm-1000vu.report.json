@@ -1,0 +1,12 @@
+{
+  "admitRate": 10,
+  "admissions": 1000,
+  "ticks": 101,
+  "maxPerTick": 10,
+  "maxInAnySecond": 19,
+  "meanPerSecond": 9.859113271352374,
+  "withinAdmitRate": false,
+  "minTickGapMs": 997,
+  "maxBucketExcess": 0,
+  "withinTokenBucket": true
+}

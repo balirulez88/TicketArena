@@ -1,0 +1,5 @@
+4258	error | tRPC procedure failed | SEAT_UNAVAILABLE: <id>: SEAT_UNAVAILABLE: <id>
+182	error | tRPC procedure failed | BOOKING_BUSY: the booking system is saturated, retry shortly: BOOKING_BUSY: the booking system is saturated, retry shortly: timeout exceeded when trying to connect
+49	error | tRPC procedure failed | timeout exceeded when trying to connect: timeout exceeded when trying to connect
+36	error | tRPC procedure failed | BOOKING_BUSY: the booking system is saturated, retry shortly: BOOKING_BUSY: the booking system is saturated, retry shortly: Transaction API error: Unable to start a transaction in the given time.
+2	error | tRPC procedure failed | Transaction API error: Unable to start a transaction in the given time.: Transaction API error: Unable to start a transaction in the given time.

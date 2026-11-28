@@ -6,7 +6,7 @@
 
 **Status:** ready-for-agent
 
-**Tooling:** the user approved (2026-11-28) pulling and running the official `grafana/k6` Docker image; k6 runs from that image against the local TicketArena stack (Docker Compose), not from a host install.
+**Tooling:** the user approved (2026-11-28) pulling and running the official `grafana/k6` Docker image (pulled: `grafana/k6:2.4.0`, k6 v2.4.0; pin that tag); k6 runs from that image against the local TicketArena stack (Docker Compose), not from a host install.
 
 - [ ] Queue storm: 5k virtual users join one event → admissions never exceed `admitRate`, no 5xx, refresh keeps the position.
 - [ ] Hot seat: 500 virtual users on 10 seats → zero oversell in the database; report the `SEAT_UNAVAILABLE`/`BOOKING_BUSY` split, throughput and p95/p99.

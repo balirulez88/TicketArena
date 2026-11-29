@@ -37,6 +37,15 @@ describe("parseLoadTestCommand", () => {
     });
   });
 
+  it("parses the verdict with its scenario and k6's exit status, needing no store", () => {
+    expect(
+      parseLoadTestCommand(["verdict", "--scenario", "hot-seat", "--k6-status", "99"], {}),
+    ).toEqual({ kind: "verdict", scenario: "hot-seat", k6Status: 99 });
+    expect(() =>
+      parseLoadTestCommand(["verdict", "--scenario", "storm", "--k6-status", "256"], {}),
+    ).toThrow(/scenario[\s\S]*k6-status/);
+  });
+
   it("names every offending field", () => {
     expect(() =>
       parseLoadTestCommand(["storm-report", "--event", "nope", "--admit-rate", "0"], {}),

@@ -11,11 +11,28 @@ import {
   readRelayRows,
   relayReport,
 } from "./load-test/report.js";
+import { loadTestVerdict } from "./load-test/verdict.js";
 
 // Entry point for `pnpm --filter @ticketarena/worker loadtest <command>`, run inside the load-test
 // Compose stack (infra/load, docs/operations/load-tests.md). Every command prints one JSON object.
+async function readStdinJson(): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.from(chunk));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
 async function main(): Promise<unknown> {
   const command = parseLoadTestCommand(process.argv.slice(2), process.env);
+  if (command.kind === "verdict") {
+    // Run on the host by infra/load/run.sh, whose exit status this decides.
+    const verdict = loadTestVerdict(command.scenario, command.k6Status, await readStdinJson());
+    if (!verdict.passed) {
+      process.exitCode = 1;
+    }
+    return verdict;
+  }
   if (command.kind === "storm-report") {
     const redis = createClient({ url: command.redisUrl });
     await redis.connect();

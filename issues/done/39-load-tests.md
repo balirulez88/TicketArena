@@ -15,3 +15,10 @@
 - [ ] Durability cost: run the hot-seat scenario with NATS `sync_interval` at the default and at `always`, and record relay publish p50/p99 and throughput.
 - [ ] Runs locally against Docker Compose; commands and results are recorded in the docs.
 - [ ] The recorded results state, per scenario, the load applied (virtual users, duration, requests), latency (p50/p95/p99), error rates by kind, and which criterion above passed or failed with its measured value; a failed criterion is recorded as failed, not hidden.
+
+**Review fixes (2026-11-29, PR #23):**
+- `infra/load/run.sh` exits non-zero on a failed run: k6 failed, `withinAdmitRate` false, or `oversell.oversold` true (`loadtest verdict`). The artifacts are still written. The cleanup is registered before `up`. Every run writes its own `<scenario>-<UTC time>` files.
+- The hot-seat script has no 5xx threshold. 5xx are recorded, and zero oversell in the final database state is the criterion. Failed releases are counted as possible stranded holds.
+- Proven by `verdict.test.ts` and `run-script.test.ts`.
+- The six run questions were decided in `.devflow/questions.md`.
+- Reaching the 5,000-VU storm target is ticket 71.

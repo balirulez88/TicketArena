@@ -137,7 +137,8 @@ services:
       BASE_URL: http://web:3000
     volumes:
       - ./k6:/scripts:ro
-      - ../../docs/operations/load-test-results:/results
+      # run.sh writes the other artifacts to the same place (LOAD_TEST_RESULTS, absolute).
+      - ${LOAD_TEST_RESULTS:-../../docs/operations/load-test-results}:/results
 
 volumes:
   postgres-data:

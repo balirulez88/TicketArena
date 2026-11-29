@@ -41,12 +41,27 @@ infra/load/run.sh hot-seat default        # NATS sync_interval at the nats-serve
 ```
 
 Overrides: `VUS`, `RAMP`, `HOLD` (storm), `DURATION`, `CHURN_SECONDS` (hot seat),
-`ADMIT_RATE_PER_SECOND`, `MAX_ACTIVE`. Each run writes to
-[`load-test-results/`](load-test-results/): `<name>.k6.json` (k6's metrics), `<name>.report.json`
-(the stores' verdict), `<name>.fixture.json`, `<name>.nats.txt`, `<name>.stats.txt` (`docker stats`
-half-way) and, from the hot-seat reruns on, `<name>.log-summary.txt` (web and worker warnings and
-errors counted by cause, `infra/load/log-summary.mjs`). Error kinds missing from a `k6.json` were
-never counted (0).
+`ADMIT_RATE_PER_SECOND`, `MAX_ACTIVE`, and `LOAD_TEST_RESULTS` (an absolute path) for where the
+results go. Each run writes to [`load-test-results/`](load-test-results/) under its own name,
+`<scenario>-<UTC time>` (a suffix when two start in the same second), so a rerun never overwrites a
+recorded baseline: `<name>.k6.json` (k6's metrics), `<name>.report.json` (what the stores say),
+`<name>.verdict.json` (pass or fail per criterion), `<name>.fixture.json`, `<name>.nats.txt`,
+`<name>.stats.txt` (`docker stats` half-way) and `<name>.log-summary.txt` (web and worker
+warnings and errors counted by cause, `infra/load/log-summary.mjs`). Error kinds missing from a
+`k6.json` were never counted (0).
+
+**Exit status.** `run.sh` exits 0 only when every criterion of the scenario passed. It exits 1
+when k6 failed (99: a threshold failed; any other status: the run did not complete) or a store
+criterion failed (storm: `withinAdmitRate` false; hot seat: `oversell.oversold` true), 2 on a
+usage error, and non-zero when any other step fails. `loadtest verdict` decides it on the host
+from k6's status and the report (`apps/worker/src/load-test/verdict.ts`); the artifacts are written
+first, and the stack is removed in every case, a failed start included (the cleanup is registered
+before `up`). `run-script.test.ts` runs the real script with `docker` and `sleep` stubbed and
+proves both paths.
+
+The results recorded below (2026-11-28) predate the verdict and the per-run names: their files
+are named without a time, and the hot-seat k6 summaries call the possible stranded holds
+`release_failures`.
 
 ## Scenarios and how each is judged
 
@@ -73,9 +88,16 @@ tries again. For the first 40 s (`CHURN_SECONDS`) a winner releases the hold at 
 every seat contended and gives the relay traffic. After that a winner places an order (the mock
 payment confirms it) and stops.
 
-- _Zero oversell_: `loadtest hot-seat-report` checks Postgres after the saga settled. No seat may
-  be on two live orders (`PENDING_PAYMENT`/`CONFIRMED`), and every `SOLD` seat must be on exactly
-  one `CONFIRMED` order.
+- _Zero oversell_ (the only correctness criterion): `loadtest hot-seat-report` reads one snapshot
+  of Postgres after the saga settled. It establishes that, in the final state, no seat is on two
+  live orders (`PENDING_PAYMENT`/`CONFIRMED`) and every `SOLD` seat is on exactly one
+  `CONFIRMED` order. It does not detect two holds that overlapped on one seat during the run and
+  were gone (released or expired) by the end: holds are not on orders, and the snapshot sees only
+  what is left.
+- _5xx_: recorded by tRPC code, not judged. The hot-seat script has no k6 threshold.
+- _Possible stranded holds_: a failed release (`possible_stranded_holds`) leaves its seat held
+  until the hold expires, because the script never retries it. Counted on its own, so the refusal
+  split can be read against the seats churn could no longer offer.
 - _Split, throughput, p95/p99_: k6 counts each hold by its domain code (`SEAT_UNAVAILABLE`,
   `BOOKING_BUSY`, `LIMIT_EXCEEDED`, other) and times it.
 
@@ -152,7 +174,8 @@ runner kept log summaries; its k6 metrics and report are kept as the `-run1` fil
 | `BOOKING_BUSY`                           | 182 (3.0 %)                                                       | 218 (4.8 %)             | 760 (15.4 %)           | 733 (15.3 %)           |
 | `LIMIT_EXCEEDED` / other refusals        | 0 / 0                                                             | 0 / 0                   | 0 / 0                  | 0 / 0                  |
 | 5xx (all `INTERNAL_SERVER_ERROR`)        | 2 (0.03 %)                                                        | 51 (0.9 %)              | 83 (1.4 %)             | 49 (0.8 %)             |
-| Releases ok / failed (500)               | 64 / 2                                                            | 47 / 7                  | 31 / 10                | 53 / 8                 |
+| Releases ok                              | 64                                                                | 47                      | 31                     | 53                     |
+| Possible stranded holds (failed release) | 2                                                                 | 7                       | 10                     | 8                      |
 | Orders placed → seats sold               | 8 → 8                                                             | 3 → 3                   | 0 → 0                  | 2 → 2                  |
 | Buyers not admitted (join/status failed) | 0                                                                 | 44                      | 73                     | 41                     |
 | **Oversell check**                       | **none** (8 sold, 8 confirmed orders, 0 seats on two live orders) | **none** (3 / 3 / 0)    | **none** (0 / 0 / 0)   | **none** (2 / 2 / 0)   |
@@ -204,13 +227,18 @@ What it shows:
 
 ### Criteria
 
-| Criterion                                                                                    | Result                | Measured                                                                                                                                                                                                                                                                                                                                                                    |
-| -------------------------------------------------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Queue storm: 5k VUs, admissions never exceed `admitRate`, no 5xx, refresh keeps the position | **FAILED**            | At 5,000 VUs: 15,716 5xx (32.4 %) and 15,165 transport errors (31.2 %); 19 admissions in one second against `admitRate` 10 (per tick ≤ 10; bucket bound held, excess 0). Refresh kept the position: 0 regressions in 2,931 checks. Scaled to 500 VUs (the largest tested load one web process served without errors) all three hold: 0 5xx, 0 regressions, ≤ 10 per second. |
-| Hot seat: zero oversell; split, throughput, p95/p99 reported                                 | **PASSED**            | 0 oversold seats in 4 runs. `always` run 2: 4,533 holds at 72.6/s, p95 6,538 ms, p99 8,504 ms; `SEAT_UNAVAILABLE` 93.9 %, `BOOKING_BUSY` 4.8 %, won 1.3 %. Not part of the criterion, but recorded: 0.03–1.4 % of all requests were 500s (pool timeouts).                                                                                                                   |
-| Durability cost: hot seat at default and `always`, relay publish p50/p99 and throughput      | **PASSED** (recorded) | Publish step p50 / p99: `always` 10–13 / 39–45 ms, default 4 / 35–38 ms; throughput 2.1–3.0 rows/s, load-bound in every run.                                                                                                                                                                                                                                                |
-| Runs locally against Docker Compose; commands and results in the docs                        | **PASSED**            | `infra/load/compose.yaml`, `infra/load/run.sh`, this page and `load-test-results/`.                                                                                                                                                                                                                                                                                         |
-| Results state load, latency, error rates by kind, and PASS/FAIL per criterion                | **PASSED**            | The tables above.                                                                                                                                                                                                                                                                                                                                                           |
+| Criterion                                                                                    | Result                | Measured                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------------------------------------------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Queue storm: 5k VUs, admissions never exceed `admitRate`, no 5xx, refresh keeps the position | **FAILED**            | At 5,000 VUs: 15,716 5xx (32.4 %) and 15,165 transport errors (31.2 %); 19 admissions in one second against `admitRate` 10 (per tick ≤ 10; bucket bound held, excess 0). Refresh kept the position: 0 regressions in 2,931 checks. Scaled to 500 VUs (the largest tested load one web process served without errors) all three hold: 0 5xx, 0 regressions, ≤ 10 per second. The admission readings cover the 1,958 admissions still live in Redis at the end, not the whole run. |
+| Hot seat: zero oversell; split, throughput, p95/p99 reported                                 | **PASSED**            | 0 oversold seats in 4 runs, in the final database snapshot (transient overlapping holds are not detected). `always` run 2: 4,533 holds at 72.6/s, p95 6,538 ms, p99 8,504 ms; `SEAT_UNAVAILABLE` 93.9 %, `BOOKING_BUSY` 4.8 %, won 1.3 %. Not part of the criterion, but recorded: 0.03–1.4 % of all requests were 500s (pool timeouts), and 2–10 failed releases per run were possible stranded holds.                                                                          |
+| Durability cost: hot seat at default and `always`, relay publish p50/p99 and throughput      | **PASSED** (recorded) | Publish step p50 / p99: `always` 10–13 / 39–45 ms, default 4 / 35–38 ms; throughput 2.1–3.0 rows/s, load-bound in every run.                                                                                                                                                                                                                                                                                                                                                     |
+| Runs locally against Docker Compose; commands and results in the docs                        | **PASSED**            | `infra/load/compose.yaml`, `infra/load/run.sh`, this page and `load-test-results/`.                                                                                                                                                                                                                                                                                                                                                                                              |
+| Results state load, latency, error rates by kind, and PASS/FAIL per criterion                | **PASSED**            | The tables above.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+
+The 5,000-VU storm stays **FAILED**. These results are a baseline for this single-web-process
+local setup, not a capacity claim. Reaching the 5,000-VU target, with the 5xx and transport
+errors explained and the admission limit checked against every admission of the run, is
+[ticket 71](../../issues/71-queue-storm-5k-target.md).
 
 ## Known limits of these runs
 
@@ -220,4 +248,8 @@ What it shows:
   generate enough holds and outbox rows to measure, so outcomes depend on when winners release.
 - The admission check reads live admissions only. A buyer reaped during the run (its polls kept
   failing for 90 s, the likely source of the `NOT_QUEUED` answers under overload) drops out of
-  the admitted set, so the storm report can undercount admissions, never overcount them.
+  the admitted set, so the storm report can undercount admissions, never overcount them. A
+  storm pass is therefore a pass for the admissions still live at the end; a pass for the whole
+  run needs the full admission history (ticket 71).
+- The hot-seat oversell check is one snapshot of the final database state. It cannot see two
+  holds that overlapped on one seat and were gone by the end.

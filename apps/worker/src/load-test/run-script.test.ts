@@ -1,0 +1,197 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+// Proves infra/load/run.sh's exit status (ticket 39, PR #23 review): the real script runs with
+// `docker` and `sleep` replaced on PATH, so k6's exit status and the stores' report are whatever
+// a case sets, and the real `loadtest verdict` judges them. No Docker is needed.
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+const runScript = path.join(repoRoot, "infra/load/run.sh");
+
+/** Git Bash on Windows (the `bash` on PATH there is WSL's); any bash elsewhere. */
+function bashPath(): string {
+  if (process.platform !== "win32") {
+    return "bash";
+  }
+  const gitCore = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
+  return path.resolve(gitCore, "../../../bin/bash.exe");
+}
+
+// Answers the compose subcommands run.sh uses; every call is logged so a case can see the order.
+const DOCKER_STUB = `#!/usr/bin/env bash
+echo "$*" >>"$STUB_DIR/calls.log"
+[ "$1" = "stats" ] && { echo "stats"; exit 0; }
+shift 3 # compose -f <file>
+case "$1" in
+  up) exit "\${STUB_UP_STATUS:-0}" ;;
+  down) exit 0 ;;
+  exec) echo '"sync_always": true' ;;
+  logs) exit 0 ;;
+  run)
+    case " $* " in
+      *" loadtest fixture "*) cat "$STUB_DIR/fixture.json" ;;
+      *" loadtest "*) cat "$STUB_DIR/report.json" ;;
+      *" k6 run "*) exit "\${STUB_K6_STATUS:-0}" ;;
+    esac ;;
+esac
+`;
+
+const FIXTURE = {
+  stormEventId: "0b9f4f0e-8c43-4c43-9a8e-3f1f4b8f8f01",
+  hotSeatEventId: "0b9f4f0e-8c43-4c43-9a8e-3f1f4b8f8f02",
+  hotSeatSeatIds: ["seat-1", "seat-2"],
+};
+
+const stormReport = (maxInAnySecond: number) => ({
+  admitRate: 10,
+  admissions: 500,
+  ticks: 50,
+  maxPerTick: 10,
+  maxInAnySecond,
+  meanPerSecond: 9.9,
+  withinAdmitRate: maxInAnySecond <= 10,
+  minTickGapMs: 1_000,
+  maxBucketExcess: 0,
+  withinTokenBucket: true,
+});
+
+const hotSeatReport = (oversold: boolean) => ({
+  oversell: {
+    seats: 10,
+    soldSeats: 2,
+    confirmedOrders: 2,
+    seatsInSeveralLiveOrders: oversold ? ["seat-1"] : [],
+    soldSeatsWithoutOneConfirmedOrder: [],
+    oversold,
+  },
+  relay: {},
+});
+
+let stubDir: string;
+let resultsDir: string;
+
+beforeEach(() => {
+  stubDir = mkdtempSync(path.join(tmpdir(), "load-run-stub-"));
+  resultsDir = mkdtempSync(path.join(tmpdir(), "load-run-results-"));
+  for (const [name, body] of [
+    ["docker", DOCKER_STUB],
+    ["sleep", "#!/usr/bin/env bash\nexit 0\n"],
+  ] as const) {
+    writeFileSync(path.join(stubDir, name), body, { mode: 0o755 });
+    chmodSync(path.join(stubDir, name), 0o755);
+  }
+  writeFileSync(path.join(stubDir, "fixture.json"), JSON.stringify(FIXTURE));
+});
+
+afterEach(() => {
+  rmSync(stubDir, { recursive: true, force: true });
+  rmSync(resultsDir, { recursive: true, force: true });
+});
+
+/** Bash reads a backslash in a path as an escape (in globs too), so hand it forward slashes. */
+const forBash = (file: string) => file.replaceAll("\\", "/");
+
+// The stubs go first on PATH from inside bash: Git Bash's launcher puts its own /usr/bin (with a
+// real `sleep`) in front of whatever PATH it was given. cygpath exists only there.
+const WITH_STUBS_FIRST = [
+  "-c",
+  'stubs="$1"; shift; if command -v cygpath >/dev/null; then stubs="$(cygpath -u "$stubs")"; fi; PATH="$stubs:$PATH" exec bash "$@"',
+  "with-stubs",
+];
+
+interface Run {
+  readonly status: number | null;
+  readonly stderr: string;
+  readonly calls: string[];
+  readonly files: string[];
+}
+
+function run(args: string[], report: unknown, env: Record<string, string> = {}): Run {
+  writeFileSync(path.join(stubDir, "report.json"), JSON.stringify(report));
+  const result = spawnSync(bashPath(), [...WITH_STUBS_FIRST, stubDir, runScript, ...args], {
+    encoding: "utf8",
+    // A real `sleep` or `docker` reached by mistake would hang the case, not pass it.
+    timeout: 30_000,
+    env: {
+      ...process.env,
+      ...env,
+      STUB_DIR: forBash(stubDir),
+      LOAD_TEST_RESULTS: forBash(resultsDir),
+    },
+  });
+  const log = path.join(stubDir, "calls.log");
+  const calls = readFileSync(log, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => line.replace(/^compose -f \S+ /, ""));
+  return { status: result.status, stderr: result.stderr, calls, files: readdirSync(resultsDir) };
+}
+
+function verdictOf(files: string[]): unknown {
+  const file = files.find((name) => name.endsWith(".verdict.json"));
+  return file === undefined
+    ? undefined
+    : JSON.parse(readFileSync(path.join(resultsDir, file), "utf8"));
+}
+
+describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
+  it("exits 0 when k6 passed and the storm's admissions stayed within admitRate", () => {
+    const result = run(["queue-storm"], stormReport(10));
+    expect(result.status, result.stderr).toBe(0);
+    expect(verdictOf(result.files)).toEqual({
+      scenario: "queue-storm",
+      passed: true,
+      failures: [],
+    });
+  });
+
+  it("exits 1 on a failed k6 threshold, still writing every artifact and removing the stack", () => {
+    const result = run(["queue-storm"], stormReport(10), { STUB_K6_STATUS: "99" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/load test FAILED: queue-storm/);
+    const suffixes = result.files.map((name) => name.slice(name.indexOf(".")));
+    expect(suffixes.sort()).toEqual([
+      ".fixture.json",
+      ".log-summary.txt",
+      ".nats.txt",
+      ".report.json",
+      ".stats.txt",
+      ".verdict.json",
+    ]);
+    expect(result.calls.at(-1)).toMatch(/^down --volumes/);
+  });
+
+  it("exits 1 when the storm admitted more in one second than admitRate, though k6 passed", () => {
+    const result = run(["queue-storm"], stormReport(19));
+    expect(result.status).toBe(1);
+    expect(verdictOf(result.files)).toMatchObject({ passed: false });
+  });
+
+  it("exits 0 for a hot seat without oversell, and 1 for one whose database shows oversell", () => {
+    expect(run(["hot-seat", "always"], hotSeatReport(false)).status).toBe(0);
+    const oversold = run(["hot-seat", "default"], hotSeatReport(true));
+    expect(oversold.status).toBe(1);
+    expect(verdictOf(oversold.files.filter((name) => name.includes("sync-default")))).toMatchObject(
+      {
+        passed: false,
+        failures: [expect.stringMatching(/^oversell: 1 seats on several live orders/)],
+      },
+    );
+  });
+
+  it("removes a stack whose start failed", () => {
+    const result = run(["hot-seat"], hotSeatReport(false), { STUB_UP_STATUS: "1" });
+    expect(result.status).not.toBe(0);
+    expect(result.calls.map((call) => call.split(" ")[0])).toEqual(["down", "up", "down"]);
+  });
+
+  it("never overwrites an earlier run's results", () => {
+    run(["hot-seat"], hotSeatReport(false));
+    const second = run(["hot-seat"], hotSeatReport(false));
+    expect(second.files.filter((name) => name.endsWith(".verdict.json"))).toHaveLength(2);
+  });
+});

@@ -29,7 +29,8 @@ export const options = {
     hotSeat: { executor: "constant-vus", vus: VUS, duration: DURATION, gracefulStop: "10s" },
   },
   summaryTrendStats: SUMMARY_TREND_STATS,
-  thresholds: { http_5xx: ["count==0"] },
+  // No thresholds: the hot seat is judged on zero oversell in the final database state
+  // (`loadtest verdict`); its 5xx are recorded, not judged (ticket 39).
 };
 
 const errors = errorCounters();
@@ -46,7 +47,11 @@ const outcomes = {
   other: new Counter("hold_other_refusal"),
 };
 const releases = new Counter("releases");
-const releaseFailures = new Counter("release_failures");
+// A release that failed leaves its seat held until the hold expires (the script never retries
+// it), so every failed release is a possible stranded hold: counted on its own so the refusal
+// split can be read against the seats that churn could no longer offer. Runs before 2026-11-29
+// named this counter `release_failures`.
+const releaseFailures = new Counter("possible_stranded_holds");
 const orders = new Counter("orders_placed");
 const orderFailures = new Counter("order_failures");
 const notAdmitted = new Counter("not_admitted");

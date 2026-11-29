@@ -75,7 +75,8 @@ below shows what is built.
   admitting 19 in one second while the token bucket held), and passed scaled to 500 VUs; the hot
   seat oversold nothing in four runs (pool-bound at about 4 s per hold; pool timeouts outside the
   booking runner surface as 500s); `sync_interval: always` adds about 6 to 9 ms to the relay's
-  median publish step.
+  median publish step. `run.sh` exits non-zero when a criterion fails (`loadtest verdict`);
+  reaching the 5,000-VU target is ticket 71.
 - Admin: `/admin/login` checks `ADMIN_PASSWORD` and sets a signed `ta_admin` cookie (8 h); every
   attempt first takes the global admin limit (1 per 10 s, fails closed), and `/api/admin/logout`
   clears the cookie (a copied cookie stays valid until it expires). `proxy.ts` guards `/admin` and `adminProcedure` guards admin procedures (`UNAUTHORIZED`).

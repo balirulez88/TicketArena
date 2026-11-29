@@ -5,6 +5,7 @@ const USAGE = [
   "Usage: loadtest fixture --run <id>",
   "       loadtest storm-report --event <event id> --admit-rate <per second>",
   "       loadtest hot-seat-report --event <event id> --since <ISO time>",
+  "       loadtest verdict --scenario <queue-storm|hot-seat> --k6-status <exit status> < report.json",
 ].join("\n");
 
 const databaseUrl = z.url({ protocol: /^postgres(ql)?$/ });
@@ -21,6 +22,10 @@ const schemas = {
     event: z.uuid(),
     since: z.iso.datetime({ offset: true }),
   }),
+  verdict: z.object({
+    scenario: z.enum(["queue-storm", "hot-seat"]),
+    "k6-status": z.coerce.number().int().min(0).max(255),
+  }),
 } as const;
 
 export type LoadTestCommand =
@@ -36,6 +41,11 @@ export type LoadTestCommand =
       readonly databaseUrl: string;
       readonly eventId: string;
       readonly since: Date;
+    }
+  | {
+      readonly kind: "verdict";
+      readonly scenario: "queue-storm" | "hot-seat";
+      readonly k6Status: number;
     };
 
 function validated<T extends z.ZodType>(schema: T, input: Record<string, unknown>): z.output<T> {
@@ -61,6 +71,8 @@ export function parseLoadTestCommand(
       event: { type: "string" },
       "admit-rate": { type: "string" },
       since: { type: "string" },
+      scenario: { type: "string" },
+      "k6-status": { type: "string" },
     },
     allowPositionals: true,
     strict: true,
@@ -88,6 +100,10 @@ export function parseLoadTestCommand(
         eventId: parsed.event,
         since: new Date(parsed.since),
       };
+    }
+    case "verdict": {
+      const parsed = validated(schemas["verdict"], input);
+      return { kind: "verdict", scenario: parsed.scenario, k6Status: parsed["k6-status"] };
     }
     default:
       throw new Error(USAGE);

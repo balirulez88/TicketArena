@@ -1,0 +1,145 @@
+# The load-test stack (ticket 39, docs/operations/load-tests.md): the whole system under Docker
+# Compose, plus k6, outside the quality gate (ADR 0010) and locally only (ADR 0013).
+#
+# A separate project (`ticketarena-load`) with its own volumes and no host ports, so it never
+# touches the `pnpm infra:up` services, their data or their ports; the infrastructure services
+# extend docker-compose.yml so the versions and health checks stay one definition.
+#
+#   docker compose -f infra/load/compose.yaml up --detach --wait --build
+#   docker compose -f infra/load/compose.yaml run --rm loadtest fixture --run <id>
+#   docker compose -f infra/load/compose.yaml run --rm k6 run /scripts/queue-storm.js ...
+#   docker compose -f infra/load/compose.yaml down --volumes
+#
+# infra/load/run.sh drives a whole scenario. Configuration, all optional:
+#   NATS_CONF              NATS config, relative to this file (default ../nats/nats.conf, the
+#                          `sync_interval: always` one; ./nats-sync-default.conf for the default)
+#   ADMIT_RATE_PER_SECOND  worker admission rate (default 10)
+#   MAX_ACTIVE             worker cap on active shoppers per event (default 100)
+name: ticketarena-load
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://ticketarena:ticketarena@postgres:5432/ticketarena
+  REDIS_URL: redis://redis:6379
+  NATS_URL: nats://nats:4222
+
+services:
+  postgres:
+    extends: { file: ../../docker-compose.yml, service: postgres }
+    ports: !reset []
+
+  redis:
+    extends: { file: ../../docker-compose.yml, service: redis }
+    ports: !reset []
+
+  nats:
+    extends: { file: ../../docker-compose.yml, service: nats }
+    ports: !reset []
+    volumes: !override
+      - ${NATS_CONF:-../nats/nats.conf}:/etc/nats/nats.conf:ro
+      - nats-data:/data
+
+  # Applies the migrations once, from the worker image (it carries the Prisma CLI).
+  migrate:
+    build: { context: ../.., dockerfile: infra/fly/worker/Dockerfile }
+    image: ticketarena-load/worker
+    environment: *app-env
+    working_dir: /app/packages/db
+    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    image: ticketarena-load/worker
+    environment:
+      <<: *app-env
+      PORT: "8080"
+      ADMIT_RATE_PER_SECOND: ${ADMIT_RATE_PER_SECOND:-10}
+      MAX_ACTIVE: ${MAX_ACTIVE:-100}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  web:
+    build: { context: ../.., dockerfile: infra/load/web.Dockerfile }
+    image: ticketarena-load/web
+    environment:
+      DATABASE_URL: postgresql://ticketarena:ticketarena@postgres:5432/ticketarena
+      DATABASE_DRIVER: pg
+      REDIS_URL: redis://redis:6379
+      # parseServerEnv allows plain http to the counters' REST endpoint only on localhost, so the
+      # endpoint runs inside this container's network namespace (`web-metrics` below).
+      UPSTASH_REDIS_REST_URL: http://localhost:80
+      UPSTASH_REDIS_REST_TOKEN: ticketarena
+      # Throwaway values for a local, disposable stack; never used anywhere else.
+      SESSION_SECRET: load-test-session-secret-0123456789abcdef
+      ADMISSION_SECRET: load-test-admission-secret-0123456789abcdef
+      ADMIN_PASSWORD: load-test-admin-password
+      WORKER_HEALTH_URL: http://worker:8080/health
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/trpc/health.check').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # The booking counters' Upstash-compatible REST endpoint, on the web container's localhost.
+  web-metrics:
+    image: hiett/serverless-redis-http:0.0.10
+    network_mode: service:web
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: ticketarena
+      SRH_CONNECTION_STRING: redis://redis:6379
+    depends_on:
+      web:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+  # `loadtest` commands (fixture, reports) from the worker image; not started by `up`.
+  loadtest:
+    image: ticketarena-load/worker
+    profiles: [tools]
+    environment: *app-env
+    entrypoint: ["node_modules/.bin/tsx", "src/load-test-main.ts"]
+
+  # k6 from the official image only, never a host install (ticket 39); not started by `up`.
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [tools]
+    environment:
+      BASE_URL: http://web:3000
+    volumes:
+      - ./k6:/scripts:ro
+      # run.sh writes the other artifacts to the same place (LOAD_TEST_RESULTS, absolute).
+      - ${LOAD_TEST_RESULTS:-../../docs/operations/load-test-results}:/results
+
+volumes:
+  postgres-data:
+  nats-data:

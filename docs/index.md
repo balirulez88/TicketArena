@@ -42,7 +42,7 @@ below shows what is built.
 | Database & Prisma   | catalog, holds, orders, payment, notification | [database/](database/index.md)         |
 | Async messaging     | relay, consumer runner, recovery runbook      | [messaging/](messaging/index.md)       |
 | Agent workflow & CI | operational                                   | [workflow/](workflow/index.md)         |
-| Deployment & ops    | Vercel, Fly.io, Neon, Upstash; setup runbook  | [operations/](operations/index.md)     |
+| Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6    | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (harness-v1 era)                | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A   | [learning/](learning/index.md)         |
 | Decisions (ADRs)    | 17 accepted                                   | [adr/](adr/index.md)                   |
@@ -67,6 +67,16 @@ below shows what is built.
   retries; distinct `HOLD_EXPIRED` and `IDEMPOTENCY_KEY_REUSED` messages), and a placed order is
   followed on the event page and at `/orders/[orderId]`, polling `booking.getOrder` every 2 s until
   it is final. See [architecture/](architecture/index.md#web-ui).
+- Load tests ([operations/load-tests](operations/load-tests.md)): k6 (`grafana/k6:2.4.0`) against
+  the whole system under Docker Compose (`infra/load/compose.yaml`, its own project, no host ports;
+  `infra/load/run.sh <scenario>`), outside the gate. The worker's `loadtest` command creates a run's
+  events and judges it from Redis and Postgres. Recorded on 2026-11-28: the 5,000-VU queue storm
+  **failed** on one local web process (32 % 5xx, 31 % transport errors, two ticks 999 ms apart
+  admitting 19 in one second while the token bucket held), and passed scaled to 500 VUs; the hot
+  seat oversold nothing in four runs (pool-bound at about 4 s per hold; pool timeouts outside the
+  booking runner surface as 500s); `sync_interval: always` adds about 6 to 9 ms to the relay's
+  median publish step. `run.sh` exits non-zero when a criterion fails (`loadtest verdict`);
+  reaching the 5,000-VU target is ticket 71.
 - Admin: `/admin/login` checks `ADMIN_PASSWORD` and sets a signed `ta_admin` cookie (8 h); every
   attempt first takes the global admin limit (1 per 10 s, fails closed), and `/api/admin/logout`
   clears the cookie (a copied cookie stays valid until it expires). `proxy.ts` guards `/admin` and `adminProcedure` guards admin procedures (`UNAUTHORIZED`).
@@ -136,8 +146,8 @@ No product decision is open for the MVP. Phase-2 topics (authentication, payment
 provider reconciliation, dynamic queue activation, bot mitigation) are listed under "Out of Scope"
 in the spec. Engineering decisions still open, from the technical-debt audit of 2026-11-14:
 
-| Open decision                                 | Where it is decided                                                                                                                                                                                                                                  |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The rejected branch on the public remote      | Ticket 52's maintainer steps: preserve evidence, check for sensitive data, then the maintainer explicitly approves removing it (TD-059). Pushing rejected work is off by default ([ADR 0021](adr/0021-rejected-work-is-not-published-by-default.md)) |
-| A global, fail-closed debt gate               | Decided: [ADR 0020](adr/0020-global-fail-closed-debt-hold.md). TD-059 holds every ticket not `ready-for-human` (`Blocks: ALL_AGENT_TICKETS`); no Ralph run starts until it is resolved                                                               |
-| Recovering ticket 54's container-rejected run | Ticket 54's unblock conditions: the dependency lands on `main` by a reviewed chore commit first                                                                                                                                                      |
+| Open decision                                 | Where it is decided                                                                                                                                                                                                                                                                                                    |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The rejected branch on the public remote      | A maintainer decision (ticket 52 was closed as obsolete on 2026-11-28 with the frozen harness): preserve evidence, check for sensitive data, then the maintainer explicitly approves removing it (TD-059). Pushing rejected work is off by default ([ADR 0021](adr/0021-rejected-work-is-not-published-by-default.md)) |
+| A global, fail-closed debt gate               | Decided: [ADR 0020](adr/0020-global-fail-closed-debt-hold.md). TD-059 holds every ticket not `ready-for-human` (`Blocks: ALL_AGENT_TICKETS`); no Ralph run starts until it is resolved                                                                                                                                 |
+| Recovering ticket 54's container-rejected run | Ticket 54's unblock conditions: the dependency lands on `main` by a reviewed chore commit first                                                                                                                                                                                                                        |

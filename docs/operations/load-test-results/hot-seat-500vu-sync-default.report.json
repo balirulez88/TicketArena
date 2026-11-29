@@ -1,0 +1,78 @@
+{
+  "oversell": {
+    "seats": 10,
+    "soldSeats": 2,
+    "confirmedOrders": 2,
+    "seatsInSeveralLiveOrders": [],
+    "soldSeatsWithoutOneConfirmedOrder": [],
+    "oversold": false
+  },
+  "relay": {
+    "booking": {
+      "rows": 120,
+      "published": 120,
+      "pending": 0,
+      "commitToPublishMs": {
+        "count": 120,
+        "p50": 163,
+        "p95": 298,
+        "p99": 339,
+        "max": 421
+      },
+      "publishStepMs": {
+        "count": 61,
+        "p50": 4,
+        "p95": 9,
+        "p99": 38,
+        "max": 38
+      },
+      "ticks": 59,
+      "throughputPerSecond": 2.2480750857078626,
+      "peakPerSecond": 14
+    },
+    "payment": {
+      "rows": 2,
+      "published": 2,
+      "pending": 0,
+      "commitToPublishMs": {
+        "count": 2,
+        "p50": 162,
+        "p95": 212,
+        "p99": 212,
+        "max": 212
+      },
+      "publishStepMs": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null
+      },
+      "ticks": 2,
+      "throughputPerSecond": 0.9514747859181732,
+      "peakPerSecond": 1
+    },
+    "notification": {
+      "rows": 0,
+      "published": 0,
+      "pending": 0,
+      "commitToPublishMs": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null
+      },
+      "publishStepMs": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null
+      },
+      "ticks": 0,
+      "throughputPerSecond": 0,
+      "peakPerSecond": 0
+    }
+  }
+}

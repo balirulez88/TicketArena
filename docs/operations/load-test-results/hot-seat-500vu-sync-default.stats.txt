@@ -1,0 +1,12 @@
+CONTAINER ID   NAME                                   CPU %     MEM USAGE / LIMIT     MEM %     NET I/O           BLOCK I/O         PIDS
+302824d4966f   ticketarena-load-k6-run-51965e1a5bc6   89.51%    203.8MiB / 15.57GiB   1.28%     2.16MB / 2.21MB   0B / 0B           14
+2743db0809ed   ticketarena-load-web-metrics-1         13.24%    81.32MiB / 15.57GiB   0.51%     3.74MB / 7.64MB   0B / 0B           37
+c8c2a7d43bda   ticketarena-load-worker-1              6.57%     249.9MiB / 15.57GiB   1.57%     785kB / 1.1MB     0B / 565kB        33
+6c7296495572   ticketarena-load-web-1                 184.91%   554.4MiB / 15.57GiB   3.48%     3.86MB / 7.91MB   0B / 0B           19
+d1b1b12b5c12   ticketarena-load-postgres-1            16.18%    62.84MiB / 15.57GiB   0.39%     2.95MB / 1.78MB   0B / 58.4MB       19
+d6f3c8ec7001   ticketarena-load-redis-1               10.26%    4.086MiB / 15.57GiB   0.03%     3.67MB / 251kB    0B / 0B           6
+753e16349653   ticketarena-load-nats-1                8.13%     9.16MiB / 15.57GiB    0.06%     263kB / 362kB     0B / 139kB        12
+ce233b48a780   ticketarena-redis-http-1               6.78%     80.62MiB / 15.57GiB   0.51%     19.9MB / 21.5MB   512kB / 8.19kB    37
+5698009735e1   ticketarena-nats-1                     5.24%     44.75MiB / 15.57GiB   0.28%     52.2MB / 111MB    1.13MB / 173MB    21
+6393349da2dd   ticketarena-postgres-1                 6.52%     616.9MiB / 15.57GiB   3.87%     573MB / 363MB     60.2MB / 42.1GB   6
+7df7275a872e   ticketarena-redis-1                    9.26%     12.95MiB / 15.57GiB   0.08%     137MB / 24.6MB    31.1MB / 0B       6

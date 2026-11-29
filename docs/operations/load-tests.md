@@ -48,14 +48,17 @@ infra/load/run.sh hot-seat default        # NATS sync_interval at the nats-serve
 Overrides: `VUS`, `RAMP`, `HOLD` (storm), `DURATION`, `CHURN_SECONDS` (hot seat),
 `ADMIT_RATE_PER_SECOND`, `MAX_ACTIVE`, `WEB_REPLICAS` (web processes behind the entry; storm
 default 6, hot seat 1), `K6_BASE_URL` (`http://web:3000` with `WEB_REPLICAS=1` sends k6 straight
-to the one web process, the 2026-11-28 topology, for a diagnosis run), and `LOAD_TEST_RESULTS` (an
+to the one web process, the 2026-11-28 topology; the hot seat's default, so its runs stay
+comparable with that baseline, and a diagnosis option for the storm), and `LOAD_TEST_RESULTS` (an
 absolute path) for where the results go. Each
 run writes to [`load-test-results/`](load-test-results/) under its own name,
 `<scenario>-<VUs>vu[-sync-<setting>]-<replicas>web-<UTC time>` (a suffix when two start in the
 same second), so a rerun never overwrites a recorded baseline: `<name>.k6.json` (k6's metrics), `<name>.report.json` (what the stores say),
 `<name>.verdict.json` (pass or fail per criterion), `<name>.fixture.json`, `<name>.nats.txt`,
 `<name>.stats.txt` (`docker stats` half-way), `<name>.netstat.txt` (each container's TCP
-listen-queue overflows and drops, and the resets it sent, `TCPAbortOn*`) and `<name>.log-summary.txt`
+listen-queue overflows and drops, and the resets it sent, `TCPAbortOn*`; best effort: a replica
+that is gone gets a `<target> unavailable: …` line, and the log summary and the verdict are still
+written) and `<name>.log-summary.txt`
 (`infra/load/log-summary.mjs`: the web processes' worst event-loop delay and how many 5 s samples
 passed the 1 s Redis command timeout; web and worker warnings and errors counted by message, tRPC
 path and cause chain; the entry's abnormal requests by status, termination state and request path,
@@ -360,11 +363,60 @@ gap 1,000–1,003 ms and the mean 9.81–9.96 per second.
 | --------------------------------------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 5xx and transport errors at 5,000 VUs diagnosed by cause; every storm run keeps a log summary | **PASSED** | Each 503, 500 and transport-error kind attributed above from runs 1a, 1b and 2; every run's `log-summary.txt` and `netstat.txt` are in `load-test-results/`, and `run-script.test.ts` proves the storm run writes the summary.                                                                                                    |
 | Every admission captured as it happens; the report judges the strict limit over all of them   | **PASSED** | The report reads the admission log (`admissions`, with `liveAdmissions` beside it); run 2 counted an admission no longer live. `report.test.ts` proves a freed, released and reaped admission still counts.                                                                                                                       |
-| The strict one-second limit holds by construction                                             | **PASSED** | ADR 0026 (proposed) replaces the token bucket with a sliding one-second window in the admit script; `queue-store-contract.ts` and `queue-service.test.ts` prove it with a controlled clock, ticks 997–999 ms apart included. Every run: max 10 in any second.                                                                     |
+| The strict one-second limit holds by construction                                             | **PASSED** | ADR 0026 replaces the token bucket with a sliding one-second window in the admit script; `queue-store-contract.ts` and `queue-service.test.ts` prove it with a controlled clock, ticks 997–999 ms apart included. Every run: max 10 in any second. These runs stamped the window with the caller's clock; see the rerun below.    |
 | The 5,000-VU storm passes against the local stack, scaled out as needed (`run.sh` exits 0)    | **PASSED** | Run 4, `infra/load/run.sh queue-storm` with its defaults: exit 0, six web processes behind one HAProxy entry (32 requests per process), 0 5xx, 0 transport errors, 0 regressions in 17,261 refresh checks, at most 10 admissions in any second over 1,910. Latency is not a criterion: p50 / p95 / p99 8,000 / 9,597 / 10,036 ms. |
 
 The 2026-11-28 verdict above stays **FAILED**: it is the result of one web process without an
 entry, and runs 1a and 1b fail the same way today.
+
+## Rerun (2026-11-29, PR #24 review: the window on Redis execution time)
+
+The PR #24 review found that runs 1–4 stamped the admission window and the admission log with the
+caller's timestamp, taken before Redis executed the admission. Two tickers sampling 1,000 ms apart
+but executed 100 ms apart could then both be granted a full `admitRate`, while the log showed them
+a second apart. The admit script now reads Redis `TIME` inside the script for both the window and
+the log (ADR 0026, now Accepted). This run repeats run 4 with that code:
+`infra/load/run.sh queue-storm` with its defaults, six web processes behind the HAProxy entry
+(32 requests per process). Raw files: `queue-storm-5000vu-6web-20261129T132537Z.*`.
+
+| Measure                                              | Run 4 (caller's clock)                 | Rerun (Redis execution time)                                                       |
+| ---------------------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------- |
+| Load                                                 | 189.9 s, 81,442 requests (429/s)       | 190 s, 64,692 requests (340/s)                                                     |
+| All requests p50 / p95 / p99                         | 8,000 / 9,597 / 10,036                 | 10,700 / 13,590 / 14,349                                                           |
+| `queue.status` p50 / p95 / p99                       | 8,054 / 9,644 / 10,053                 | 10,725 / 13,371 / 14,230                                                           |
+| `queue.join` (first) p50 / p95 / p99                 | 4,565 / 9,292 / 9,505                  | 10,259 / 13,774 / 14,271                                                           |
+| Re-join (refresh) p50 / p95 / p99                    | 8,073 / 9,555 / 10,025                 | 10,671 / 13,897 / 14,435                                                           |
+| 5xx / transport errors / 4xx                         | 0 / 0 / 0                              | **0 / 0 / 0**                                                                      |
+| Refresh checks / position regressions                | 17,261 / 0                             | **13,078 / 0**                                                                     |
+| Status polls answering `NOT_QUEUED`                  | 13                                     | 7                                                                                  |
+| Admissions read (still live at end)                  | 1,910 (1,910)                          | 1,890 (1,890), stamped by Redis                                                    |
+| Ticks / max per tick / max in any 1 s                | 191 / 10 / 10                          | 189 / 10 / **10**                                                                  |
+| Shortest tick gap / bucket excess / mean             | 1,000 ms / 0 / 9.81 per s              | 1,000 ms / 0 / 9.82 per s                                                          |
+| VUs that saw `ADMITTED`                              | 1,786                                  | 1,769                                                                              |
+| Event-loop delay: worst p99 / max (samples over 1 s) | 511 / 1,258 ms (3 of 258)              | 889 / 2,275 ms (10 of 280)                                                         |
+| Web listen-queue overflows / resets sent             | 0 / –                                  | 0 / 40–49 per web process (`TCPAbortOnClose`), 745 by the entry (`TCPAbortOnData`) |
+| CPU half-way                                         | web 75–116 % each, k6 48 %, entry 53 % | web 77–86 % each, k6 44 %, entry 51 %, load Redis 15 %                             |
+| Verdict (`run.sh` exit status)                       | **PASSED** (0)                         | **PASSED** (0)                                                                     |
+
+Result: **PASSED** on every storm criterion. There were no 5xx, no transport errors and no
+position regressions, and at most 10 admissions fell in any sliding second over all 1,890 logged
+admissions, now stamped on the clock that enforced the limit. The 2026-11-28 baseline stays
+**FAILED**.
+
+What differs from run 4, and what does not:
+
+- Latency is higher (p50 10.7 s against 8.0 s) and throughput lower (340 against 429
+  requests/s). Two causes are likely. Run-to-run variation on this host, which runs everything,
+  is one. The other: the `pnpm infra:up` test stack (Postgres, Redis, the Redis REST proxy, NATS)
+  was running beside the load stack during this rerun, sharing the 8 CPUs. Its REST proxy was at
+  9 % CPU half-way. Whether run 4 had it running too is not recorded. Neither cause is in the
+  admission path: `TIME` is one more call inside the admit script, once per tick, and the ticker
+  is the only caller.
+- The margin is thinner: 10 of 280 five-second samples had an event-loop stall over 1 s (worst
+  2.3 s), against 3 in run 4. No Redis call timed out and nothing failed, but a slower host, or
+  more load on this one, would bring the 503s back (see "What causes the errors").
+- The containers sent some resets (the counts in the table), but k6 counted none, so none of them
+  failed a request. Which connections they closed is not recorded.
 
 ## Known limits of these runs
 

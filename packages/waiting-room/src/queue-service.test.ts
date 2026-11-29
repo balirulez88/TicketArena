@@ -57,7 +57,12 @@ function serviceAt(
   reapBudget?: ReapBudget,
 ) {
   return createQueueService({
-    store: createRedisQueueStore(client, { prefix: `${redis.prefix}service:` }),
+    // The admission window on the test's clock, as for a ticker whose command reaches Redis at
+    // once; the store contract proves the window on Redis's own clock.
+    store: createRedisQueueStore(client, {
+      prefix: `${redis.prefix}service:`,
+      executionClock: { now: () => clock.now },
+    }),
     policy: createScheduleAdmissionPolicy(),
     clock: { now: () => clock.now },
     random,

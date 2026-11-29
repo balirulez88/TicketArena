@@ -3,7 +3,7 @@
 [← Architecture](index.md)
 
 Decisions: [ADR 0002](../adr/0002-redis-waiting-room.md), [ADR 0008](../adr/0008-waiting-room-admission.md),
-[ADR 0026](../adr/0026-strict-one-second-admission-window.md) (proposed: the one-second window).
+[ADR 0026](../adr/0026-strict-one-second-admission-window.md) (the one-second window).
 Code: `packages/waiting-room` (module), `apps/web/src/server/routers/queue.ts` (API),
 `apps/web/src/server/queue-store.ts` (wiring), `apps/web/src/server/admission-token.ts` and
 `admittedProcedure` in `apps/web/src/server/trpc.ts` (admission token),
@@ -97,12 +97,13 @@ data. Times come from the injected clock (epoch ms), never Redis `TIME`.
 - **leave**: `ZREM` from the queue, then frees the slot and revokes its `jti` like
   **releaseSlot**, in one script, so the ticker cannot admit the member between the two; returns
   whether the member was queued or held a slot.
-- **admit** (ADR 0026): trims the admission log of entries older than 30 min, counts the
-  admissions logged less than 1,000 ms before `now` (an entry stamped after `now`, from a clock
-  that stepped back, counts too), then admits
+- **admit** (ADR 0026): reads Redis `TIME` as the execution time `t`, trims the admission log
+  of entries older than 30 min before `t`, counts the admissions logged less than 1,000 ms before
+  `t` (an entry stamped after `t`, from a Redis clock that stepped back, counts too), then admits
   `min(admitRate − that count, maxActive − active, jtis supplied)` members with `ZPOPMIN`: each
   enters `active` at `now`, gets its `jti` in `admission` and in `admitted` with expiry
-  `now + 30 min` (and in `holders`), and is logged at `now` in `admission-log`. So two ticks less
+  `now + 30 min` (and in `holders`), and is logged at `t` in `admission-log`, whose key TTL is
+  then set to 30 min. `now` is the caller's clock; the window never reads it. So two ticks less
   than a second apart never admit more than `admitRate` between them. An empty queue writes
   nothing. Re-admitting a member that still holds a slot replaces its old `jti`. The log keeps an
   admission when its slot is freed (leave, release, reaping), so it is the event's admission
@@ -174,8 +175,8 @@ CI start. Adapter-specific tests cover the stored key layout and scores, and for
   slot was freed (leave, order placed, reaping) holds none, so it joins at the back like anyone.
 - **One member per session:** the member is `principal.sessionId`, the admission token's
   `sub`. A guest who clears cookies is a new session and joins at the back.
-- **Admission is bounded (AT-38, ADR 0026):** no sliding one-second window of the ticker's clock
-  ever holds more than `admitRate` admissions, and no tick fills more than `maxActive` active
+- **Admission is bounded (AT-38, ADR 0026):** no sliding one-second window of Redis execution
+  time ever holds more than `admitRate` admissions, and no tick fills more than `maxActive` active
   slots, even with several tickers (workers) at once: the window count, the cap check, the pop
   and the log write are one script against one admission log. Ticks 997–999 ms apart (an early
   timer) therefore admit `admitRate` every other tick, not `admitRate` each.

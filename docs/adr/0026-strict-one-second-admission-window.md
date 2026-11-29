@@ -1,6 +1,6 @@
 # 0026: Strict one-second admission window
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-29, PR #24 review, once the window ran on Redis execution time)
 - **Date:** 2026-11-29
 - **Supersedes:** [0008](0008-waiting-room-admission.md) in part: the token bucket of its **Rate**
   line. Its `maxActive` cap and everything else stand.
@@ -22,23 +22,36 @@ freed.
 
 ## Decision
 
-The admit script limits admissions by a **sliding one-second window** of the caller's clock in
-place of the token bucket: a tick admits at most `admitRate` minus the admissions granted less
-than 1,000 ms before its `now` (and at most the free `maxActive` slots).
+The admit script limits admissions by a **sliding one-second window** in place of the token
+bucket: a tick admits at most `admitRate` minus the admissions granted less than 1,000 ms before
+it executes (and at most the free `maxActive` slots).
+
+- The window and the admission log run on **one clock: the time Redis executes the script**
+  (`TIME`, read inside it), never the caller's `now`. A caller samples `now` before its command
+  reaches Redis. Two tickers that sample 1,000 ms apart can be executed 100 ms apart, and on their
+  own clocks both would be granted a full `admitRate` while the log showed them a second apart
+  (PR #24 review). Scripts execute one at a time, so execution times are ordered. The slot's
+  `lastSeenAt` and the admission's expiry stay on the caller's clock, which the heartbeat, the
+  reaper and the token check compare them with. Tests may replace `TIME` with a stand-in
+  (`executionClock` on the store); production never does.
 
 - The window reads the event's **admission log**, a ZSET `jti → admittedAt` that the same atomic
   script writes for every admission it grants. Concurrent tickers therefore share one window, as
   they shared one bucket.
 - The log keeps each entry for the admission TTL (30 minutes) whether its slot is later freed or
   not, then the script trims it. It holds at most `admitRate × 1,800` entries per event, and it is
-  the full admission history the storm report judges.
-- An entry stamped after `now` (a clock that stepped back) still counts, so stepping back admits
-  nothing extra.
+  the full admission history the storm report judges. Its key TTL is set to the admission TTL on
+  every tick that admits someone, so the log also expires once the ticker stops.
+- An entry stamped after the current execution time (a Redis clock that stepped back) still
+  counts, so stepping back admits nothing extra.
 - Immediate admissions after the queue closes stay outside the window and the log, as they stayed
   outside the bucket.
 
 ## Alternatives considered
 
+- **The caller's clock** (the first version of this decision): the tick's `now` is taken before
+  the command travels to Redis and waits there, so it can disagree with the order and the gaps in
+  which Redis grants admissions. It cannot bound what Redis grants in one real second.
 - **Keep the bucket and add the window:** the window bounds every span `s` by
   `admitRate × (⌊s⌋ + 1)`, never more than the bucket's `admitRate × (1 + s)`, so the bucket would
   never decide anything; dead state in every tick.
@@ -51,8 +64,12 @@ than 1,000 ms before its `now` (and at most the free `maxActive` slots).
 
 ## Consequences
 
-- No sliding second ever holds more than `admitRate` ticker admissions, by construction
-  (`queue-store-contract.ts`, `queue-service.test.ts`).
+- No sliding second of Redis execution time ever holds more than `admitRate` ticker
+  admissions, by construction (`queue-store-contract.ts`, on both adapters: ticks whose callers
+  sampled a second or a minute apart but ran within one second admit `admitRate` between them;
+  `queue-service.test.ts`).
+- The admission log's stamps are Redis's, so the storm report judges the limit on the same clock
+  that enforced it.
 - A tick less than a second after a full one admits nothing and the next tick takes its place: a
   run whose every tick fires early admits `admitRate` every other tick. The worker waits 1,000 ms
   after each pass, so gaps under a second are rare (ticket 39: the shortest 997 ms); the storm

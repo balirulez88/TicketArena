@@ -98,11 +98,13 @@ export interface QueueStore {
 
 /**
  * One admission tick (ADR 0026). It admits at most `admitRate` minus the admissions logged less
- * than 1,000 ms before `now`, so no sliding second of `now` ever holds more than `admitRate`; each
- * admission takes one of `maxActive` slots. `jtis` supplies the admission ids, one per admitted
+ * than 1,000 ms before the tick executes in the store, so no sliding second ever holds more than
+ * `admitRate`; each admission takes one of `maxActive` slots. The window runs on the store's
+ * clock (Redis `TIME`), not `now`: `now` is sampled before the command reaches the store. `jtis` supplies the admission ids, one per admitted
  * member, so it caps the tick too.
  */
 export interface AdmitRequest {
+  /** The caller's clock: the slot's `lastSeenAt` and the start of the admission's validity. */
   readonly now: Date;
   readonly admitRate: number;
   readonly maxActive: number;

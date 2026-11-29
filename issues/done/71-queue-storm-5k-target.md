@@ -22,3 +22,11 @@
 - [x] The 5,000-VU storm passes against the local stack, scaled out as far as needed, for example several `web` processes behind one local entry point, as Vercel would scale. `infra/load/run.sh queue-storm` exits 0, with 0 5xx, 0 transport errors, 0 refresh-position regressions, and `maxInAnySecond ≤ admitRate` over every admission. If it still fails, the result is recorded as FAILED with its measured values, the same as in ticket 39.
 
 **Documentation deliverable (reviewed, not test-verified):** `docs/operations/load-tests.md` gets a new results section dated with the run. It covers the load applied, p50/p95/p99, error rates by kind, the error causes, the topology used (how many web processes), and pass or fail per criterion. The 2026-11-28 baseline and its FAILED verdict stay unchanged beside it.
+
+**Review fixes (2026-11-29, PR #24):**
+- The admission window and the admission log run on Redis execution time (`TIME` inside the admit script), not on the caller's `now`. A contract regression on both adapters covers ticks whose callers sampled a second or a minute apart but that Redis ran within one second.
+- The log key's TTL is refreshed on every admitting tick.
+- `netstat` collection is best effort and names a missing replica.
+- The hot seat goes straight to one web process again.
+- ADR 0026 is Accepted, and the three run questions are decided.
+- The 5,000-VU storm was rerun with the corrected timestamps (docs/operations/load-tests.md).

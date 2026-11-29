@@ -111,7 +111,12 @@ describe("admissionReport", () => {
 describe("readAdmissions", () => {
   it("returns when every admission of the event was granted, from the real queue store", async () => {
     const prefix = `${redis.prefix}${randomUUID()}:`;
-    const store = createRedisQueueStore(redisClient, { prefix });
+    // Stands in for Redis TIME, which stamps the log (ADR 0026), so the stamps are known.
+    const redisTime = { now: NOW };
+    const store = createRedisQueueStore(redisClient, {
+      prefix,
+      executionClock: { now: () => redisTime.now },
+    });
     const eventId = randomUUID();
     for (const member of ["a", "b", "c"]) {
       await store.join(eventId, member, { kind: "SEQUENCE" }, NOW);
@@ -119,6 +124,7 @@ describe("readAdmissions", () => {
     const request = { admitRate: 2, maxActive: 100, admissionTtlMs: 30 * 60_000 };
     await store.admit(eventId, { ...request, now: NOW, jtis: ["j1", "j2"] });
     const later = new Date(NOW.getTime() + 1_000);
+    redisTime.now = later;
     await store.admit(eventId, { ...request, now: later, jtis: ["j3", "j4"] });
 
     expect(await readAdmissions(redisClient, prefix, eventId)).toEqual({
@@ -129,7 +135,10 @@ describe("readAdmissions", () => {
 
   it("still counts admissions whose slots were freed (left, released, reaped) before the report", async () => {
     const prefix = `${redis.prefix}${randomUUID()}:`;
-    const store = createRedisQueueStore(redisClient, { prefix });
+    const store = createRedisQueueStore(redisClient, {
+      prefix,
+      executionClock: { now: () => NOW },
+    });
     const eventId = randomUUID();
     for (const member of ["a", "b", "c", "d"]) {
       await store.join(eventId, member, { kind: "SEQUENCE" }, NOW);

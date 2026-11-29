@@ -29,7 +29,17 @@ shift 3 # compose -f <file>
 case "$1" in
   up) exit "\${STUB_UP_STATUS:-0}" ;;
   down) exit 0 ;;
-  exec) echo '"sync_always": true' ;;
+  exec)
+    case " $* " in
+      *" /proc/net/netstat "*)
+        # --index N <service>: the replica a case can take away with STUB_NETSTAT_DOWN.
+        if [ "$4 $5" = "\${STUB_NETSTAT_DOWN:-none}" ]; then
+          echo "service $5 is not running" >&2
+          exit 1
+        fi
+        printf 'TcpExt: ListenOverflows ListenDrops SyncookiesSent\\nTcpExt: 0 0 3\\n' ;;
+      *) echo '"sync_always": true' ;;
+    esac ;;
   logs) cat "$STUB_DIR/logs.txt" ;;
   run)
     case " $* " in
@@ -230,6 +240,40 @@ describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
         failures: [expect.stringMatching(/^oversell: 1 seats on several live orders/)],
       },
     );
+  });
+
+  it("writes the entry's and every web process's TCP counters", () => {
+    const result = run(["queue-storm"], stormReport(10));
+    expect(result.status, result.stderr).toBe(0);
+    const netstat = result.files.find((name) => name.endsWith(".netstat.txt")) ?? "";
+    const lines = readFileSync(path.join(resultsDir, netstat), "utf8").trim().split("\n");
+    expect(lines).toEqual(
+      ["entry:1", ...Array.from({ length: 6 }, (_, index) => `web:${index + 1}`)].flatMap(
+        (target) => [`${target} ListenOverflows=0`, `${target} ListenDrops=0`],
+      ),
+    );
+  });
+
+  it("names a web process that is gone in the TCP counters, and still writes the log summary and the verdict", () => {
+    const result = run(["queue-storm"], stormReport(10), { STUB_NETSTAT_DOWN: "3 web" });
+    expect(result.status, result.stderr).toBe(0);
+    const netstat = result.files.find((name) => name.endsWith(".netstat.txt")) ?? "";
+    const text = readFileSync(path.join(resultsDir, netstat), "utf8");
+    expect(text).toMatch(/^web:3 unavailable: exec exited 1: service web is not running$/m);
+    expect(text).toMatch(/^web:4 ListenDrops=0$/m);
+    expect(result.files.some((name) => name.endsWith(".log-summary.txt"))).toBe(true);
+    expect(verdictOf(result.files)).toMatchObject({ passed: true });
+  });
+
+  it("sends the hot seat's k6 straight to the one web process, and the storm's through the entry", () => {
+    const k6Calls = (calls: string[]) => calls.filter((call) => call.includes(" k6 run "));
+    const hotSeat = run(["hot-seat"], hotSeatReport(false));
+    expect(k6Calls(hotSeat.calls)).toEqual([
+      expect.stringContaining("-e BASE_URL=http://web:3000"),
+    ]);
+    const storm = run(["queue-storm"], stormReport(10));
+    // The call log is shared by both runs of this case.
+    expect(k6Calls(storm.calls.slice(hotSeat.calls.length)).join("\n")).not.toContain("BASE_URL");
   });
 
   it("removes a stack whose start failed", () => {

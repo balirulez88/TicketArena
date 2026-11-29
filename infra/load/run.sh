@@ -51,6 +51,9 @@ case "$scenario" in
     ;;
   hot-seat)
     export WEB_REPLICAS="${WEB_REPLICAS:-1}"
+    # The 2026-11-28 hot-seat profile: k6 straight to the one web process, not through the
+    # entry's per-process cap, so hot-seat runs stay comparable with that baseline (PR #24).
+    K6_BASE_URL="${K6_BASE_URL:-http://web:3000}"
     name="hot-seat-${VUS:-500}vu-sync-$sync-${WEB_REPLICAS}web-$stamp"
     seconds=60
     ;;
@@ -89,8 +92,8 @@ for variable in VUS RAMP HOLD DURATION CHURN_SECONDS; do
     k6_env+=(-e "$variable=${!variable}")
   fi
 done
-# k6 talks to the entry; K6_BASE_URL=http://web:3000 bypasses it (one replica only, the
-# 2026-11-28 topology), for a diagnosis run.
+# The storm's k6 talks to the entry; K6_BASE_URL=http://web:3000 bypasses it (one replica only,
+# the 2026-11-28 topology), as the hot seat does by default.
 if [ -n "${K6_BASE_URL:-}" ]; then
   k6_env+=(-e "BASE_URL=$K6_BASE_URL")
 fi
@@ -119,13 +122,56 @@ wait
 # Each container's TCP counters (its own network namespace): a connection the kernel dropped
 # because the accept queue was full is a client's dial timeout (ListenOverflows, ListenDrops); a
 # reset the container sent is counted under TCPAbortOn*.
+# Best effort: a replica that died or never started is named in the file, and the log summary
+# and the verdict are still written (PR #24 review).
 counters='^(Listen(Overflows|Drops)|TCPAbortOn(Data|Close|Timeout|Linger|Memory))$'
 for target in entry:1 $(seq -f "web:%g" 1 "$WEB_REPLICAS"); do
-  "${compose[@]}" exec -T --index "${target#*:}" "${target%:*}" cat /proc/net/netstat \
-    | awk -v target="$target" -v counters="$counters" '/^TcpExt:/ {
-        if (!seen++) { split($0, names); next }
-        for (i = 2; i <= NF; i++) if (names[i] ~ counters) printf "%s %s=%s\n", target, names[i], $i
-      }'
+  netstat_status=0
+  snapshot="$("${compose[@]}" exec -T --index "${target#*:}" "${target%:*}" cat /proc/net/netstat \
+    2>&1)" || netstat_status=$?
+  if [ "$netstat_status" -ne 0 ]; then
+    printf '%s unavailable: exec exited %s: %s\n' "$target" "$netstat_status" \
+      "$(printf '%s' "$snapshot" | head -n 1)"
+    continue
+  fi
+  printf '%s\n' "$snapshot" | awk -v target="$target" -v counters="$counters" '/^TcpExt:/ {
+    if (!seen++) { split($0, names); next }
+    for (i = 2; i <= NF; i++) if (names[i] ~ counters) printf "%s %s=%s\n", target, names[i], $i
+  }'
+done >"$results/$name.netstat.txt"
+# Warnings and errors of the web processes, the worker and the entry, counted by cause, and the
+# web processes' event-loop delay (not the whole log): every run keeps one.
+"${compose[@]}" logs --no-log-prefix web worker entry 2>/dev/null \
+  | node infra/load/log-summary.mjs >"$results/$name.log-summary.txt"
+
+# The verdict reads no store, so it runs on the host from the worker's own sources.
+verdict_status=0
+(cd apps/worker && node_modules/.bin/tsx src/load-test-main.ts verdict --scenario "$scenario" \
+  --k6-status "$k6_status") <"$results/$name.report.json" >"$results/$name.verdict.json" \
+  || verdict_status=$?
+
+cat "$results/$name.verdict.json"
+echo "k6 exit status: $k6_status (99 = a threshold failed)"
+echo "results: $results/$name.*"
+if [ "$verdict_status" -ne 0 ]; then
+  echo "load test FAILED: $scenario (see $name.verdict.json)" >&2
+  exit 1
+fi
+echo "load test passed: $scenario"
+
+for target in entry:1 $(seq -f "web:%g" 1 "$WEB_REPLICAS"); do
+  netstat_status=0
+  snapshot="$("${compose[@]}" exec -T --index "${target#*:}" "${target%:*}" cat /proc/net/netstat \
+    2>&1)" || netstat_status=$?
+  if [ "$netstat_status" -ne 0 ]; then
+    printf '%s unavailable: exec exited %s: %s\n' "$target" "$netstat_status" \
+      "$(printf '%s' "$snapshot" | head -n 1)"
+    continue
+  fi
+  printf '%s\n' "$snapshot" | awk -v target="$target" -v counters="$counters" '/^TcpExt:/ {
+    if (!seen++) { split($0, names); next }
+    for (i = 2; i <= NF; i++) if (names[i] ~ counters) printf "%s %s=%s\n", target, names[i], $i
+  }'
 done >"$results/$name.netstat.txt"
 # Warnings and errors of the web processes, the worker and the entry, counted by cause, and the
 # web processes' event-loop delay (not the whole log): every run keeps one.

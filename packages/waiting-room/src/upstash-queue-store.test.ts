@@ -2,27 +2,43 @@ import { randomUUID } from "node:crypto";
 import { setupTestUpstash } from "@ticketarena/test-infra";
 import { describe, expect, test } from "vitest";
 import { createUpstashQueueStore } from "./index";
+import type { ExecutionClock } from "./queue-scripts";
 import { describeQueueStoreContract } from "./queue-store-contract";
 
 const T0 = new Date("2027-05-01T10:00:00.000Z");
 
 const upstash = setupTestUpstash();
 
-function storeWith(prefix: string, token = upstash.token) {
-  return createUpstashQueueStore({ url: upstash.url, token, prefix });
+function storeWith(prefix: string, token = upstash.token, executionClock?: ExecutionClock) {
+  return createUpstashQueueStore({
+    url: upstash.url,
+    token,
+    prefix,
+    ...(executionClock ? { executionClock } : {}),
+  });
 }
 
 describeQueueStoreContract("Upstash REST", upstash.prefix, {
-  store: (prefix) => storeWith(prefix),
+  store: (prefix, executionClock) => storeWith(prefix, upstash.token, executionClock),
   // Every REST call is its own HTTP request, so separate stores never share a connection.
-  independentStores: async (prefix, count) => ({
-    stores: Array.from({ length: count }, () => storeWith(prefix)),
+  independentStores: async (prefix, count, executionClock) => ({
+    stores: Array.from({ length: count }, () => storeWith(prefix, upstash.token, executionClock)),
     close() {
       // Nothing to release: the REST adapter holds no connection.
     },
   }),
   async deleteKey(key) {
     await upstash.command(["DEL", key]);
+  },
+  async scores(key) {
+    const reply = await upstash.command(["ZRANGE", key, "0", "-1", "WITHSCORES"]);
+    if (!Array.isArray(reply)) {
+      throw new Error(`ZRANGE returned ${String(reply)}`);
+    }
+    return reply.filter((_, index) => index % 2 === 1).map(Number);
+  },
+  async pttl(key) {
+    return Number(await upstash.command(["PTTL", key]));
   },
 });
 

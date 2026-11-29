@@ -1,5 +1,10 @@
 import type { QueueStore } from "./ports";
-import { createScriptedQueueStore, QUEUE_SCRIPTS, queueKeys } from "./queue-scripts";
+import {
+  createScriptedQueueStore,
+  type ExecutionClock,
+  QUEUE_SCRIPTS,
+  queueKeys,
+} from "./queue-scripts";
 
 /**
  * The node-redis commands the adapter needs. A connected `createClient()` from `redis` satisfies
@@ -13,6 +18,8 @@ export interface RedisQueueClient {
 export interface RedisQueueStoreOptions {
   /** Prepended to every key, so environments and test files can share one Redis. */
   readonly prefix: string;
+  /** Tests only: replaces Redis `TIME` in the admission window (see `ExecutionClock`). */
+  readonly executionClock?: ExecutionClock;
 }
 
 /** `QueueStore` over node-redis; key layout and scripts live in `queue-scripts.ts`. */
@@ -28,5 +35,6 @@ export function createRedisQueueStore(
       const rank = await client.zRank(queueKeys(options.prefix, eventId).queue, member);
       return rank === null ? null : rank + 1;
     },
+    options.executionClock,
   );
 }

@@ -1,0 +1,14 @@
+{
+  "admitRate": 10,
+  "admissions": 1960,
+  "ticks": 196,
+  "maxPerTick": 10,
+  "maxInAnySecond": 10,
+  "meanPerSecond": 9.956617594765664,
+  "withinAdmitRate": true,
+  "minTickGapMs": 1000,
+  "maxBucketExcess": 0,
+  "withinTokenBucket": true,
+  "source": "admission log",
+  "liveAdmissions": 1960
+}

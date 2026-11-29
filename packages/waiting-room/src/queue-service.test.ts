@@ -345,12 +345,34 @@ describe("QueueService admission (ticker, slots, reaper)", () => {
     for (let second = 0; second < 4; second += 1) {
       clock.now = atOffset(second * 1000);
       perTick.push((await service.admitTick(event, LIMITS)).length);
-      // Ticks in the same second find the bucket empty.
+      // Ticks in the same second find its admitRate spent.
       perTick.push((await service.admitTick(event, LIMITS)).length);
     }
 
     expect(perTick).toEqual([3, 0, 2, 0, 0, 0, 0, 0]);
     expect(await service.counts(event.id)).toEqual({ queued: 15, active: 5 });
+  });
+
+  test("ticks 997 to 999 ms apart never admit more than admitRate in any sliding second", async () => {
+    const clock = { now: AFTER_ON_SALE };
+    const { event, service } = await queued(clock, 200);
+    const limits = { admitRate: 10, maxActive: 1_000 };
+
+    // The early timer fires of ticket 39's storm, where two ticks 999 ms apart admitted 10 + 9.
+    const admittedAt: number[] = [];
+    let offset = 0;
+    for (let tick = 0; tick < 30; tick += 1) {
+      clock.now = atOffset(offset);
+      const admitted = await service.admitTick(event, limits);
+      admittedAt.push(...admitted.map(() => offset));
+      offset += 997 + (tick % 3);
+    }
+
+    const inSecondFrom = (start: number) =>
+      admittedAt.filter((at) => at >= start && at < start + 1_000).length;
+    expect(Math.max(...admittedAt.map(inSecondFrom))).toBe(10);
+    // Every gap is under a second, so every other tick finds its second spent: 15 ticks of 10.
+    expect(admittedAt).toHaveLength(150);
   });
 
   test("status polls heartbeat the slot, so a polling buyer is not reaped as idle", async () => {

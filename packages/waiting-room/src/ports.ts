@@ -53,8 +53,10 @@ export interface QueueStore {
    */
   leave(eventId: string, member: string): Promise<boolean>;
   /**
-   * Moves members from the queue head into the active set while the event's token bucket and
-   * `maxActive` allow (see `AdmitRequest`), in one atomic step, and returns them in queue order.
+   * Moves members from the queue head into the active set while the one-second admission window
+   * and `maxActive` allow (see `AdmitRequest`), in one atomic step, and returns them in queue
+   * order. Each admission is also written to the event's admission log, kept when its slot is
+   * freed.
    */
   admit(eventId: string, request: AdmitRequest): Promise<readonly Admission[]>;
   /**
@@ -73,9 +75,9 @@ export interface QueueStore {
   reap(eventId: string, request: ReapRequest): Promise<ReapBatch>;
   /**
    * Gives the member a slot and the admission `jti` valid until `now + admissionTtlMs`, outside
-   * the queue and the token bucket (the queue has closed: admission is immediate), and removes it
-   * from the queue; one atomic step. A member that already holds a slot keeps it and its `jti`.
-   * `true` when a slot was created.
+   * the queue and the admission window (the queue has closed: admission is immediate), and
+   * removes it from the queue; one atomic step. A member that already holds a slot keeps it and
+   * its `jti`. `true` when a slot was created.
    */
   admitImmediately(eventId: string, member: string, grant: ImmediateAdmission): Promise<boolean>;
   /**
@@ -95,9 +97,10 @@ export interface QueueStore {
 }
 
 /**
- * One admission tick. The bucket holds at most `admitRate` tokens (the burst) and refills at
- * `admitRate` per second of `now`; each admission spends one token and takes one of `maxActive`
- * slots. `jtis` supplies the admission ids, one per admitted member, so it caps the tick too.
+ * One admission tick (ADR 0026). It admits at most `admitRate` minus the admissions logged less
+ * than 1,000 ms before `now`, so no sliding second of `now` ever holds more than `admitRate`; each
+ * admission takes one of `maxActive` slots. `jtis` supplies the admission ids, one per admitted
+ * member, so it caps the tick too.
  */
 export interface AdmitRequest {
   readonly now: Date;
@@ -151,7 +154,7 @@ export interface QueueCounts {
 
 /** Per-event admission limits; the worker's ticker supplies them (ADR 0008). */
 export interface AdmissionLimits {
-  /** Admissions per second and the bucket's burst; a positive integer. */
+  /** Most admissions in any sliding second (ADR 0026); a positive integer. */
   readonly admitRate: number;
   /** Cap on concurrently active shoppers. */
   readonly maxActive: number;

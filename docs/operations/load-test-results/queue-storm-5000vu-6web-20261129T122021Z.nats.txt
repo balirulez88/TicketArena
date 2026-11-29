@@ -1,0 +1,2 @@
+"sync_interval": 120000000000
+"sync_always": true

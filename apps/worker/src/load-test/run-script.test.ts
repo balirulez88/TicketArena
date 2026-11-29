@@ -30,7 +30,7 @@ case "$1" in
   up) exit "\${STUB_UP_STATUS:-0}" ;;
   down) exit 0 ;;
   exec) echo '"sync_always": true' ;;
-  logs) exit 0 ;;
+  logs) cat "$STUB_DIR/logs.txt" ;;
   run)
     case " $* " in
       *" loadtest fixture "*) cat "$STUB_DIR/fixture.json" ;;
@@ -85,6 +85,7 @@ beforeEach(() => {
     chmodSync(path.join(stubDir, name), 0o755);
   }
   writeFileSync(path.join(stubDir, "fixture.json"), JSON.stringify(FIXTURE));
+  writeFileSync(path.join(stubDir, "logs.txt"), "");
 });
 
 afterEach(() => {
@@ -158,11 +159,59 @@ describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
       ".fixture.json",
       ".log-summary.txt",
       ".nats.txt",
+      ".netstat.txt",
       ".report.json",
       ".stats.txt",
       ".verdict.json",
     ]);
     expect(result.calls.at(-1)).toMatch(/^down --volumes/);
+  });
+
+  it("writes the storm's log summary: errors by cause and path, the entry's errors, event-loop delay", () => {
+    const procedureFailed = (path: string, message: string) =>
+      JSON.stringify({
+        level: 50,
+        name: "web",
+        path,
+        err: { type: "TRPCError", message },
+        msg: "tRPC procedure failed",
+      });
+    const delay = (maxMs: number) =>
+      JSON.stringify({
+        level: 30,
+        name: "event-loop",
+        msg: "event loop delay",
+        p99Ms: maxMs - 100,
+        maxMs,
+      });
+    const unavailable = `The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms`;
+    writeFileSync(
+      path.join(stubDir, "logs.txt"),
+      [
+        procedureFailed("queue.status", unavailable),
+        procedureFailed("queue.status", unavailable),
+        procedureFailed("queue.join", "timeout exceeded when trying to connect"),
+        `172.18.0.9:41234 [29/Nov/2026:10:00:00.123] entry web/web3 0/50001/-1/-1/50001 503 217 - - sQ-- 3000/3000/2900/32/0 0/2868 "GET /api/trpc/queue.status?input=%7B%7D HTTP/1.1"`,
+        "[WARNING]  (8) : Server web/web3 is going DOWN for maintenance.",
+        delay(40),
+        delay(1_600),
+        "",
+      ].join("\n"),
+    );
+
+    const result = run(["queue-storm"], stormReport(10));
+
+    expect(result.status, result.stderr).toBe(0);
+    const summary = result.files.find((name) => name.endsWith(".log-summary.txt")) ?? "";
+    expect(readFileSync(path.join(resultsDir, summary), "utf8").split("\n")).toEqual([
+      "event loop delay: 2 samples, worst p99 1500 ms, worst max 1600 ms, 1 samples with max over 1000 ms",
+      `2\terror | tRPC procedure failed | queue.status | ${unavailable}`,
+      "1\terror | tRPC procedure failed | queue.join | timeout exceeded when trying to connect",
+      "1\thaproxy | 503 sQ-- | GET /api/trpc/queue.status",
+      "1\thaproxy warning | Server web/web3 is going DOWN for maintenance.",
+      "",
+    ]);
+    expect(result.calls).toContain("logs --no-log-prefix web worker entry");
   });
 
   it("exits 1 when the storm admitted more in one second than admitRate, though k6 passed", () => {

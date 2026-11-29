@@ -75,8 +75,15 @@ below shows what is built.
   admitting 19 in one second while the token bucket held), and passed scaled to 500 VUs; the hot
   seat oversold nothing in four runs (pool-bound at about 4 s per hold; pool timeouts outside the
   booking runner surface as 500s); `sync_interval: always` adds about 6 to 9 ms to the relay's
-  median publish step. `run.sh` exits non-zero when a criterion fails (`loadtest verdict`);
-  reaching the 5,000-VU target is ticket 71.
+  median publish step. `run.sh` exits non-zero when a criterion fails (`loadtest verdict`).
+  Recorded on 2026-11-29 (ticket 71): the 5,000-VU storm **passed** with six web processes behind
+  one HAProxy entry that lets each process run at most 32 requests at once (0 5xx, 0 transport
+  errors, at most 10 admissions in any second over all 1,910 admissions of the run), at the cost
+  of about 8 s median latency queued in the entry on this 8-CPU host. The diagnosis behind it:
+  an overloaded web process's event loop stalls past the 1 s Redis command timeout (503s), its
+  `pg` pool times out in `queue.join` (500s) and its accept queue overflows (dial timeouts). The
+  ticker now admits at most `admitRate` in any sliding second by construction (ADR 0026,
+  proposed), and the storm report reads every admission from the admission log.
 - Admin: `/admin/login` checks `ADMIN_PASSWORD` and sets a signed `ta_admin` cookie (8 h); every
   attempt first takes the global admin limit (1 per 10 s, fails closed), and `/api/admin/logout`
   clears the cookie (a copied cookie stays valid until it expires). `proxy.ts` guards `/admin` and `adminProcedure` guards admin procedures (`UNAUTHORIZED`).
@@ -129,16 +136,16 @@ A buyer can hold up to 6 seats per event in one all-or-nothing action (the limit
 The `/grill-me` session settled every former open decision; see the
 [MVP spec](specs/ticketarena-mvp.md) and [ADRs 0004–0013](adr/index.md):
 
-| Former open decision        | Settled by                                                                                                                                     |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Broker                      | NATS JetStream behind `MessageBus` ([0004](adr/0004-nats-jetstream-message-bus.md))                                                            |
-| Outbox relay hosting        | Polling relay in one worker app on Fly.io ([0013](adr/0013-deployment-topology.md))                                                            |
-| Admission order and rate    | Random pre-queue, then FIFO; token bucket + `maxActive` ([0008](adr/0008-waiting-room-admission.md))                                           |
-| Queue position delivery     | Client polling every 3s ([0008](adr/0008-waiting-room-admission.md))                                                                           |
-| Seat holds, oversell        | Postgres rows, ordered `FOR UPDATE`, buyer advisory lock ([0005](adr/0005-postgres-seat-state-row-locks.md))                                   |
-| Payments, idempotency       | Simulated provider, saga + ledger, three layers ([0006](adr/0006-booking-saga-payment-ledger.md), [0007](adr/0007-three-layer-idempotency.md)) |
-| Identity                    | Anonymous sessions behind `IdentityService` ([0012](adr/0012-identity-service-seam.md))                                                        |
-| Deployment and load testing | Vercel, Neon, Upstash, Fly.io; k6 locally ([0013](adr/0013-deployment-topology.md))                                                            |
+| Former open decision        | Settled by                                                                                                                                                                 |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Broker                      | NATS JetStream behind `MessageBus` ([0004](adr/0004-nats-jetstream-message-bus.md))                                                                                        |
+| Outbox relay hosting        | Polling relay in one worker app on Fly.io ([0013](adr/0013-deployment-topology.md))                                                                                        |
+| Admission order and rate    | Random pre-queue, then FIFO; one-second window + `maxActive` ([0008](adr/0008-waiting-room-admission.md), [0026](adr/0026-strict-one-second-admission-window.md) proposed) |
+| Queue position delivery     | Client polling every 3s ([0008](adr/0008-waiting-room-admission.md))                                                                                                       |
+| Seat holds, oversell        | Postgres rows, ordered `FOR UPDATE`, buyer advisory lock ([0005](adr/0005-postgres-seat-state-row-locks.md))                                                               |
+| Payments, idempotency       | Simulated provider, saga + ledger, three layers ([0006](adr/0006-booking-saga-payment-ledger.md), [0007](adr/0007-three-layer-idempotency.md))                             |
+| Identity                    | Anonymous sessions behind `IdentityService` ([0012](adr/0012-identity-service-seam.md))                                                                                    |
+| Deployment and load testing | Vercel, Neon, Upstash, Fly.io; k6 locally ([0013](adr/0013-deployment-topology.md))                                                                                        |
 
 ## Open decisions
 
@@ -151,3 +158,4 @@ in the spec. Engineering decisions still open, from the technical-debt audit of 
 | The rejected branch on the public remote      | A maintainer decision (ticket 52 was closed as obsolete on 2026-11-28 with the frozen harness): preserve evidence, check for sensitive data, then the maintainer explicitly approves removing it (TD-059). Pushing rejected work is off by default ([ADR 0021](adr/0021-rejected-work-is-not-published-by-default.md)) |
 | A global, fail-closed debt gate               | Decided: [ADR 0020](adr/0020-global-fail-closed-debt-hold.md). TD-059 holds every ticket not `ready-for-human` (`Blocks: ALL_AGENT_TICKETS`); no Ralph run starts until it is resolved                                                                                                                                 |
 | Recovering ticket 54's container-rejected run | Ticket 54's unblock conditions: the dependency lands on `main` by a reviewed chore commit first                                                                                                                                                                                                                        |
+| Accepting ADR 0026                            | A maintainer decision: ticket 71 built the strict one-second admission window that replaces ADR 0008's token bucket and proposed [ADR 0026](adr/0026-strict-one-second-admission-window.md); accept it or supersede it                                                                                                 |

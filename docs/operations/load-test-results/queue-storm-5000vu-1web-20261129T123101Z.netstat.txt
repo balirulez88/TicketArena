@@ -1,0 +1,14 @@
+entry:1 ListenOverflows=0
+entry:1 ListenDrops=0
+entry:1 TCPAbortOnData=33
+entry:1 TCPAbortOnClose=0
+entry:1 TCPAbortOnMemory=0
+entry:1 TCPAbortOnTimeout=0
+entry:1 TCPAbortOnLinger=0
+web:1 ListenOverflows=158811
+web:1 ListenDrops=158811
+web:1 TCPAbortOnData=1
+web:1 TCPAbortOnClose=743
+web:1 TCPAbortOnMemory=0
+web:1 TCPAbortOnTimeout=0
+web:1 TCPAbortOnLinger=0

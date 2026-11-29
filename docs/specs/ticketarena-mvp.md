@@ -472,12 +472,13 @@ Principle: **replaying processed messages is acceptable; silently skipping unpro
 - Redis per event (all mutations are Lua scripts, all keys carry a configurable prefix):
   - queue ZSET: score is a random value in `[0, 1)` for joins before `onSaleAt` (injected
     `Random`), `1 + sequence` afterwards; `ZADD NX`, so refresh and second tabs keep the position.
-  - token bucket: `admitRate` tokens/s, burst `admitRate`.
+  - admission log: every ticker admission's `jti` with its time, kept 30 min; no sliding second
+    holds more than `admitRate` of them (ADR 0026, which replaced the token bucket).
   - active ZSET: member `sessionId`, score `lastSeenAt`, bounded by `maxActive`.
   - admitted set: `jti` with expiry.
   - counters for booking metrics.
-- **Admission ticker** (worker, every 1s): admits from the queue head while tokens and
-  `maxActive` allow, and no one before the event's `onSaleAt`, so the pre-queue is admitted in its
+- **Admission ticker** (worker, every 1s): admits from the queue head while the one-second window
+  and `maxActive` allow, and no one before the event's `onSaleAt`, so the pre-queue is admitted in its
   random order; admitted sessions enter the active set. The web app mints the JWT on the
   admitted session's next `queue.status` poll.
 - **Admission token:** JWT HS256 (`ADMISSION_SECRET`), claims `sub = sessionId`, `eid = eventId`,

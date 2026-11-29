@@ -13,15 +13,20 @@ Compose ([ADR 0013](../adr/0013-deployment-topology.md): free tiers would rate-l
 (`ticketarena-load`) with its own volumes and **no host ports**. It never touches the
 `pnpm infra:up` services, their data or their ports, and `pnpm infra:up` does not start it.
 
-| Service                      | What                                                                                                                                                                                                                                                                                          |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `postgres`, `redis`, `nats`  | `extends` the services of `docker-compose.yml` (same images, health checks); NATS reads `NATS_CONF`, default `infra/nats/nats.conf`                                                                                                                                                           |
-| `migrate`                    | `prisma migrate deploy` once, from the worker image                                                                                                                                                                                                                                           |
-| `worker`                     | the production worker image (`infra/fly/worker/Dockerfile`), `ADMIT_RATE_PER_SECOND` / `MAX_ACTIVE` from the environment                                                                                                                                                                      |
-| `web`                        | `next start` from `infra/load/web.Dockerfile`: **one** Node process with the default `pg` pool (10 connections), production mode; Vercel scales this horizontally, the local stack does not                                                                                                   |
-| `web-metrics`                | the booking counters' Upstash-compatible REST endpoint, inside `web`'s network namespace: `parseServerEnv` accepts plain http only to `localhost`                                                                                                                                             |
-| `loadtest` (profile `tools`) | `pnpm --filter @ticketarena/worker loadtest` from the worker image: `fixture` creates a run's events; `storm-report` and `hot-seat-report` judge the run from Redis and Postgres (`apps/worker/src/load-test/`, tested at its seam in `fixture.test.ts`, `report.test.ts`, `command.test.ts`) |
-| `k6` (profile `tools`)       | `grafana/k6:2.4.0`, the only k6 used (never a host install), running `infra/load/k6/*.js`                                                                                                                                                                                                     |
+| Service                      | What                                                                                                                                                                                                                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `postgres`, `redis`, `nats`  | `extends` the services of `docker-compose.yml` (same images, health checks); NATS reads `NATS_CONF`, default `infra/nats/nats.conf`                                                                                                                                                                                      |
+| `migrate`                    | `prisma migrate deploy` once, from the worker image                                                                                                                                                                                                                                                                      |
+| `worker`                     | the production worker image (`infra/fly/worker/Dockerfile`), `ADMIT_RATE_PER_SECOND` / `MAX_ACTIVE` from the environment                                                                                                                                                                                                 |
+| `web`                        | `next start` from `infra/load/web.Dockerfile`, `WEB_REPLICAS` replicas (default 1), each **one** Node process with the default `pg` pool (10 connections), production mode: Vercel scales the web app out by instances, the replicas stand in for them                                                                   |
+| `entry`                      | `haproxy:3.4.8-alpine` (`infra/load/haproxy.cfg`), the one entry point k6 talks to: least-connections over every `web` replica (filled from Docker's DNS), **at most 32 requests at a time per process** with the rest queued (50 s queue timeout), shared upstream connections, no retry, only abnormal requests logged |
+| `web-metrics`                | the booking counters' Upstash-compatible REST endpoint; `parseServerEnv` accepts plain http only to `localhost`, so each web process forwards `localhost:8079` to it                                                                                                                                                     |
+| `loadtest` (profile `tools`) | `pnpm --filter @ticketarena/worker loadtest` from the worker image: `fixture` creates a run's events; `storm-report` and `hot-seat-report` judge the run from Redis and Postgres (`apps/worker/src/load-test/`, tested at its seam in `fixture.test.ts`, `report.test.ts`, `command.test.ts`)                            |
+| `k6` (profile `tools`)       | `grafana/k6:2.4.0`, the only k6 used (never a host install), running `infra/load/k6/*.js` against `entry`                                                                                                                                                                                                                |
+
+Every web process preloads `infra/load/web-preload.mjs` (`NODE_OPTIONS=--import`, mounted, not in
+the image): it writes the process's event-loop delay (p50, p99, max) every 5 s and runs the
+`localhost:8079` forwarder. It is load-test tooling only; the web app knows nothing of it.
 
 `infra/nats/nats.conf` is never edited for a run: the durability-cost run mounts
 `infra/load/nats-sync-default.conf`, the same file without `sync_interval` (the nats-server
@@ -41,14 +46,22 @@ infra/load/run.sh hot-seat default        # NATS sync_interval at the nats-serve
 ```
 
 Overrides: `VUS`, `RAMP`, `HOLD` (storm), `DURATION`, `CHURN_SECONDS` (hot seat),
-`ADMIT_RATE_PER_SECOND`, `MAX_ACTIVE`, and `LOAD_TEST_RESULTS` (an absolute path) for where the
-results go. Each run writes to [`load-test-results/`](load-test-results/) under its own name,
-`<scenario>-<UTC time>` (a suffix when two start in the same second), so a rerun never overwrites a
-recorded baseline: `<name>.k6.json` (k6's metrics), `<name>.report.json` (what the stores say),
+`ADMIT_RATE_PER_SECOND`, `MAX_ACTIVE`, `WEB_REPLICAS` (web processes behind the entry; storm
+default 6, hot seat 1), `K6_BASE_URL` (`http://web:3000` with `WEB_REPLICAS=1` sends k6 straight
+to the one web process, the 2026-11-28 topology, for a diagnosis run), and `LOAD_TEST_RESULTS` (an
+absolute path) for where the results go. Each
+run writes to [`load-test-results/`](load-test-results/) under its own name,
+`<scenario>-<VUs>vu[-sync-<setting>]-<replicas>web-<UTC time>` (a suffix when two start in the
+same second), so a rerun never overwrites a recorded baseline: `<name>.k6.json` (k6's metrics), `<name>.report.json` (what the stores say),
 `<name>.verdict.json` (pass or fail per criterion), `<name>.fixture.json`, `<name>.nats.txt`,
-`<name>.stats.txt` (`docker stats` half-way) and `<name>.log-summary.txt` (web and worker
-warnings and errors counted by cause, `infra/load/log-summary.mjs`). Error kinds missing from a
-`k6.json` were never counted (0).
+`<name>.stats.txt` (`docker stats` half-way), `<name>.netstat.txt` (each container's TCP
+listen-queue overflows and drops, and the resets it sent, `TCPAbortOn*`) and `<name>.log-summary.txt`
+(`infra/load/log-summary.mjs`: the web processes' worst event-loop delay and how many 5 s samples
+passed the 1 s Redis command timeout; web and worker warnings and errors counted by message, tRPC
+path and cause chain; the entry's abnormal requests by status, termination state and request path,
+and its warnings). Every run keeps one;
+`run-script.test.ts` proves the storm run writes it from the stack's logs. Error kinds missing
+from a `k6.json` were never counted (0).
 
 **Exit status.** `run.sh` exits 0 only when every criterion of the scenario passed. It exits 1
 when k6 failed (99: a threshold failed; any other status: the run did not complete) or a store
@@ -59,7 +72,7 @@ first, and the stack is removed in every case, a failed start included (the clea
 before `up`). `run-script.test.ts` runs the real script with `docker` and `sleep` stubbed and
 proves both paths.
 
-The results recorded below (2026-11-28) predate the verdict and the per-run names: their files
+The 2026-11-28 results below predate the verdict and the per-run names: their files
 are named without a time, and the hot-seat k6 summaries call the possible stranded holds
 `release_failures`.
 
@@ -68,18 +81,24 @@ are named without a time, and the hot-seat k6 summaries call the possible strand
 **Queue storm** (`k6/queue-storm.js`). The fixture's storm event is on sale with its queue open.
 VUs ramp to `VUS` over 30 s and hold for 150 s. Each VU is one buyer with one session. It joins
 once, re-joins at once (a refresh), then polls `queue.status` every 3 s, and every fourth poll of
-a queued buyer is a re-join instead. Admitted buyers keep polling: the poll is their heartbeat, so
-no admission is reaped and the report can read all of them. The worker runs at `admitRate` 10
-with `MAX_ACTIVE` raised to 10,000, so `admitRate` is the only limit on admissions.
+a queued buyer is a re-join instead. Admitted buyers keep polling, as the event page does (the
+poll is their heartbeat). The worker runs at `admitRate` 10 with `MAX_ACTIVE` raised to 10,000,
+so `admitRate` is the only limit on admissions.
 
-- _No 5xx_: k6 counts every 5xx by tRPC code, and every transport failure (status 0).
+- _No 5xx, no transport errors_: k6 counts every 5xx by tRPC code (an entry 503/504 has none:
+  `http_5xx_untyped`), and every transport failure (status 0) by k6's error code
+  (`transport_dial_timeout` 1211, `transport_request_timeout` 1050, `transport_connection_refused`
+  1212, `transport_connection_reset` 1220, `transport_other`). Both are k6 thresholds (`count==0`).
 - _Refresh keeps the position_: a re-join answering a later position than the buyer's last one is
   a `refresh_position_regressions` count; it must stay 0.
-- _Admissions never exceed `admitRate`_: `loadtest storm-report` reads every live admission from
-  Redis (the admitted set scores each `jti` with `admittedAt + 30 min`). Two readings:
+- _Admissions never exceed `admitRate`_: `loadtest storm-report` reads every admission of the run
+  from the event's admission log, which the admit script writes as it grants each one and keeps
+  when the slot is later freed or reaped (ADR 0026); `admissions` is how many it read and
+  `liveAdmissions` how many of them were still in the admitted set at the end. Two readings:
   `maxInAnySecond` (most admissions in any sliding one-second window, the strict reading, which
-  must be ≤ `admitRate`) and `maxBucketExcess` (the token bucket's own bound from ADR 0008, burst
-  `admitRate` plus `admitRate` per second, over every run of consecutive ticks; ≤ 0 means it held).
+  must be ≤ `admitRate`) and `maxBucketExcess` (ADR 0008's former token-bucket bound, burst
+  `admitRate` plus `admitRate` per second, over every run of consecutive ticks; ≤ 0 means it held),
+  reported separately.
 
 **Hot seat** (`k6/hot-seat.js`). 500 VUs, 60 s, on the fixture's 10 seats. The event is on sale
 with its queue closed, so `queue.join` + `queue.status` admit each buyer at once. A buyer picks a
@@ -240,16 +259,125 @@ local setup, not a capacity claim. Reaching the 5,000-VU target, with the 5xx an
 errors explained and the admission limit checked against every admission of the run, is
 [ticket 71](../../issues/71-queue-storm-5k-target.md).
 
+## Results (2026-11-29, ticket 71: queue storm at 5,000 VUs)
+
+The same machine as on 2026-11-28 (Windows 10, Docker Desktop on WSL 2 with 8 CPUs and
+15.6 GiB, k6 on the same host). Every run is the storm at 5,000 VUs (ramp 30 s, hold 150 s,
+`admitRate` 10, `MAX_ACTIVE` 10,000) with this ticket's code: the one-second admission window
+(ADR 0026), the admission log read by the report, the log summary and the TCP counters. Latencies
+are k6's own percentiles of `http_req_duration` in ms. Raw files are in
+[`load-test-results/`](load-test-results/) under the names in the first row.
+
+| Run                                                  | 1a: one web process, direct (the 2026-11-28 topology)                                                      | 1b: the same, again                                                                                   | 2: six web processes behind nginx, no per-process limit                | 3: six web processes behind HAProxy, 32 per process | 4: as 3, `infra/load/run.sh queue-storm` defaults (the criterion run) |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------- |
+| Files `queue-storm-5000vu-…`                         | `1web-20261129T120817Z`                                                                                    | `1web-20261129T123101Z`                                                                               | `6web-20261129T121318Z`                                                | `6web-20261129T122021Z`                             | `6web-20261129T122456Z`                                               |
+| Load                                                 | 190.1 s, 59,996 requests (316/s)                                                                           | 190.0 s, 58,800 requests (309/s)                                                                      | 190.0 s, 94,051 requests (495/s)                                       | 189.4 s, 88,542 requests (467/s)                    | 189.9 s, 81,442 requests (429/s)                                      |
+| All requests p50 / p95 / p99                         | 5,273 / 22,879 / 54,886                                                                                    | 3,805 / 24,085 / 54,890                                                                               | 1,480 / 43,383 / 56,791                                                | 6,740 / 9,057 / 10,051                              | **8,000 / 9,597 / 10,036**                                            |
+| `queue.status` p50 / p95 / p99                       | 5,477 / 7,992 / 9,322                                                                                      | 4,013 / 7,650 / 19,911                                                                                | 1,501 / 43,004 / 55,316                                                | 6,788 / 9,168 / 10,091                              | 8,054 / 9,644 / 10,053                                                |
+| `queue.join` (first) p50 / p95 / p99                 | 0 / 54,424 / 58,965 (failed dials time 0)                                                                  | 0 / 53,913 / 58,963                                                                                   | 1,702 / 47,730 / 59,993                                                | 4,225 / 8,088 / 9,122                               | 4,565 / 9,292 / 9,505                                                 |
+| Re-join (refresh) p50 / p95 / p99                    | 4,824 / 8,081 / 12,451                                                                                     | 3,048 / 6,477 / 19,291                                                                                | 1,366 / 42,896 / 56,397                                                | 6,680 / 8,997 / 9,855                               | 8,073 / 9,555 / 10,025                                                |
+| 5xx                                                  | **21,495 (35.8 %)**: 18,860 `SERVICE_UNAVAILABLE` 503 (31.4 %), 2,635 `INTERNAL_SERVER_ERROR` 500 (4.4 %)  | **17,529 (29.8 %)**: 16,232 503 (27.6 %), 1,297 500 (2.2 %)                                           | **2,512 (2.7 %)**: 1,894 503 (2.0 %), 618 untyped 504 of nginx (0.7 %) | 0                                                   | **0**                                                                 |
+| Transport errors                                     | **11,507 (19.2 %)**: 8,704 dial timeouts (14.5 %), 1,910 resets (3.2 %), 893 60 s request timeouts (1.5 %) | **12,988 (22.1 %)**: 9,693 dial timeouts (16.5 %), 2,308 resets (3.9 %), 987 request timeouts (1.7 %) | **589 (0.6 %)**, all 60 s request timeouts                             | 0                                                   | **0**                                                                 |
+| 4xx                                                  | 0                                                                                                          | 0                                                                                                     | 0                                                                      | 0                                                   | 0                                                                     |
+| Refresh checks / position regressions                | 4,836 / 0                                                                                                  | 5,350 / 0                                                                                             | 19,320 / **1**                                                         | 18,314 / 0                                          | **17,261 / 0**                                                        |
+| Status polls answering `NOT_QUEUED`                  | 41                                                                                                         | 46                                                                                                    | 43                                                                     | 6                                                   | 13                                                                    |
+| Admissions read (still live at end)                  | 1,960 (1,960)                                                                                              | 1,930 (1,930)                                                                                         | 1,900 (1,899)                                                          | 1,900 (1,900)                                       | **1,910 (1,910)**                                                     |
+| Ticks / max per tick / max in any 1 s                | 196 / 10 / 10                                                                                              | 193 / 10 / 10                                                                                         | 190 / 10 / 10                                                          | 190 / 10 / 10                                       | 191 / 10 / **10**                                                     |
+| Shortest tick gap / bucket excess / mean             | 1,000 ms / 0 / 9.96 per s                                                                                  | 1,000 ms / 0 / 9.90 per s                                                                             | 1,001 ms / 0 / 9.81 per s                                              | 1,003 ms / 0 / 9.87 per s                           | 1,000 ms / 0 / 9.81 per s                                             |
+| VUs that saw `ADMITTED`                              | 1,442                                                                                                      | 1,701                                                                                                 | 1,744                                                                  | 1,764                                               | 1,786                                                                 |
+| Event-loop delay: worst p99 / max (samples over 1 s) | 3,773 / 3,773 ms (18 of 37)                                                                                | 2,844 / 2,844 ms (17 of 38)                                                                           | 1,180 / 1,427 ms (7 of 257)                                            | 845 / 1,409 ms (4 of 254)                           | 511 / 1,258 ms (3 of 258)                                             |
+| Web listen-queue overflows                           | 137,823                                                                                                    | 158,811                                                                                               | 27,054 (on five of the six)                                            | 0                                                   | 0                                                                     |
+| CPU half-way                                         | web 114 %, k6 33 %, Redis 8 %                                                                              | web 116 %, k6 56 %, Redis 6 %                                                                         | web 77–140 % each, k6 56 %, entry 20 %                                 | web 82–100 % each, k6 55 %, entry 60 %              | web 75–116 % each, k6 48 %, entry 53 %                                |
+
+Run 2's nginx entry (round-robin, kept-alive upstream connections, no limit per process) was
+replaced by HAProxy after it; its configuration is not in the repository any more, its raw files
+are.
+
+### What causes the errors (measured)
+
+Runs 1a and 1b reproduce the 2026-11-28 failure (32 % 5xx, 31 % transport errors then; 30–36 %
+and 19–22 % now) and, with the log summaries and the TCP counters, attribute every kind:
+
+- **503 `SERVICE_UNAVAILABLE`: the web process's own event loop, not Redis.** Every one is a
+  `RedisUnavailableError` from the web process's Redis client (the logged causes add up to the
+  k6 count: 18,878 against 18,860 in 1a, 16,240 against 16,232 in 1b), while Redis sat at 6–8 %
+  CPU. The event loop stalled for up to 3.8 s (1a) and 2.8 s (1b), and about half of the 5 s
+  samples had a stall over 1 s. A chain follows: a reply waiting behind the stall misses the 1 s
+  command timeout (22 and 24 logged `command timed out after 1000 ms`); the lazy connection then
+  destroys the shared client, which fails every command in flight on it (`Disconnects client`:
+  5,874 and 5,437); and the new connection cannot finish its handshake within the 2 s connect
+  timeout while the loop is still stalled (`connect timed out after 2000 ms`: 12,723 and 10,098;
+  node-redis's own `Connection timeout`: 259 and 681), so every call in that window fails. The
+  timeout misses are few; the teardowns and failed reconnects they set off are the bulk.
+- **500 `INTERNAL_SERVER_ERROR`: the `pg` pool in `queue.join`'s event lookup.** 2,639 (1a) and
+  1,301 (1b) logged `queue.join` failures `timeout exceeded when trying to connect`, the pool (10
+  connections per process) not handing out a connection in time; k6 counted 2,635 and 1,297
+  500s. `queue.join` is the only storm call that reads the database.
+- **Dial timeouts: the web process's accept queue.** The web container's kernel dropped 137,823
+  (1a) and 158,811 (1b) connection attempts because the listen queue was full (`ListenOverflows`
+  = `ListenDrops`); a stalled event loop does not accept. A dropped SYN is retried, so the kernel
+  counts more drops than k6 counts failed dials (8,704 and 9,693).
+- **Connection resets: the web process closing connections.** Run 1b's web container sent 743
+  resets by closing sockets with unread data (`TCPAbortOnClose`; k6 counted 2,308 resets). The
+  rest are not counted separately; they are consistent with the kernel answering a request sent
+  onto a kept-alive connection the process had already closed (Node closes an idle connection
+  after 5 s; a VU sleeps 3 s, and its next request may wait behind the stall).
+- **60 s request timeouts: requests not answered before k6 gave up.** 893 and 987, all first
+  `queue.join` calls (every other call finished within 23 s; the join's p99 is 59 s, waiting for
+  a pool connection behind the stalled loop); the web process logged 1,021 and 1,048
+  `queue.join` failures `aborted`, the request torn down after the client left. k6 never saw
+  those as 500s.
+
+Scaling out alone (run 2) did not remove them. nginx handed each process every request it had
+(about 3,000 in flight across six processes: throughput times mean latency), so each loop still stalled past 1 s (7 samples)
+and the same chain gave 1,894 503s. The 618 untyped 5xx were nginx's own 504 after its 10 s
+connect timeout (478 + 140 logged `upstream timed out while connecting`) to processes whose accept
+queues overflowed (27,054 drops), and the 589 transport errors were requests k6 gave up on at
+60 s (217 `queue.join` logged `aborted`). Its one position regression came with its one admission
+that was no longer live at the end (1,900 read, 1,899 live), consistent with a buyer admitted while
+its polls failed, reaped after 90 s, and queued at the back by its next re-join; the admission log
+still counted that admission, which the 2026-11-28 report (live set only) would have missed.
+
+What removed them (runs 3 and 4): HAProxy lets each process run at most 32 requests at a time and
+queues the rest in the entry, as a serverless platform bounds the requests per instance. The
+event loop's worst p99 stayed at 511–845 ms, no Redis call timed out, the pool never timed out,
+and no connection was dropped. The cost is latency: the wait moved into the entry's queue, so
+the median request took 6.7–8.0 s and the p99 about 10 s. Throughput is this host's: 429–467
+requests/s with all 8 CPUs busy (six web processes at 75–116 % each, k6 and the entry about 50 %
+each); 5,000 buyers polling every 3 s would offer about 1,670/s if answered at once. The margin is
+thin: run 4 still had three 5 s samples with a stall over 1 s (worst 1.26 s), without a Redis call
+timing out, so a slower host or a larger storm would bring the 503s back before the queue grew.
+The entry's own health check (a `wget` with a 3 s timeout) waited in the same queue and gave up
+31 times; it is not storm traffic.
+
+The admission window held in every run: never more than 10 admissions in any sliding second,
+over every admission of the run (1,900–1,960 read from the admission log), with the shortest tick
+gap 1,000–1,003 ms and the mean 9.81–9.96 per second.
+
+### Criteria (ticket 71)
+
+| Criterion                                                                                     | Result     | Measured                                                                                                                                                                                                                                                                                                                          |
+| --------------------------------------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 5xx and transport errors at 5,000 VUs diagnosed by cause; every storm run keeps a log summary | **PASSED** | Each 503, 500 and transport-error kind attributed above from runs 1a, 1b and 2; every run's `log-summary.txt` and `netstat.txt` are in `load-test-results/`, and `run-script.test.ts` proves the storm run writes the summary.                                                                                                    |
+| Every admission captured as it happens; the report judges the strict limit over all of them   | **PASSED** | The report reads the admission log (`admissions`, with `liveAdmissions` beside it); run 2 counted an admission no longer live. `report.test.ts` proves a freed, released and reaped admission still counts.                                                                                                                       |
+| The strict one-second limit holds by construction                                             | **PASSED** | ADR 0026 (proposed) replaces the token bucket with a sliding one-second window in the admit script; `queue-store-contract.ts` and `queue-service.test.ts` prove it with a controlled clock, ticks 997–999 ms apart included. Every run: max 10 in any second.                                                                     |
+| The 5,000-VU storm passes against the local stack, scaled out as needed (`run.sh` exits 0)    | **PASSED** | Run 4, `infra/load/run.sh queue-storm` with its defaults: exit 0, six web processes behind one HAProxy entry (32 requests per process), 0 5xx, 0 transport errors, 0 regressions in 17,261 refresh checks, at most 10 admissions in any second over 1,910. Latency is not a criterion: p50 / p95 / p99 8,000 / 9,597 / 10,036 ms. |
+
+The 2026-11-28 verdict above stays **FAILED**: it is the result of one web process without an
+entry, and runs 1a and 1b fail the same way today.
+
 ## Known limits of these runs
 
-- One host runs everything, k6 included. A single web process stands in for Vercel's horizontal
-  scaling, so the 5,000-VU result measures this machine's one process, not production capacity.
+- One host runs everything, k6 included. `WEB_REPLICAS` web processes behind one HAProxy entry stand
+  in for Vercel's horizontal scaling, but they share the host's CPUs with k6, Postgres, Redis and
+  the worker, so a result measures this machine, not production capacity. The 2026-11-28 runs
+  used one web process and no entry.
 - The hot seat's churn (release, then race again) is this suite's own design. It makes 10 seats
   generate enough holds and outbox rows to measure, so outcomes depend on when winners release.
-- The admission check reads live admissions only. A buyer reaped during the run (its polls kept
-  failing for 90 s, the likely source of the `NOT_QUEUED` answers under overload) drops out of
-  the admitted set, so the storm report can undercount admissions, never overcount them. A
-  storm pass is therefore a pass for the admissions still live at the end; a pass for the whole
-  run needs the full admission history (ticket 71).
+- The 2026-11-28 admission check read live admissions only: a buyer reaped during the run (its
+  polls kept failing for 90 s) had dropped out of the admitted set, so those readings could
+  undercount. Since ticket 71 the report reads the admission log, every admission of the last
+  30 minutes whether freed or not, so a storm run longer than 30 minutes would lose its earliest
+  admissions.
 - The hot-seat oversell check is one snapshot of the final database state. It cannot see two
   holds that overlapped on one seat and were gone by the end.

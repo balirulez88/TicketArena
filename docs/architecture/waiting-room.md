@@ -2,7 +2,8 @@
 
 [← Architecture](index.md)
 
-Decisions: [ADR 0002](../adr/0002-redis-waiting-room.md), [ADR 0008](../adr/0008-waiting-room-admission.md).
+Decisions: [ADR 0002](../adr/0002-redis-waiting-room.md), [ADR 0008](../adr/0008-waiting-room-admission.md),
+[ADR 0026](../adr/0026-strict-one-second-admission-window.md) (proposed: the one-second window).
 Code: `packages/waiting-room` (module), `apps/web/src/server/routers/queue.ts` (API),
 `apps/web/src/server/queue-store.ts` (wiring), `apps/web/src/server/admission-token.ts` and
 `admittedProcedure` in `apps/web/src/server/trpc.ts` (admission token),
@@ -10,7 +11,7 @@ Code: `packages/waiting-room` (module), `apps/web/src/server/routers/queue.ts` (
 `apps/worker/src/redis.ts` (bounded Redis clients).
 
 Built so far: join, status and leave, with fair ordering; admission from the queue head by a
-worker ticker (token bucket plus `maxActive`), active slots with heartbeats, and slot freeing on
+worker ticker (a sliding one-second window plus `maxActive`), active slots with heartbeats, and slot freeing on
 leave, order placed and reaping, which revokes the admission `jti`; immediate admission once the
 queue has closed; the signed admission token (JWT cookie) minted on the admitted session's
 status poll; and `booking.holdSeats` gated by it (`admittedProcedure`); all on two
@@ -41,7 +42,7 @@ worker keep running.
 `QueueService.join` results: before `queueOpensAt` `{ status: "NOT_OPEN", queueOpensAt }` (nothing is queued
 and no one is admitted; the page can say when to come back); from `queueClosesAt` on
 `{ status: "ADMISSIBLE" }` (admitted at once: the session gets a slot and a `jti` outside the
-queue, the token bucket and `maxActive`, or keeps the slot and `jti` it already holds; nothing is
+queue, the admission window and `maxActive`, or keeps the slot and `jti` it already holds; nothing is
 queued); in the window
 `[queueOpensAt, queueClosesAt)` `{ status: "QUEUED", position, etaSeconds }`, or
 `{ status: "ADMITTED" }` when the session already holds a slot (nothing is queued; its slot and
@@ -61,15 +62,15 @@ All keys start with the store's configurable `prefix` (the web app uses none; ea
 its own). `{eventId}` is a hash tag so an event's keys share one cluster slot, which multi-key
 scripts need.
 
-| Key                                          | Type    | Content                                                            |
-| -------------------------------------------- | ------- | ------------------------------------------------------------------ |
-| `<prefix>waiting-room:{<eventId>}:queue`     | ZSET    | member = session id, score = join score (see below)                |
-| `<prefix>waiting-room:{<eventId>}:seq`       | counter | source of the `1 + sequence` scores of later joins                 |
-| `<prefix>waiting-room:{<eventId>}:active`    | ZSET    | active slots: member = session id, score = `lastSeenAt` (epoch ms) |
-| `<prefix>waiting-room:{<eventId>}:bucket`    | HASH    | token bucket: `tokens` (fractional), `ts` = last refill (epoch ms) |
-| `<prefix>waiting-room:{<eventId>}:admission` | HASH    | session id → its admission `jti`                                   |
-| `<prefix>waiting-room:{<eventId>}:admitted`  | ZSET    | admitted set: member = `jti`, score = expiry (epoch ms)            |
-| `<prefix>waiting-room:{<eventId>}:holders`   | HASH    | `jti` → its session id (the reverse of `admission`)                |
+| Key                                              | Type    | Content                                                                     |
+| ------------------------------------------------ | ------- | --------------------------------------------------------------------------- |
+| `<prefix>waiting-room:{<eventId>}:queue`         | ZSET    | member = session id, score = join score (see below)                         |
+| `<prefix>waiting-room:{<eventId>}:seq`           | counter | source of the `1 + sequence` scores of later joins                          |
+| `<prefix>waiting-room:{<eventId>}:active`        | ZSET    | active slots: member = session id, score = `lastSeenAt` (epoch ms)          |
+| `<prefix>waiting-room:{<eventId>}:admission-log` | ZSET    | admission log: member = `jti`, score = `admittedAt` (epoch ms), kept 30 min |
+| `<prefix>waiting-room:{<eventId>}:admission`     | HASH    | session id → its admission `jti`                                            |
+| `<prefix>waiting-room:{<eventId>}:admitted`      | ZSET    | admitted set: member = `jti`, score = expiry (epoch ms)                     |
+| `<prefix>waiting-room:{<eventId>}:holders`       | HASH    | `jti` → its session id (the reverse of `admission`)                         |
 
 `holders` lets the reaper go from an expired `jti`, found by its `admitted` score, to the slot it
 must free. Every script that writes or removes an `admission` entry writes or removes the matching
@@ -96,18 +97,22 @@ data. Times come from the injected clock (epoch ms), never Redis `TIME`.
 - **leave**: `ZREM` from the queue, then frees the slot and revokes its `jti` like
   **releaseSlot**, in one script, so the ticker cannot admit the member between the two; returns
   whether the member was queued or held a slot.
-- **admit**: refills the bucket by `elapsed × admitRate / 1000` up to the burst `admitRate` (a
-  bucket seen for the first time is full; a clock that steps back refills nothing), then admits
-  `min(floor(tokens), maxActive − active, jtis supplied)` members with `ZPOPMIN`: each enters
-  `active` at `now` and gets its `jti` in `admission` and in `admitted` with expiry
-  `now + 30 min` (and in `holders`); one token is spent per admitted member (an empty queue
-  spends none). Re-admitting a member that still holds a slot replaces its old `jti`.
+- **admit** (ADR 0026): trims the admission log of entries older than 30 min, counts the
+  admissions logged less than 1,000 ms before `now` (an entry stamped after `now`, from a clock
+  that stepped back, counts too), then admits
+  `min(admitRate − that count, maxActive − active, jtis supplied)` members with `ZPOPMIN`: each
+  enters `active` at `now`, gets its `jti` in `admission` and in `admitted` with expiry
+  `now + 30 min` (and in `holders`), and is logged at `now` in `admission-log`. So two ticks less
+  than a second apart never admit more than `admitRate` between them. An empty queue writes
+  nothing. Re-admitting a member that still holds a slot replaces its old `jti`. The log keeps an
+  admission when its slot is freed (leave, release, reaping), so it is the event's admission
+  history of the last 30 min, which the storm report reads; at most `admitRate × 1,800` entries.
 - **admitImmediately** (queue closed): if the member holds a slot whose admission is still valid,
   nothing changes (a new `jti` would revoke the token in use); a slot whose admission expired
   before the reaper ran has its old `jti` removed and is replaced; otherwise `ZREM` from the
   queue, then the slot, the `admission`
   entry and the `jti` with expiry `now + 30 min`, like one admission of **admit** but without the
-  bucket or `maxActive`.
+  window, the admission log or `maxActive`.
 - **admission** (read-only): the member's `jti` and its expiry, only while it holds a slot and
   the admission has not expired by `now`, so an expired admission is never reported or minted
   into a token while it waits for the reaper; `QueueService.status` uses it for the token.
@@ -128,7 +133,8 @@ data. Times come from the injected clock (epoch ms), never Redis `TIME`.
   the call until none remain or `REAP_BUDGET.maxBatches` calls are spent; the rest waits for the
   next pass, and other queue operations run between the calls.
 - **clearEvent**: `DEL` of all seven keys of the event in one script, as if no one had joined (the
-  bucket starts full again); `admin.resetDemo` uses it for the demo event.
+  admission log, and with it the window, starts empty); `admin.resetDemo` uses it for the demo
+  event.
 - **isAdmitted** / **counts**: the `jti`'s `ZSCORE` against `now`; `ZCARD` of `queue` and
   `active` in one snapshot.
 
@@ -143,11 +149,12 @@ the server's script cache lacks it. Its errors name the command and the cause, n
 joins, `ZADD NX` re-joins, a re-join by an admitted member (`ADMITTED`, same `jti`, one slot,
 also racing a ticker on another connection) and by a member whose slot was freed (back of the
 queue), leave, prefix isolation and a race of concurrent joins on separate
-connections; admission order and `jti`s, bucket burst and refill, the `maxActive` cap, heartbeat,
+connections; admission order and `jti`s, the one-second window (a full second, a partial one, a
+clock that steps back), the `maxActive` cap, heartbeat,
 slot release and reaping with revocation, bounded reap calls (one call frees at most the batch
 from a larger set; repeated calls free every idle or expired slot and nothing else), admission
 expiry, and a race of concurrent admit
-ticks on separate connections that never exceeds the bucket or `maxActive` (AT-38). `redis-queue-store.test.ts` runs it against real Redis and
+ticks on separate connections that never exceeds `admitRate` per second or `maxActive` (AT-38). `redis-queue-store.test.ts` runs it against real Redis and
 `upstash-queue-store.test.ts` against an Upstash-compatible endpoint: the `redis-http` service in
 `docker-compose.yml` (serverless-redis-http in front of the same Redis), which `pnpm infra:up` and
 CI start. Adapter-specific tests cover the stored key layout and scores, and for Upstash the
@@ -167,9 +174,11 @@ CI start. Adapter-specific tests cover the stored key layout and scores, and for
   slot was freed (leave, order placed, reaping) holds none, so it joins at the back like anyone.
 - **One member per session:** the member is `principal.sessionId`, the admission token's
   `sub`. A guest who clears cookies is a new session and joins at the back.
-- **Admission is bounded (AT-38):** admissions never exceed `admitRate` per second (burst
-  `admitRate`) nor `maxActive` active slots, even with several tickers (workers) at once: the
-  refill, the cap check and the pop are one script against one bucket.
+- **Admission is bounded (AT-38, ADR 0026):** no sliding one-second window of the ticker's clock
+  ever holds more than `admitRate` admissions, and no tick fills more than `maxActive` active
+  slots, even with several tickers (workers) at once: the window count, the cap check, the pop
+  and the log write are one script against one admission log. Ticks 997–999 ms apart (an early
+  timer) therefore admit `admitRate` every other tick, not `admitRate` each.
 - **No admission before the on-sale:** the ticker admits no one before the event's `onSaleAt`, so
   the randomized pre-queue is admitted in its random order, not in order of arrival.
 - **No admission before the queue opens:** `join` before `queueOpensAt` answers `NOT_OPEN` and

@@ -1114,3 +1114,27 @@ May the disposable local load stack use fixed throwaway secrets?
 Assumed: Yes, local only, never deployed
 
 Answer: Decided (2026-11-29, PR #23 review): Yes: fixed throwaway credentials are acceptable in this local, disposable Compose stack with no published host ports.
+
+## 2026-11-29 12:40 ticket 71
+
+Does the strict sliding one-second window replace ADR 0008's token bucket or sit beside it?
+
+Assumed: It replaces it (the window always implies the bucket bound); superseding ADR 0026 is Proposed and listed as an open decision
+
+Answer: (open)
+
+## 2026-11-29 12:40 ticket 71
+
+How is the local stack scaled out for the 5,000-VU storm?
+
+Assumed: Six web replicas behind one HAProxy entry capped at 32 requests per process (least-connections, 50 s queue timeout, no retries); hot seat stays at one web replica
+
+Answer: (open)
+
+## 2026-11-29 12:40 ticket 71
+
+How long is the admission log kept?
+
+Assumed: For the 30-minute admission TTL (at most admitRate x 1,800 entries per event), cleared by clearEvent; immediate admissions after the queue closes are not logged
+
+Answer: (open)

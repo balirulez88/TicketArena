@@ -15,6 +15,7 @@
 #                          `sync_interval: always` one; ./nats-sync-default.conf for the default)
 #   ADMIT_RATE_PER_SECOND  worker admission rate (default 10)
 #   MAX_ACTIVE             worker cap on active shoppers per event (default 100)
+#   WEB_REPLICAS           how many `web` processes the `entry` spreads requests over (default 1)
 name: ticketarena-load
 
 x-app-env: &app-env
@@ -75,16 +76,23 @@ services:
       timeout: 3s
       retries: 60
 
+  # `next start`, one Node process per replica, as Vercel scales the web app out by instances.
   web:
     build: { context: ../.., dockerfile: infra/load/web.Dockerfile }
     image: ticketarena-load/web
+    deploy:
+      replicas: ${WEB_REPLICAS:-1}
+    volumes:
+      - ./web-preload.mjs:/load/web-preload.mjs:ro
     environment:
+      # Load-test tooling in each process: event-loop delay samples and the forwarder below.
+      NODE_OPTIONS: --import=file:///load/web-preload.mjs
       DATABASE_URL: postgresql://ticketarena:ticketarena@postgres:5432/ticketarena
       DATABASE_DRIVER: pg
       REDIS_URL: redis://redis:6379
-      # parseServerEnv allows plain http to the counters' REST endpoint only on localhost, so the
-      # endpoint runs inside this container's network namespace (`web-metrics` below).
-      UPSTASH_REDIS_REST_URL: http://localhost:80
+      # parseServerEnv allows plain http to the counters' REST endpoint only on localhost, so each
+      # process forwards localhost:8079 to `web-metrics` (web-preload.mjs).
+      UPSTASH_REDIS_REST_URL: http://localhost:8079
       UPSTASH_REDIS_REST_TOKEN: ticketarena
       # Throwaway values for a local, disposable stack; never used anywhere else.
       SESSION_SECRET: load-test-session-secret-0123456789abcdef
@@ -108,19 +116,33 @@ services:
       timeout: 3s
       retries: 60
 
-  # The booking counters' Upstash-compatible REST endpoint, on the web container's localhost.
+  # The booking counters' Upstash-compatible REST endpoint, reached through each web process's
+  # localhost forwarder.
   web-metrics:
     image: hiett/serverless-redis-http:0.0.10
-    network_mode: service:web
     environment:
       SRH_MODE: env
       SRH_TOKEN: ticketarena
       SRH_CONNECTION_STRING: redis://redis:6379
     depends_on:
-      web:
-        condition: service_started
       redis:
         condition: service_healthy
+
+  # The one entry point k6 talks to, in front of every `web` replica (haproxy.cfg).
+  entry:
+    image: haproxy:3.4.8-alpine
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    sysctls:
+      net.core.somaxconn: 8192
+    depends_on:
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/api/trpc/health.check"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
 
   # `loadtest` commands (fixture, reports) from the worker image; not started by `up`.
   loadtest:
@@ -134,7 +156,7 @@ services:
     image: grafana/k6:2.4.0
     profiles: [tools]
     environment:
-      BASE_URL: http://web:3000
+      BASE_URL: http://entry:80
     volumes:
       - ./k6:/scripts:ro
       # run.sh writes the other artifacts to the same place (LOAD_TEST_RESULTS, absolute).

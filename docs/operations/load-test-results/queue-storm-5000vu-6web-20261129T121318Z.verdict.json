@@ -1,0 +1,5 @@
+{
+  "scenario": "queue-storm",
+  "passed": false,
+  "failures": ["k6: a threshold failed (exit 99); see the run's k6.json"]
+}

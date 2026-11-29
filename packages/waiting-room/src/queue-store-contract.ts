@@ -153,16 +153,46 @@ export function describeQueueStoreContract(
       }
     });
 
-    test("the token bucket starts full at admitRate and refills at admitRate per second", async () => {
-      const store = storeWith("bucket:");
+    test("admit never admits more than admitRate in any one-second window of the caller's clock", async () => {
+      const store = storeWith("window:");
       const eventId = randomUUID();
       await queueOf(store, eventId, 20);
 
       expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(4);
       expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(0);
-      expect(await store.admit(eventId, request(at(500), 4, 100))).toHaveLength(2);
-      // A long pause refills only up to the burst.
+      expect(await store.admit(eventId, request(at(500), 4, 100))).toHaveLength(0);
+      // A tick 999 ms after a full one shares its second, the gap that gave 19 in ticket 39.
+      expect(await store.admit(eventId, request(at(999), 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(4);
+      // A long pause allows one second's worth, no more.
       expect(await store.admit(eventId, request(at(60_000), 4, 100))).toHaveLength(4);
+    });
+
+    test("a tick less than a second after a partial one admits only what the window has left", async () => {
+      const store = storeWith("window-partial:");
+      const eventId = randomUUID();
+      await queueOf(store, eventId, 1);
+
+      expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(1);
+      for (let index = 2; index <= 20; index += 1) {
+        await store.join(eventId, `m${index}`, { kind: "SEQUENCE" }, T0);
+      }
+      expect(await store.admit(eventId, request(at(400), 4, 100))).toHaveLength(3);
+      expect(await store.admit(eventId, request(at(999), 4, 100))).toHaveLength(0);
+      // T0's admission has left the window; the three of 400 ms are still in it.
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(1);
+      expect(await store.admit(eventId, request(at(1_400), 4, 100))).toHaveLength(3);
+    });
+
+    test("a clock that steps back admits nothing while the window still holds admitRate", async () => {
+      const store = storeWith("window-back:");
+      const eventId = randomUUID();
+      await queueOf(store, eventId, 20);
+
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(4);
+      expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(1_999), 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(2_000), 4, 100))).toHaveLength(4);
     });
 
     test("admit never fills more than maxActive slots", async () => {
@@ -519,7 +549,7 @@ export function describeQueueStoreContract(
       }
     });
 
-    test("clearEvent drops the event's queue, slots, admissions and bucket, and no other event's", async () => {
+    test("clearEvent drops the event's queue, slots, admissions and admission log, and no other event's", async () => {
       const store = storeWith("clear:");
       const eventId = randomUUID();
       const otherId = randomUUID();
@@ -532,7 +562,7 @@ export function describeQueueStoreContract(
 
       expect(await store.counts(eventId)).toEqual({ queued: 0, active: 0 });
       expect(await store.isAdmitted(eventId, admission?.jti ?? "", T0)).toBe(false);
-      // The bucket starts full again and the sequence restarts, as for a never-seen event.
+      // The window is empty again and the sequence restarts, as for a never-seen event.
       await queueOf(store, eventId, 3);
       expect(await store.position(eventId, "m1")).toBe(1);
       expect(await store.admit(eventId, request(T0, 2, 10))).toHaveLength(2);
@@ -638,7 +668,7 @@ export function describeQueueStoreContract(
       expect(await store.counts(eventId)).toEqual({ queued: 0, active: 1 });
     });
 
-    test("AT-38: concurrent admit ticks on separate connections never exceed the bucket or maxActive", async () => {
+    test("AT-38: concurrent admit ticks on separate connections never exceed admitRate per second or maxActive", async () => {
       const eventId = randomUUID();
       await queueOf(storeWith("admit-race:"), eventId, 50);
       const { stores, close } = await harness.independentStores(`${filePrefix}admit-race:`, 8);

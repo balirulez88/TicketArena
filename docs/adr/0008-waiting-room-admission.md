@@ -1,6 +1,7 @@
 # 0008: Waiting-room ordering, admission rate and admission tokens
 
-- **Status:** Accepted (refines [ADR 0002](0002-redis-waiting-room.md))
+- **Status:** Accepted (refines [ADR 0002](0002-redis-waiting-room.md)); the token bucket of **Rate**
+  superseded by [0026](0026-strict-one-second-admission-window.md) (proposed)
 - **Date:** 2026-10-29
 - **Spec:** [TicketArena MVP](../specs/ticketarena-mvp.md)
 

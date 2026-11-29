@@ -7,7 +7,7 @@ import { prepareLoadTestEvents } from "./load-test/fixture.js";
 import {
   admissionReport,
   oversellReport,
-  readAdmissionTimes,
+  readAdmissions,
   readRelayRows,
   relayReport,
 } from "./load-test/report.js";
@@ -38,8 +38,12 @@ async function main(): Promise<unknown> {
     await redis.connect();
     try {
       // No prefix: the worker and the web app use the waiting-room keys unprefixed.
-      const admittedAt = await readAdmissionTimes(redis, "", command.eventId);
-      return admissionReport(admittedAt, command.admitRate);
+      const admissions = await readAdmissions(redis, "", command.eventId);
+      return {
+        ...admissionReport(admissions.admittedAtMs, command.admitRate),
+        source: "admission log",
+        liveAdmissions: admissions.live,
+      };
     } finally {
       redis.destroy();
     }

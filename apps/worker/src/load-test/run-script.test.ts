@@ -29,8 +29,18 @@ shift 3 # compose -f <file>
 case "$1" in
   up) exit "\${STUB_UP_STATUS:-0}" ;;
   down) exit 0 ;;
-  exec) echo '"sync_always": true' ;;
-  logs) exit 0 ;;
+  exec)
+    case " $* " in
+      *" /proc/net/netstat "*)
+        # --index N <service>: the replica a case can take away with STUB_NETSTAT_DOWN.
+        if [ "$4 $5" = "\${STUB_NETSTAT_DOWN:-none}" ]; then
+          echo "service $5 is not running" >&2
+          exit 1
+        fi
+        printf 'TcpExt: ListenOverflows ListenDrops SyncookiesSent\\nTcpExt: 0 0 3\\n' ;;
+      *) echo '"sync_always": true' ;;
+    esac ;;
+  logs) cat "$STUB_DIR/logs.txt" ;;
   run)
     case " $* " in
       *" loadtest fixture "*) cat "$STUB_DIR/fixture.json" ;;
@@ -85,6 +95,7 @@ beforeEach(() => {
     chmodSync(path.join(stubDir, name), 0o755);
   }
   writeFileSync(path.join(stubDir, "fixture.json"), JSON.stringify(FIXTURE));
+  writeFileSync(path.join(stubDir, "logs.txt"), "");
 });
 
 afterEach(() => {
@@ -105,6 +116,7 @@ const WITH_STUBS_FIRST = [
 
 interface Run {
   readonly status: number | null;
+  readonly stdout: string;
   readonly stderr: string;
   readonly calls: string[];
   readonly files: string[];
@@ -128,7 +140,13 @@ function run(args: string[], report: unknown, env: Record<string, string> = {}):
     .split("\n")
     .filter((line) => line !== "")
     .map((line) => line.replace(/^compose -f \S+ /, ""));
-  return { status: result.status, stderr: result.stderr, calls, files: readdirSync(resultsDir) };
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    calls,
+    files: readdirSync(resultsDir),
+  };
 }
 
 function verdictOf(files: string[]): unknown {
@@ -147,6 +165,14 @@ describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
       passed: true,
       failures: [],
     });
+    // The diagnostics and the verdict run once, after k6 and the report (PR #24 review: a copy of
+    // the block after "load test passed" ran them all a second time).
+    const netstatReads = result.calls.filter((call) => call.includes("/proc/net/netstat"));
+    expect(netstatReads).toHaveLength(1 + 6);
+    expect(result.calls.filter((call) => call.startsWith("logs "))).toHaveLength(1);
+    expect(result.stdout.split('"scenario"')).toHaveLength(2);
+    expect(result.stdout.trimEnd().split("\n").at(-1)).toBe("load test passed: queue-storm");
+    expect(result.stdout.split("load test passed")).toHaveLength(2);
   });
 
   it("exits 1 on a failed k6 threshold, still writing every artifact and removing the stack", () => {
@@ -158,11 +184,59 @@ describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
       ".fixture.json",
       ".log-summary.txt",
       ".nats.txt",
+      ".netstat.txt",
       ".report.json",
       ".stats.txt",
       ".verdict.json",
     ]);
     expect(result.calls.at(-1)).toMatch(/^down --volumes/);
+  });
+
+  it("writes the storm's log summary: errors by cause and path, the entry's errors, event-loop delay", () => {
+    const procedureFailed = (path: string, message: string) =>
+      JSON.stringify({
+        level: 50,
+        name: "web",
+        path,
+        err: { type: "TRPCError", message },
+        msg: "tRPC procedure failed",
+      });
+    const delay = (maxMs: number) =>
+      JSON.stringify({
+        level: 30,
+        name: "event-loop",
+        msg: "event loop delay",
+        p99Ms: maxMs - 100,
+        maxMs,
+      });
+    const unavailable = `The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms`;
+    writeFileSync(
+      path.join(stubDir, "logs.txt"),
+      [
+        procedureFailed("queue.status", unavailable),
+        procedureFailed("queue.status", unavailable),
+        procedureFailed("queue.join", "timeout exceeded when trying to connect"),
+        `172.18.0.9:41234 [29/Nov/2026:10:00:00.123] entry web/web3 0/50001/-1/-1/50001 503 217 - - sQ-- 3000/3000/2900/32/0 0/2868 "GET /api/trpc/queue.status?input=%7B%7D HTTP/1.1"`,
+        "[WARNING]  (8) : Server web/web3 is going DOWN for maintenance.",
+        delay(40),
+        delay(1_600),
+        "",
+      ].join("\n"),
+    );
+
+    const result = run(["queue-storm"], stormReport(10));
+
+    expect(result.status, result.stderr).toBe(0);
+    const summary = result.files.find((name) => name.endsWith(".log-summary.txt")) ?? "";
+    expect(readFileSync(path.join(resultsDir, summary), "utf8").split("\n")).toEqual([
+      "event loop delay: 2 samples, worst p99 1500 ms, worst max 1600 ms, 1 samples with max over 1000 ms",
+      `2\terror | tRPC procedure failed | queue.status | ${unavailable}`,
+      "1\terror | tRPC procedure failed | queue.join | timeout exceeded when trying to connect",
+      "1\thaproxy | 503 sQ-- | GET /api/trpc/queue.status",
+      "1\thaproxy warning | Server web/web3 is going DOWN for maintenance.",
+      "",
+    ]);
+    expect(result.calls).toContain("logs --no-log-prefix web worker entry");
   });
 
   it("exits 1 when the storm admitted more in one second than admitRate, though k6 passed", () => {
@@ -181,6 +255,40 @@ describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
         failures: [expect.stringMatching(/^oversell: 1 seats on several live orders/)],
       },
     );
+  });
+
+  it("writes the entry's and every web process's TCP counters", () => {
+    const result = run(["queue-storm"], stormReport(10));
+    expect(result.status, result.stderr).toBe(0);
+    const netstat = result.files.find((name) => name.endsWith(".netstat.txt")) ?? "";
+    const lines = readFileSync(path.join(resultsDir, netstat), "utf8").trim().split("\n");
+    expect(lines).toEqual(
+      ["entry:1", ...Array.from({ length: 6 }, (_, index) => `web:${index + 1}`)].flatMap(
+        (target) => [`${target} ListenOverflows=0`, `${target} ListenDrops=0`],
+      ),
+    );
+  });
+
+  it("names a web process that is gone in the TCP counters, and still writes the log summary and the verdict", () => {
+    const result = run(["queue-storm"], stormReport(10), { STUB_NETSTAT_DOWN: "3 web" });
+    expect(result.status, result.stderr).toBe(0);
+    const netstat = result.files.find((name) => name.endsWith(".netstat.txt")) ?? "";
+    const text = readFileSync(path.join(resultsDir, netstat), "utf8");
+    expect(text).toMatch(/^web:3 unavailable: exec exited 1: service web is not running$/m);
+    expect(text).toMatch(/^web:4 ListenDrops=0$/m);
+    expect(result.files.some((name) => name.endsWith(".log-summary.txt"))).toBe(true);
+    expect(verdictOf(result.files)).toMatchObject({ passed: true });
+  });
+
+  it("sends the hot seat's k6 straight to the one web process, and the storm's through the entry", () => {
+    const k6Calls = (calls: string[]) => calls.filter((call) => call.includes(" k6 run "));
+    const hotSeat = run(["hot-seat"], hotSeatReport(false));
+    expect(k6Calls(hotSeat.calls)).toEqual([
+      expect.stringContaining("-e BASE_URL=http://web:3000"),
+    ]);
+    const storm = run(["queue-storm"], stormReport(10));
+    // The call log is shared by both runs of this case.
+    expect(k6Calls(storm.calls.slice(hotSeat.calls.length)).join("\n")).not.toContain("BASE_URL");
   });
 
   it("removes a stack whose start failed", () => {

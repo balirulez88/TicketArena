@@ -1,0 +1,9 @@
+event loop delay: 257 samples, worst p99 1180 ms, worst max 1427 ms, 7 samples with max over 1000 ms
+1501	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Disconnects client: Disconnects client
+478	nginx error | upstream timed out (110: Operation timed out) while connecting to upstream | GET /api/trpc/queue.status
+245	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Disconnects client: Disconnects client
+217	error | tRPC procedure failed | queue.join | aborted: aborted
+140	nginx error | upstream timed out (110: Operation timed out) while connecting to upstream | POST /api/trpc/queue.join
+109	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: connect timed out after 2000 ms: connect timed out after 2000 ms
+25	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms: command timed out after 1000 ms
+20	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: connect timed out after 2000 ms: connect timed out after 2000 ms

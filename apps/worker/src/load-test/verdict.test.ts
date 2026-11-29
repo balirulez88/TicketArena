@@ -48,7 +48,7 @@ describe("loadTestVerdict", () => {
     const verdict = loadTestVerdict("queue-storm", 0, storm(19));
     expect(verdict.passed).toBe(false);
     expect(verdict.failures).toEqual([
-      "admissions: 19 in one second exceed admitRate 10 (of 500 live admissions)",
+      "admissions: 19 in one second exceed admitRate 10 (of 500 admissions in the run's admission log)",
     ]);
   });
 

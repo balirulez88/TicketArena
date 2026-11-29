@@ -14,7 +14,7 @@ export interface AdmissionLoopsOptions {
 
 /**
  * The admission ticker and the slot reaper (ADR 0008), each a pass over every event. Both are
- * atomic scripts against a shared bucket and active set, so several workers ticking at once still
+ * atomic scripts against a shared admission log and active set, so several workers ticking at once
  * never admit beyond `admitRate` or `maxActive`; time comes from the queue service's clock.
  */
 export function createAdmissionLoops(options: AdmissionLoopsOptions): readonly PeriodicLoop[] {

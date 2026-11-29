@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { QueueStore } from "./ports";
 import {
   createScriptedQueueStore,
+  type ExecutionClock,
   QUEUE_SCRIPTS,
   type QueueScriptName,
   queueKeys,
@@ -18,6 +19,8 @@ export interface UpstashQueueStoreOptions {
   readonly prefix: string;
   /** Per-request timeout; defaults to 2 seconds. */
   readonly timeoutMs?: number;
+  /** Tests only: replaces Redis `TIME` in the admission window (see `ExecutionClock`). */
+  readonly executionClock?: ExecutionClock;
 }
 
 // SHA-1 of each script, computed once per process, so EVALSHA needs no round trip to learn it.
@@ -89,8 +92,13 @@ export function createUpstashQueueStore(options: UpstashQueueStoreOptions): Queu
     }
   }
 
-  return createScriptedQueueStore(options.prefix, runScript, async (eventId, member) => {
-    const rank = await command(["ZRANK", queueKeys(options.prefix, eventId).queue, member]);
-    return rank === null ? null : toInteger(rank, "position") + 1;
-  });
+  return createScriptedQueueStore(
+    options.prefix,
+    runScript,
+    async (eventId, member) => {
+      const rank = await command(["ZRANK", queueKeys(options.prefix, eventId).queue, member]);
+      return rank === null ? null : toInteger(rank, "position") + 1;
+    },
+    options.executionClock,
+  );
 }

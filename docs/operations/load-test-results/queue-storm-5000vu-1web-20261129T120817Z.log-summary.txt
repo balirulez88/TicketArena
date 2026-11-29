@@ -1,0 +1,12 @@
+event loop delay: 37 samples, worst p99 3773 ms, worst max 3773 ms, 18 samples with max over 1000 ms
+12419	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: connect timed out after 2000 ms: connect timed out after 2000 ms
+5517	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Disconnects client: Disconnects client
+2639	error | tRPC procedure failed | queue.join | timeout exceeded when trying to connect: timeout exceeded when trying to connect
+1021	error | tRPC procedure failed | queue.join | aborted: aborted
+357	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Disconnects client: Disconnects client
+304	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: connect timed out after 2000 ms: connect timed out after 2000 ms
+246	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Connection timeout: Connection timeout
+15	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms: command timed out after 1000 ms
+13	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Connection timeout: Connection timeout
+7	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms: command timed out after 1000 ms
+2	error | queue redis | Connection timeout

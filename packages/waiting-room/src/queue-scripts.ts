@@ -9,7 +9,10 @@ import type { AdmitRequest, JoinScore, QueueStore } from "./ports";
  * - `queue`: ZSET, member = session id, score = join score.
  * - `seq`: counter behind the `1 + sequence` scores.
  * - `active`: ZSET of admitted sessions holding a slot, score = `lastSeenAt` (epoch ms).
- * - `bucket`: HASH `tokens`, `ts` (epoch ms of the last refill): the admission token bucket.
+ * - `admissionLog`: ZSET member = `jti`, score = the Redis time (epoch ms) the admit script granted
+ *   it: every ticker admission of the last admission TTL, kept when its slot is freed; the key
+ *   expires one admission TTL after the last admission. The ticker counts its last second
+ *   (ADR 0026); the storm report reads all of it.
  * - `admission`: HASH session id → its admission `jti`.
  * - `admitted`: ZSET member = `jti`, score = admission expiry (epoch ms): the admitted set.
  * - `holders`: HASH `jti` → session id, the reverse of `admission`, so the reaper can go from an
@@ -22,7 +25,7 @@ export function queueKeys(prefix: string, eventId: string) {
     queue: `${base}:queue`,
     sequence: `${base}:seq`,
     active: `${base}:active`,
-    bucket: `${base}:bucket`,
+    admissionLog: `${base}:admission-log`,
     admission: `${base}:admission`,
     admitted: `${base}:admitted`,
     holders: `${base}:holders`,
@@ -85,31 +88,50 @@ end
 return 0
 `;
 
-// Refill, the maxActive check, the pop from the head and the slot writes are one script, so
-// concurrent tickers (several workers, or a slow tick overlapping the next) share one bucket and
-// can never admit past either limit. Time is the caller's injected clock, not Redis TIME, and a
-// clock that steps back refills nothing. An empty queue spends no tokens. Re-admitting a member
-// that still holds a slot replaces its jti, so it never keeps two valid admissions.
-// KEYS: queue, active, bucket, admission, admitted, holders.
-// ARGV: now ms, admitRate, maxActive, admission ttl ms, jti... Returns member, jti, member, jti...
+// The window count, the maxActive check, the pop from the head and the slot writes are one
+// script, so concurrent tickers (several workers, or a slow tick overlapping the next) share one
+// admission log and can never admit past either limit. The strict limit (ADR 0026): no
+// admission is granted while `admitRate` others were granted less than 1,000 ms before it, so
+// any two ticks under a second apart admit at most `admitRate` between them, whatever their gap.
+//
+// The window and the log use one clock: the time Redis executes this script (`TIME`), not the
+// caller's `now`. A caller samples `now` before its command reaches Redis, so two tickers
+// sampling 1,000 ms apart can be executed 100 ms apart (PR #24 review); stamped with their own
+// clocks, both would be granted a full `admitRate` while the log showed them a second apart.
+// Scripts run one at a time, so execution times never go back between two admits, except across
+// a Redis clock step; an entry stamped after the current time still counts, so a step back
+// admits nothing extra. The slot's `lastSeenAt` and the admission's expiry stay on the caller's
+// clock, which the other scripts compare them with. A non-empty ARGV[5] replaces `TIME`: the
+// test stand-in for Redis's clock (`executionClock`), never set in production.
+//
+// The log keeps each admission for the admission TTL, freed or not, which bounds it at
+// `admitRate` x TTL entries; its key TTL is refreshed on every admission, so the log also goes
+// once the ticker stops. An empty queue writes nothing. Re-admitting a member that still holds a
+// slot replaces its jti, so it never keeps two valid admissions.
+// KEYS: queue, active, admission log, admission, admitted, holders.
+// ARGV: now ms, admitRate, maxActive, admission ttl ms, execution time ms or '', jti...
+// Returns member, jti, member, jti...
 export const ADMIT_SCRIPT = `
 local now = tonumber(ARGV[1])
 local rate = tonumber(ARGV[2])
 local max_active = tonumber(ARGV[3])
 local ttl = tonumber(ARGV[4])
-local tokens = rate
-local state = redis.call('HMGET', KEYS[3], 'tokens', 'ts')
-if state[1] then
-  local elapsed = math.max(0, now - tonumber(state[2]))
-  tokens = math.min(rate, tonumber(state[1]) + elapsed * rate / 1000)
+local at
+if ARGV[5] ~= '' then
+  at = tonumber(ARGV[5])
+else
+  local time = redis.call('TIME')
+  at = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 end
-local count = math.min(math.floor(tokens), max_active - redis.call('ZCARD', KEYS[2]), #ARGV - 4)
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', '(' .. (at - ttl))
+local in_window = redis.call('ZCOUNT', KEYS[3], '(' .. (at - 1000), '+inf')
+local count = math.min(rate - in_window, max_active - redis.call('ZCARD', KEYS[2]), #ARGV - 5)
 local result = {}
 if count > 0 then
   local popped = redis.call('ZPOPMIN', KEYS[1], count)
   for i = 1, #popped, 2 do
     local member = popped[i]
-    local jti = ARGV[4 + (i + 1) / 2]
+    local jti = ARGV[5 + (i + 1) / 2]
     local previous = redis.call('HGET', KEYS[4], member)
     if previous then
       redis.call('ZREM', KEYS[5], previous)
@@ -119,12 +141,14 @@ if count > 0 then
     redis.call('HSET', KEYS[4], member, jti)
     redis.call('ZADD', KEYS[5], now + ttl, jti)
     redis.call('HSET', KEYS[6], jti, member)
+    redis.call('ZADD', KEYS[3], at, jti)
     result[#result + 1] = member
     result[#result + 1] = jti
   end
-  tokens = tokens - #popped / 2
+  if #result > 0 then
+    redis.call('PEXPIRE', KEYS[3], ttl)
+  end
 end
-redis.call('HSET', KEYS[3], 'tokens', tostring(tokens), 'ts', tostring(now))
 return result
 `;
 
@@ -210,11 +234,11 @@ end
 return { more, freed }
 `;
 
-// After the queue closes admission is immediate (ADR 0008), so the bucket and maxActive do not
-// apply. A member whose admission is still valid keeps it: a new jti would revoke the token it is
-// using. A slot whose admission expired (the reaper has not run yet) is replaced in the same step,
-// so the buyer is not stuck until the next reap. The queue entry goes too, so a ticker never
-// admits the member a second time.
+// After the queue closes admission is immediate (ADR 0008), so `admitRate` and maxActive do not
+// apply, and the ticker's admission log does not record it. A member whose admission is still
+// valid keeps it: a new jti would revoke the token it is using. A slot whose admission expired
+// (the reaper has not run yet) is replaced in the same step, so the buyer is not stuck until the
+// next reap. The queue entry goes too, so a ticker never admits the member a second time.
 // KEYS: queue, active, admission, admitted, holders. ARGV: member, now ms, ttl ms, jti.
 // Returns 1 when a slot was created or replaced, 0 when the member kept a valid one.
 export const ADMIT_IMMEDIATELY_SCRIPT = `
@@ -305,6 +329,7 @@ export function createScriptedQueueStore(
   prefix: string,
   run: ScriptRunner,
   position: QueueStore["position"],
+  executionClock?: ExecutionClock,
 ): QueueStore {
   const keysOf = (eventId: string) => queueKeys(prefix, eventId);
   const slotKeys = (eventId: string) => {
@@ -338,8 +363,8 @@ export function createScriptedQueueStore(
       const keys = keysOf(eventId);
       const reply = await run(
         "admit",
-        [keys.queue, keys.active, keys.bucket, keys.admission, keys.admitted, keys.holders],
-        admitArguments(request),
+        [keys.queue, keys.active, keys.admissionLog, keys.admission, keys.admitted, keys.holders],
+        admitArguments(request, executionClock?.now()),
       );
       return toAdmissions(reply);
     },
@@ -417,12 +442,22 @@ export function joinScoreArgument(score: JoinScore): string {
   return score.kind === "PRE_QUEUE" ? String(score.score) : "";
 }
 
-export function admitArguments(request: AdmitRequest): string[] {
+/**
+ * A stand-in for Redis's own clock in the admit script's window, for tests that need the window
+ * to pass in controlled time. Production leaves it out: the script then reads `TIME` while it
+ * executes, which no caller clock can replace (ADR 0026).
+ */
+export interface ExecutionClock {
+  now(): Date;
+}
+
+export function admitArguments(request: AdmitRequest, executedAt?: Date): string[] {
   return [
     String(request.now.getTime()),
     String(request.admitRate),
     String(request.maxActive),
     String(request.admissionTtlMs),
+    executedAt === undefined ? "" : String(executedAt.getTime()),
     ...request.jtis,
   ];
 }

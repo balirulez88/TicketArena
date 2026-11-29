@@ -30,7 +30,7 @@ const workerEnvSchema = z
       .int()
       .positive()
       .default(DEFAULT_REDIS_TIMEOUTS.commandTimeoutMs),
-    /** Admissions per second per event, also the token bucket's burst (ADR 0008). */
+    /** Most admissions per event in any sliding second (ADR 0026). */
     ADMIT_RATE_PER_SECOND: z.coerce.number().int().positive().default(10),
     /** Cap on each event's concurrently active shoppers. */
     MAX_ACTIVE: z.coerce.number().int().positive().default(100),

@@ -49,8 +49,8 @@ function k6Failure(k6Status: number): string[] {
  * the stores' report, so `infra/load/run.sh` can exit non-zero on a failed run.
  *
  * Queue storm: k6's thresholds hold the request-side criteria (no 5xx, refresh keeps the
- * position), the report the strict one-second admission limit. The report reads only the
- * admissions still live in Redis at the end, so a pass covers those samples, not the whole run.
+ * position, no transport errors), the report the strict one-second admission limit over every
+ * admission of the run, read from the admission log (freed admissions included).
  *
  * Hot seat: the only correctness criterion is zero oversell in the final database state. Its
  * 5xx are recorded, not judged (the hot-seat script has no threshold), and a final snapshot
@@ -66,7 +66,7 @@ export function loadTestVerdict(
     const storm = parsed(stormReport, report, scenario);
     if (!storm.withinAdmitRate) {
       failures.push(
-        `admissions: ${storm.maxInAnySecond} in one second exceed admitRate ${storm.admitRate} (of ${storm.admissions} live admissions)`,
+        `admissions: ${storm.maxInAnySecond} in one second exceed admitRate ${storm.admitRate} (of ${storm.admissions} admissions in the run's admission log)`,
       );
     }
   } else {

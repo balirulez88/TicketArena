@@ -9,7 +9,7 @@ import { prepareLoadTestEvents } from "./fixture.js";
 import {
   admissionReport,
   oversellReport,
-  readAdmissionTimes,
+  readAdmissions,
   readRelayRows,
   relayReport,
   summarize,
@@ -108,10 +108,15 @@ describe("admissionReport", () => {
   });
 });
 
-describe("readAdmissionTimes", () => {
-  it("returns when each live admission of the event was granted, from the real queue store", async () => {
+describe("readAdmissions", () => {
+  it("returns when every admission of the event was granted, from the real queue store", async () => {
     const prefix = `${redis.prefix}${randomUUID()}:`;
-    const store = createRedisQueueStore(redisClient, { prefix });
+    // Stands in for Redis TIME, which stamps the log (ADR 0026), so the stamps are known.
+    const redisTime = { now: NOW };
+    const store = createRedisQueueStore(redisClient, {
+      prefix,
+      executionClock: { now: () => redisTime.now },
+    });
     const eventId = randomUUID();
     for (const member of ["a", "b", "c"]) {
       await store.join(eventId, member, { kind: "SEQUENCE" }, NOW);
@@ -119,13 +124,51 @@ describe("readAdmissionTimes", () => {
     const request = { admitRate: 2, maxActive: 100, admissionTtlMs: 30 * 60_000 };
     await store.admit(eventId, { ...request, now: NOW, jtis: ["j1", "j2"] });
     const later = new Date(NOW.getTime() + 1_000);
+    redisTime.now = later;
     await store.admit(eventId, { ...request, now: later, jtis: ["j3", "j4"] });
 
-    expect(await readAdmissionTimes(redisClient, prefix, eventId)).toEqual([
-      NOW.getTime(),
-      NOW.getTime(),
-      later.getTime(),
-    ]);
+    expect(await readAdmissions(redisClient, prefix, eventId)).toEqual({
+      admittedAtMs: [NOW.getTime(), NOW.getTime(), later.getTime()],
+      live: 3,
+    });
+  });
+
+  it("still counts admissions whose slots were freed (left, released, reaped) before the report", async () => {
+    const prefix = `${redis.prefix}${randomUUID()}:`;
+    const store = createRedisQueueStore(redisClient, {
+      prefix,
+      executionClock: { now: () => NOW },
+    });
+    const eventId = randomUUID();
+    for (const member of ["a", "b", "c", "d"]) {
+      await store.join(eventId, member, { kind: "SEQUENCE" }, NOW);
+    }
+    const ttl = 30 * 60_000;
+    await store.admit(eventId, {
+      now: NOW,
+      admitRate: 4,
+      maxActive: 100,
+      admissionTtlMs: ttl,
+      jtis: ["j1", "j2", "j3", "j4"],
+    });
+    await store.leave(eventId, "a");
+    await store.releaseSlot(eventId, "b");
+    const idle = new Date(NOW.getTime() + 91_000);
+    await store.heartbeat(eventId, "d", idle);
+    await store.reap(eventId, {
+      now: idle,
+      idleBefore: new Date(NOW.getTime() + 1),
+      batchSize: 10,
+    });
+
+    const admissions = await readAdmissions(redisClient, prefix, eventId);
+    expect(admissions.live).toBe(1);
+    expect(admissions.admittedAtMs).toEqual(Array.from({ length: 4 }, () => NOW.getTime()));
+    expect(admissionReport(admissions.admittedAtMs, 4)).toMatchObject({
+      admissions: 4,
+      maxInAnySecond: 4,
+      withinAdmitRate: true,
+    });
   });
 });
 

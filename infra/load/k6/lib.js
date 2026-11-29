@@ -3,7 +3,7 @@
 import http from "k6/http";
 import { Counter } from "k6/metrics";
 
-export const BASE_URL = __ENV.BASE_URL || "http://web:3000";
+export const BASE_URL = __ENV.BASE_URL || "http://entry:80";
 
 // Only a 5xx or a transport failure is an HTTP failure; 4xx answers are refusals the scenarios
 // count by their domain code.
@@ -48,7 +48,13 @@ function outcome(response) {
     return { status: 200, data: body.result.data.json };
   }
   const data = body?.error?.json?.data ?? {};
-  return { status: response.status, code: data.code, domainCode: data.domainCode };
+  return {
+    status: response.status,
+    code: data.code,
+    domainCode: data.domainCode,
+    // k6's own code for a transport failure (status 0): 1211 dial timeout, 1050 request timeout...
+    errorCode: response.error_code,
+  };
 }
 
 const params = (buyer, name) => ({
@@ -77,12 +83,20 @@ export function query(buyer, path, input) {
 /**
  * The error-kind counters every scenario reports; create them in the init context. A 5xx is
  * counted in total and by its tRPC code (`INTERNAL_SERVER_ERROR` 500, `SERVICE_UNAVAILABLE` 503
- * when Redis calls time out, ...), or as `http_5xx_untyped` when the body is no tRPC error.
+ * when Redis calls time out, ...), or as `http_5xx_untyped` when the body is no tRPC error (a 502
+ * or 504 of the entry). A transport failure is counted in total and by k6's error code.
  */
 export function errorCounters() {
   return {
     server: new Counter("http_5xx"),
     transport: new Counter("transport_errors"),
+    transportKinds: {
+      1050: new Counter("transport_request_timeout"),
+      1211: new Counter("transport_dial_timeout"),
+      1212: new Counter("transport_connection_refused"),
+      1220: new Counter("transport_connection_reset"),
+    },
+    transportOther: new Counter("transport_other"),
     internal: new Counter("http_5xx_internal_server_error"),
     unavailable: new Counter("http_5xx_service_unavailable"),
     otherTyped: new Counter("http_5xx_other_trpc_code"),
@@ -99,6 +113,7 @@ const FIVE_XX_BY_CODE = {
 export function countErrors(result, counters) {
   if (result.status === 0) {
     counters.transport.add(1);
+    (counters.transportKinds[result.errorCode] ?? counters.transportOther).add(1);
   } else if (result.status >= 500) {
     counters.server.add(1);
     const kind = result.code === undefined ? "untyped" : FIVE_XX_BY_CODE[result.code];

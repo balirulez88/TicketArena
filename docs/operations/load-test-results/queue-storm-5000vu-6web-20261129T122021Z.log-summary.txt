@@ -1,0 +1,20 @@
+event loop delay: 254 samples, worst p99 845 ms, worst max 1409 ms, 4 samples with max over 1000 ms
+32	haproxy | -1 CQ-- | GET /api/trpc/health.check
+1	haproxy warning | web/web1: IP changed from '(none)' to '172.19.0.11' by 'docker/dns'.
+1	haproxy warning | web/web2: IP changed from '(none)' to '172.19.0.8' by 'DNS cache'.
+1	haproxy warning | web/web3: IP changed from '(none)' to '172.19.0.10' by 'DNS cache'.
+1	haproxy warning | web/web4: IP changed from '(none)' to '172.19.0.12' by 'DNS cache'.
+1	haproxy warning | web/web5: IP changed from '(none)' to '172.19.0.7' by 'DNS cache'.
+1	haproxy warning | web/web6: IP changed from '(none)' to '172.19.0.9' by 'DNS cache'.
+1	haproxy warning | Server web/web1 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web1 administratively READY thanks to valid DNS answer.
+1	haproxy warning | Server web/web2 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web2 administratively READY thanks to valid DNS answer.
+1	haproxy warning | Server web/web3 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web3 administratively READY thanks to valid DNS answer.
+1	haproxy warning | Server web/web4 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web4 administratively READY thanks to valid DNS answer.
+1	haproxy warning | Server web/web5 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web5 administratively READY thanks to valid DNS answer.
+1	haproxy warning | Server web/web6 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web6 administratively READY thanks to valid DNS answer.

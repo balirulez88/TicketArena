@@ -1114,3 +1114,27 @@ May the disposable local load stack use fixed throwaway secrets?
 Assumed: Yes, local only, never deployed
 
 Answer: Decided (2026-11-29, PR #23 review): Yes: fixed throwaway credentials are acceptable in this local, disposable Compose stack with no published host ports.
+
+## 2026-11-29 12:40 ticket 71
+
+Does the strict sliding one-second window replace ADR 0008's token bucket or sit beside it?
+
+Assumed: It replaces it (the window always implies the bucket bound); superseding ADR 0026 is Proposed and listed as an open decision
+
+Answer: Decided (2026-11-29, PR #24 review): Replace the token bucket with the strict sliding window and keep maxActive. The window and the admission log run on one shared execution-time clock, Redis TIME read inside the admit script, never the caller's timestamp. ADR 0026 is Accepted now that this is fixed and verified (contract regression on both adapters, 5,000-VU rerun).
+
+## 2026-11-29 12:40 ticket 71
+
+How is the local stack scaled out for the 5,000-VU storm?
+
+Assumed: Six web replicas behind one HAProxy entry capped at 32 requests per process (least-connections, 50 s queue timeout, no retries); hot seat stays at one web replica
+
+Answer: Decided (2026-11-29, PR #24 review): Six web processes behind HAProxy, capped at 32 concurrent requests each, are the reproducible local storm profile. The hot seat keeps the direct single-process profile (k6 to http://web:3000 by default) so it stays comparable with the 2026-11-28 runs.
+
+## 2026-11-29 12:40 ticket 71
+
+How long is the admission log kept?
+
+Assumed: For the 30-minute admission TTL (at most admitRate x 1,800 entries per event), cleared by clearEvent; immediate admissions after the queue closes are not logged
+
+Answer: Decided (2026-11-29, PR #24 review): Keep it for 30 minutes (the admission TTL). The key's Redis TTL is refreshed to the admission TTL on every tick that admits someone, so the log also expires once the ticker stops. Immediate admissions after the queue closes stay outside the window and the log.

@@ -19,13 +19,19 @@ afterAll(() => {
 });
 
 describeQueueStoreContract("node-redis", redis.prefix, {
-  store: (prefix) => createRedisQueueStore(client, { prefix }),
-  async independentStores(prefix, count) {
+  store: (prefix, executionClock) =>
+    createRedisQueueStore(client, { prefix, ...(executionClock ? { executionClock } : {}) }),
+  async independentStores(prefix, count, executionClock) {
     const connections = await Promise.all(
       Array.from({ length: count }, () => createClient({ url: redis.url }).connect()),
     );
     return {
-      stores: connections.map((connection) => createRedisQueueStore(connection, { prefix })),
+      stores: connections.map((connection) =>
+        createRedisQueueStore(connection, {
+          prefix,
+          ...(executionClock ? { executionClock } : {}),
+        }),
+      ),
       close() {
         for (const connection of connections) {
           connection.destroy();
@@ -36,6 +42,10 @@ describeQueueStoreContract("node-redis", redis.prefix, {
   async deleteKey(key) {
     await client.del(key);
   },
+  async scores(key) {
+    return (await client.zRangeWithScores(key, 0, -1)).map((entry) => entry.score);
+  },
+  pttl: (key) => client.pTTL(key),
 });
 
 describe("RedisQueueStore", () => {

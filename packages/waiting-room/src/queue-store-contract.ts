@@ -1,18 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import type { AdmitRequest, QueueStore } from "./ports";
+import { type ExecutionClock, queueKeys } from "./queue-scripts";
 
 /** What the contract needs from an adapter's test file; test-only, not exported by the package. */
 export interface QueueStoreContractHarness {
-  /** A store whose keys all start with `prefix` (already unique to the test file). */
-  store(prefix: string): QueueStore;
+  /**
+   * A store whose keys all start with `prefix` (already unique to the test file). Without an
+   * `executionClock` its admission window runs on the backend's own clock (Redis `TIME`).
+   */
+  store(prefix: string, executionClock?: ExecutionClock): QueueStore;
   /** `count` stores that do not share a connection, for races; `close` releases them. */
   independentStores(
     prefix: string,
     count: number,
+    executionClock?: ExecutionClock,
   ): Promise<{ readonly stores: readonly QueueStore[]; close(): void }>;
   /** Deletes one raw key, to build a state an older version of the scripts left behind. */
   deleteKey(key: string): Promise<void>;
+  /** A raw ZSET's scores, oldest first, to read what the admit script logged. */
+  scores(key: string): Promise<number[]>;
+  /** A raw key's remaining time to live in ms (-1: none, -2: no key). */
+  pttl(key: string): Promise<number>;
 }
 
 /**
@@ -24,10 +33,40 @@ export function describeQueueStoreContract(
   filePrefix: string,
   harness: QueueStoreContractHarness,
 ): void {
-  const storeWith = (namespace: string) => harness.store(`${filePrefix}${namespace}`);
   const queuedAt = (position: number) => ({ status: "QUEUED", position });
   const T0 = new Date("2027-05-01T10:00:00.000Z");
   const at = (ms: number) => new Date(T0.getTime() + ms);
+
+  // Most tests run the admission window in controlled time: the stand-in for Redis's clock reads
+  // each admit request's `now`, as for a caller whose command reaches Redis at once. The window's
+  // logic is the same on either clock; the tests named "Redis execution time" use the real one.
+  interface RequestClock extends ExecutionClock {
+    set(at: Date): void;
+  }
+  const requestClock = (): RequestClock => {
+    let executedAt = T0;
+    return {
+      now: () => executedAt,
+      set(next) {
+        executedAt = next;
+      },
+    };
+  };
+  // Sets the clock synchronously before delegating: the adapter reads it while building the
+  // command, so concurrent admits on stores sharing one clock each see their own request's `now`.
+  const followingRequests = (store: QueueStore, clock: RequestClock): QueueStore => ({
+    ...store,
+    admit(eventId, request) {
+      clock.set(request.now);
+      return store.admit(eventId, request);
+    },
+  });
+  const storeWith = (namespace: string) => {
+    const clock = requestClock();
+    return followingRequests(harness.store(`${filePrefix}${namespace}`, clock), clock);
+  };
+  const onRedisTime = (namespace: string) => harness.store(`${filePrefix}${namespace}`);
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
   describe(`QueueStore contract: ${adapter}`, () => {
     test("join returns the 1-based position and position reads it back", async () => {
@@ -153,16 +192,103 @@ export function describeQueueStoreContract(
       }
     });
 
-    test("the token bucket starts full at admitRate and refills at admitRate per second", async () => {
-      const store = storeWith("bucket:");
+    test("admit never admits more than admitRate in any one-second window of execution time", async () => {
+      const store = storeWith("window:");
       const eventId = randomUUID();
       await queueOf(store, eventId, 20);
 
       expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(4);
       expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(0);
-      expect(await store.admit(eventId, request(at(500), 4, 100))).toHaveLength(2);
-      // A long pause refills only up to the burst.
+      expect(await store.admit(eventId, request(at(500), 4, 100))).toHaveLength(0);
+      // A tick 999 ms after a full one shares its second, the gap that gave 19 in ticket 39.
+      expect(await store.admit(eventId, request(at(999), 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(4);
+      // A long pause allows one second's worth, no more.
       expect(await store.admit(eventId, request(at(60_000), 4, 100))).toHaveLength(4);
+    });
+
+    test("a tick less than a second after a partial one admits only what the window has left", async () => {
+      const store = storeWith("window-partial:");
+      const eventId = randomUUID();
+      await queueOf(store, eventId, 1);
+
+      expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(1);
+      for (let index = 2; index <= 20; index += 1) {
+        await store.join(eventId, `m${index}`, { kind: "SEQUENCE" }, T0);
+      }
+      expect(await store.admit(eventId, request(at(400), 4, 100))).toHaveLength(3);
+      expect(await store.admit(eventId, request(at(999), 4, 100))).toHaveLength(0);
+      // T0's admission has left the window; the three of 400 ms are still in it.
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(1);
+      expect(await store.admit(eventId, request(at(1_400), 4, 100))).toHaveLength(3);
+    });
+
+    test("an execution clock that steps back admits nothing while the window still holds admitRate", async () => {
+      const store = storeWith("window-back:");
+      const eventId = randomUUID();
+      await queueOf(store, eventId, 20);
+
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(4);
+      expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(1_999), 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(2_000), 4, 100))).toHaveLength(4);
+    });
+
+    test("on Redis execution time, ticks whose callers sampled a second or a minute apart but ran within one second admit admitRate between them", async () => {
+      const store = onRedisTime("window-execution:");
+      const eventId = randomUUID();
+      await queueOf(store, eventId, 20);
+
+      // PR #24 review: two tickers sample their clocks 1,000 ms apart, but Redis runs both
+      // commands within the same second. Stamped with the callers' clocks, each would be granted
+      // a full admitRate. On Redis's clock the second and third find the window full.
+      const started = Date.now();
+      expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(4);
+      expect(await store.admit(eventId, request(at(1_000), 4, 100))).toHaveLength(0);
+      expect(await store.admit(eventId, request(at(60_000), 4, 100))).toHaveLength(0);
+      expect(Date.now() - started).toBeLessThan(900);
+
+      // Redis time, not the callers', opens the window again: a caller clock back at T0 admits.
+      await pause(1_100);
+      expect(await store.admit(eventId, request(T0, 4, 100))).toHaveLength(4);
+    });
+
+    test("on Redis execution time, the admission log is stamped when Redis ran the admit and expires one admission TTL after the last one", async () => {
+      const store = onRedisTime("log-execution:");
+      const eventId = randomUUID();
+      const log = queueKeys(`${filePrefix}log-execution:`, eventId).admissionLog;
+      await queueOf(store, eventId, 3);
+
+      const before = Date.now();
+      await store.admit(eventId, request(T0, 2, 100));
+      const after = Date.now();
+
+      // The caller said 2027; the log says when Redis granted them (within a host clock skew).
+      const stamps = await harness.scores(log);
+      expect(stamps).toHaveLength(2);
+      for (const stamp of stamps) {
+        expect(stamp).toBeGreaterThan(before - 2_000);
+        expect(stamp).toBeLessThan(after + 2_000);
+      }
+      const ttl = await harness.pttl(log);
+      expect(ttl).toBeGreaterThan(TTL - 60_000);
+      expect(ttl).toBeLessThanOrEqual(TTL);
+    });
+
+    test("the admission log drops admissions older than the admission TTL, and a tick that admits nothing leaves its expiry alone", async () => {
+      const store = storeWith("log-trim:");
+      const eventId = randomUUID();
+      const log = queueKeys(`${filePrefix}log-trim:`, eventId).admissionLog;
+      await queueOf(store, eventId, 3);
+
+      await store.admit(eventId, request(T0, 1, 100));
+      await store.admit(eventId, request(at(TTL + 1), 1, 100));
+      expect(await harness.scores(log)).toEqual([at(TTL + 1).getTime()]);
+
+      await harness.deleteKey(queueKeys(`${filePrefix}log-trim:`, eventId).queue);
+      const expiry = await harness.pttl(log);
+      expect(await store.admit(eventId, request(at(TTL + 2_000), 1, 100))).toHaveLength(0);
+      expect(await harness.pttl(log)).toBeLessThanOrEqual(expiry);
     });
 
     test("admit never fills more than maxActive slots", async () => {
@@ -519,7 +645,7 @@ export function describeQueueStoreContract(
       }
     });
 
-    test("clearEvent drops the event's queue, slots, admissions and bucket, and no other event's", async () => {
+    test("clearEvent drops the event's queue, slots, admissions and admission log, and no other event's", async () => {
       const store = storeWith("clear:");
       const eventId = randomUUID();
       const otherId = randomUUID();
@@ -532,7 +658,7 @@ export function describeQueueStoreContract(
 
       expect(await store.counts(eventId)).toEqual({ queued: 0, active: 0 });
       expect(await store.isAdmitted(eventId, admission?.jti ?? "", T0)).toBe(false);
-      // The bucket starts full again and the sequence restarts, as for a never-seen event.
+      // The window is empty again and the sequence restarts, as for a never-seen event.
       await queueOf(store, eventId, 3);
       expect(await store.position(eventId, "m1")).toBe(1);
       expect(await store.admit(eventId, request(T0, 2, 10))).toHaveLength(2);
@@ -638,10 +764,13 @@ export function describeQueueStoreContract(
       expect(await store.counts(eventId)).toEqual({ queued: 0, active: 1 });
     });
 
-    test("AT-38: concurrent admit ticks on separate connections never exceed the bucket or maxActive", async () => {
+    test("AT-38: concurrent admit ticks on separate connections never exceed admitRate per second or maxActive", async () => {
       const eventId = randomUUID();
       await queueOf(storeWith("admit-race:"), eventId, 50);
-      const { stores, close } = await harness.independentStores(`${filePrefix}admit-race:`, 8);
+      const clock = requestClock();
+      const independent = await harness.independentStores(`${filePrefix}admit-race:`, 8, clock);
+      const stores = independent.stores.map((store) => followingRequests(store, clock));
+      const close = () => independent.close();
       try {
         const burst = await Promise.all(
           stores.map((store) => store.admit(eventId, request(T0, 5, 7))),

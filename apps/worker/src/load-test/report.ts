@@ -1,5 +1,5 @@
 import type { PrismaClient } from "@ticketarena/db";
-import { ADMISSION_TTL_MS, queueKeys } from "@ticketarena/waiting-room";
+import { queueKeys } from "@ticketarena/waiting-room";
 
 // What a k6 run is judged by afterwards (ticket 39, docs/operations/load-tests.md): read from the
 // stores the system itself wrote, so a load generator that miscounts cannot make a run pass.
@@ -118,22 +118,34 @@ export function admissionReport(
   };
 }
 
-export interface AdmittedSetReader {
+export interface AdmissionSetReader {
   zRangeWithScores(key: string, min: number, max: number): Promise<{ score: number }[]>;
 }
 
+export interface Admissions {
+  /** When each ticker admission of the event was granted, oldest first, freed ones included. */
+  readonly admittedAtMs: readonly number[];
+  /** How many of them are still live (in the admitted set) when the report runs. */
+  readonly live: number;
+}
+
 /**
- * When each live admission of the event was granted, oldest first. The admitted set scores every
- * `jti` with its expiry, `admittedAt + ADMISSION_TTL_MS`. Only admissions still live are there:
- * a storm run keeps every admitted buyer polling (a heartbeat) so none is reaped or leaves.
+ * Every ticker admission of the event, from its admission log: the admit script writes each one
+ * there as it grants it, scored with `admittedAt`, and keeps it when the slot is later freed (left,
+ * released, reaped) for the admission TTL (ADR 0026). So the storm report judges the whole run, not
+ * only the admissions still live at the end; `live` says how many of those there are.
  */
-export async function readAdmissionTimes(
-  redis: AdmittedSetReader,
+export async function readAdmissions(
+  redis: AdmissionSetReader,
   prefix: string,
   eventId: string,
-): Promise<number[]> {
-  const admitted = await redis.zRangeWithScores(queueKeys(prefix, eventId).admitted, 0, -1);
-  return admitted.map(({ score }) => score - ADMISSION_TTL_MS);
+): Promise<Admissions> {
+  const keys = queueKeys(prefix, eventId);
+  const [logged, live] = await Promise.all([
+    redis.zRangeWithScores(keys.admissionLog, 0, -1),
+    redis.zRangeWithScores(keys.admitted, 0, -1),
+  ]);
+  return { admittedAtMs: logged.map(({ score }) => score), live: live.length };
 }
 
 export interface OversellReport {

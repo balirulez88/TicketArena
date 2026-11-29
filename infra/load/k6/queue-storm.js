@@ -1,7 +1,7 @@
 // Queue storm (ticket 39, spec "Load tests"): VUS buyers join one event's waiting room and poll it
 // like the event page does (queue.status every 3 s), re-joining now and then as a page refresh
-// would. Judged on: no 5xx, a refresh never moves a buyer back, and (from Redis, by
-// `loadtest storm-report`) admissions never exceed the worker's admitRate.
+// would. Judged on: no 5xx, no transport errors, a refresh never moves a buyer back, and (from
+// Redis' admission log, by `loadtest storm-report`) admissions never exceed the worker's admitRate.
 
 import { sleep } from "k6";
 import { Counter, Trend } from "k6/metrics";
@@ -39,6 +39,7 @@ export const options = {
   summaryTrendStats: SUMMARY_TREND_STATS,
   thresholds: {
     http_5xx: ["count==0"],
+    transport_errors: ["count==0"],
     refresh_position_regressions: ["count==0"],
   },
 };
@@ -120,8 +121,8 @@ function poll() {
     refresh();
     return;
   }
-  // An admitted buyer keeps polling too: the poll is its heartbeat, so its slot (and with it the
-  // admission the report reads from Redis) is never reaped during the run.
+  // An admitted buyer keeps polling too, as the event page does: the poll is its heartbeat. The
+  // report counts an admission even when its slot is reaped (the admission log keeps it).
   const result = query(buyer, "queue.status", { eventId: EVENT_ID });
   record(result, statusMs);
   if (result.status !== 200) {

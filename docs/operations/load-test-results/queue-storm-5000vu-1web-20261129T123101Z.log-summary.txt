@@ -1,0 +1,17 @@
+event loop delay: 38 samples, worst p99 2844 ms, worst max 2844 ms, 17 samples with max over 1000 ms
+9816	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: connect timed out after 2000 ms: connect timed out after 2000 ms
+4936	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Disconnects client: Disconnects client
+1301	error | tRPC procedure failed | queue.join | timeout exceeded when trying to connect: timeout exceeded when trying to connect
+1048	error | tRPC procedure failed | queue.join | aborted: aborted
+661	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Connection timeout: Connection timeout
+501	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Disconnects client: Disconnects client
+282	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: connect timed out after 2000 ms: connect timed out after 2000 ms
+21	haproxy | -1 CC-- | GET /api/trpc/health.check
+20	error | tRPC procedure failed | queue.status | The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms: command timed out after 1000 ms
+20	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: Connection timeout: Connection timeout
+6	haproxy | 400 CH-- | GET /api/trpc/health.check
+4	error | tRPC procedure failed | queue.join | The waiting room is unavailable right now; try again shortly: Redis is unavailable: command timed out after 1000 ms: command timed out after 1000 ms
+2	error | queue redis | Connection timeout
+1	haproxy warning | web/web1: IP changed from '(none)' to '172.19.0.6' by 'docker/dns'.
+1	haproxy warning | Server web/web1 ('web') is UP/READY (resolves again).
+1	haproxy warning | Server web/web1 administratively READY thanks to valid DNS answer.

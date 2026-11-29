@@ -158,37 +158,3 @@ if [ "$verdict_status" -ne 0 ]; then
   exit 1
 fi
 echo "load test passed: $scenario"
-
-for target in entry:1 $(seq -f "web:%g" 1 "$WEB_REPLICAS"); do
-  netstat_status=0
-  snapshot="$("${compose[@]}" exec -T --index "${target#*:}" "${target%:*}" cat /proc/net/netstat \
-    2>&1)" || netstat_status=$?
-  if [ "$netstat_status" -ne 0 ]; then
-    printf '%s unavailable: exec exited %s: %s\n' "$target" "$netstat_status" \
-      "$(printf '%s' "$snapshot" | head -n 1)"
-    continue
-  fi
-  printf '%s\n' "$snapshot" | awk -v target="$target" -v counters="$counters" '/^TcpExt:/ {
-    if (!seen++) { split($0, names); next }
-    for (i = 2; i <= NF; i++) if (names[i] ~ counters) printf "%s %s=%s\n", target, names[i], $i
-  }'
-done >"$results/$name.netstat.txt"
-# Warnings and errors of the web processes, the worker and the entry, counted by cause, and the
-# web processes' event-loop delay (not the whole log): every run keeps one.
-"${compose[@]}" logs --no-log-prefix web worker entry 2>/dev/null \
-  | node infra/load/log-summary.mjs >"$results/$name.log-summary.txt"
-
-# The verdict reads no store, so it runs on the host from the worker's own sources.
-verdict_status=0
-(cd apps/worker && node_modules/.bin/tsx src/load-test-main.ts verdict --scenario "$scenario" \
-  --k6-status "$k6_status") <"$results/$name.report.json" >"$results/$name.verdict.json" \
-  || verdict_status=$?
-
-cat "$results/$name.verdict.json"
-echo "k6 exit status: $k6_status (99 = a threshold failed)"
-echo "results: $results/$name.*"
-if [ "$verdict_status" -ne 0 ]; then
-  echo "load test FAILED: $scenario (see $name.verdict.json)" >&2
-  exit 1
-fi
-echo "load test passed: $scenario"

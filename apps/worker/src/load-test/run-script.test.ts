@@ -116,6 +116,7 @@ const WITH_STUBS_FIRST = [
 
 interface Run {
   readonly status: number | null;
+  readonly stdout: string;
   readonly stderr: string;
   readonly calls: string[];
   readonly files: string[];
@@ -139,7 +140,13 @@ function run(args: string[], report: unknown, env: Record<string, string> = {}):
     .split("\n")
     .filter((line) => line !== "")
     .map((line) => line.replace(/^compose -f \S+ /, ""));
-  return { status: result.status, stderr: result.stderr, calls, files: readdirSync(resultsDir) };
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    calls,
+    files: readdirSync(resultsDir),
+  };
 }
 
 function verdictOf(files: string[]): unknown {
@@ -158,6 +165,14 @@ describe("infra/load/run.sh exit status", { timeout: 60_000 }, () => {
       passed: true,
       failures: [],
     });
+    // The diagnostics and the verdict run once, after k6 and the report (PR #24 review: a copy of
+    // the block after "load test passed" ran them all a second time).
+    const netstatReads = result.calls.filter((call) => call.includes("/proc/net/netstat"));
+    expect(netstatReads).toHaveLength(1 + 6);
+    expect(result.calls.filter((call) => call.startsWith("logs "))).toHaveLength(1);
+    expect(result.stdout.split('"scenario"')).toHaveLength(2);
+    expect(result.stdout.trimEnd().split("\n").at(-1)).toBe("load test passed: queue-storm");
+    expect(result.stdout.split("load test passed")).toHaveLength(2);
   });
 
   it("exits 1 on a failed k6 threshold, still writing every artifact and removing the stack", () => {

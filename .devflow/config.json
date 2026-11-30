@@ -2,10 +2,31 @@
   "base": "main",
   "issues": "issues",
   "done": "issues/done",
-  "gate": "pnpm infra:up && pnpm run lint && pnpm run typecheck && pnpm run test",
+  "gate": "pnpm infra:up && pnpm run verify:gate",
+  "checks": {
+    "build": { "command": "pnpm run verify:build", "timeoutMinutes": 15 },
+    "e2e": {
+      "command": "pnpm infra:up && pnpm run verify:e2e",
+      "timeoutMinutes": 15,
+      "visual": true
+    }
+  },
   "docs": "docs/index.md",
-  "protected": ["biome.json", "tsconfig.base.json", ".github/workflows/ci.yml"],
-  "maxTicketsPerRun": 10,
+  "publish": {
+    "repo": "balirulez88/TicketArena",
+    "remote": "origin",
+    "checks": ["Quality gate", "Build and E2E"]
+  },
+  "protected": [
+    "biome.json",
+    "tsconfig.base.json",
+    ".github/workflows/ci.yml",
+    ".devflow/config.json",
+    "tooling/build-profile.mjs",
+    "apps/e2e/run.mjs",
+    "apps/e2e/playwright.config.ts"
+  ],
+  "maxTicketsPerRun": 3,
   "learning": {
     "dir": "docs/learning",
     "language": "Hungarian"

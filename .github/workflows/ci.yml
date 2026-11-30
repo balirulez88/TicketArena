@@ -48,8 +48,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Quality gate (lint, typecheck, test)
-        run: pnpm run lint && pnpm run typecheck && pnpm run test
+      - name: Quality gate (lint, typecheck, test, tooling tests)
+        run: pnpm run verify:gate
 
       # ADR 0024: the debt register is frozen, so it must equal the register this push or pull
       # request started from, byte for byte. The frozen ralph-debt audit is no longer run: its
@@ -73,6 +73,64 @@ jobs:
             exit 1
           fi
           echo "docs/technical-debt.md is unchanged"
+
+      - name: Service logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop services
+        if: always()
+        run: docker compose down --volumes
+
+  # The same commands as the devflow `build` and `e2e` checks (.devflow/config.json): a clean
+  # production build with no application settings or secrets, then the browser suite against it
+  # on the compose services. Screenshots and the Playwright report are kept for review.
+  build-e2e:
+    name: Build and E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      TURBO_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pnpm (version from packageManager)
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Start Postgres, Redis and NATS
+        run: docker compose up --detach --wait
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install the browser
+        run: pnpm --filter @ticketarena/e2e exec playwright install --with-deps chromium
+
+      - name: Build (clean, no application settings)
+        run: pnpm run verify:build
+
+      - name: End-to-end tests
+        run: pnpm run verify:e2e
+
+      - name: Upload screenshots and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ github.sha }}
+          path: |
+            apps/e2e/artifacts/
+            apps/e2e/playwright-report/
+            apps/e2e/test-results/
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Service logs
         if: failure()

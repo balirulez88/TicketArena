@@ -43,3 +43,8 @@ Thumbs.db
 .devflow/run.json
 .devflow/progress.md
 .devflow/logs/
+
+# browser end-to-end outputs (apps/e2e)
+apps/e2e/artifacts/
+apps/e2e/test-results/
+apps/e2e/playwright-report/

@@ -97,12 +97,11 @@ test("two buyers queue, one buys a seat the other then sees taken", async ({ buy
 
 test("an order placed after the hold expired is refused and the seats go back", async ({
   buyer,
-  allowed,
 }) => {
-  // The server answers the late order with an error status, which the browser logs.
-  allowed.push(/console error: Failed to load resource: .*status of 4\d\d/);
   await saleStartsIn(0);
   const c = await buyer();
+  // The server answers the late order with an error status, which the browser logs.
+  c.allow(/console error: Failed to load resource: .*status of 4\d\d/);
   await openEvent(c.page);
   await joinAndWaitForAdmission(c.page);
   await holdSeat(c.page, "C", 10);

@@ -53,24 +53,21 @@ export async function sql(text: string, values: readonly unknown[] = []): Promis
 /** A buyer's own browser context, watched for page errors, console errors and failed requests. */
 export interface Buyer {
   readonly page: Page;
-  /** Problems seen so far, minus those `allow` accepts. */
+  /** Problems seen so far: page errors, console errors and failed requests. */
   readonly problems: string[];
+  /** Accepts problems this test expects, e.g. the 4xx the server answers to an expired hold. */
+  allow(pattern: RegExp): void;
 }
 
 type Fixtures = {
-  /** Problems a test expects, e.g. the 4xx the server answers to an expired hold. */
-  allowed: RegExp[];
   /** Opens a fresh buyer (own cookies, so its own session and queue place). */
   buyer: () => Promise<Buyer>;
 };
 
 export const test = base.extend<Fixtures>({
-  // biome-ignore lint/correctness/noEmptyPattern: Playwright fixtures take their dependencies first.
-  allowed: async ({}, use) => {
-    await use([]);
-  },
-  buyer: async ({ browser, allowed }, use) => {
+  buyer: async ({ browser }, use) => {
     const buyers: Buyer[] = [];
+    const allowed: RegExp[] = [];
     const contexts: Awaited<ReturnType<typeof browser.newContext>>[] = [];
     await use(async () => {
       const context = await browser.newContext();
@@ -90,7 +87,7 @@ export const test = base.extend<Fixtures>({
           problems.push(`request failed: ${request.method()} ${request.url()}: ${reason}`);
         }
       });
-      const buyer = { page, problems };
+      const buyer: Buyer = { page, problems, allow: (pattern) => allowed.push(pattern) };
       buyers.push(buyer);
       return buyer;
     });

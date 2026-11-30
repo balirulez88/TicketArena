@@ -24,6 +24,7 @@
     ".devflow/config.json",
     "tooling/build-profile.mjs",
     "apps/e2e/run.mjs",
+    "apps/e2e/isolation.mjs",
     "apps/e2e/playwright.config.ts"
   ],
   "maxTicketsPerRun": 3,

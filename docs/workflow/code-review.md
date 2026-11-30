@@ -48,11 +48,16 @@ Vitest. Biome and `tsc` already enforce formatting, lint rules and types: do not
 - A change to a buyer-visible flow (events, queue, seat map, hold, checkout, order status) keeps
   [`apps/e2e`](../../apps/e2e/tests/purchase.spec.ts) true: a flow the suite covers that changes
   without the suite following it is a Spec finding.
-- The E2E suite and the build profile are protected workflow files; a product ticket never edits
-  [`tooling/build-profile.mjs`](../../tooling/build-profile.mjs), `apps/e2e/run.mjs`,
-  `apps/e2e/isolation.mjs`,
-  `apps/e2e/playwright.config.ts`, the CI workflow or `.devflow/config.json`. Test specs in
-  `apps/e2e/tests/` may change with the flow they test.
+- The verification itself is protected: `protected` in
+  [`.devflow/config.json`](../../.devflow/config.json) lists every script field, wrapper and
+  config the gate, the final checks and CI run (`package.json#scripts.*` fields such as
+  `verify:gate` and every workspace's `test`, `tooling/**`, `apps/e2e/run.mjs` and its modules,
+  `apps/e2e/playwright.config.ts`, `apps/e2e/tests/support.ts` and `problems.ts`, `turbo.json`,
+  the vitest configs, `docker-compose.yml`, the CI workflows, `biome.json`,
+  `tsconfig.base.json` and this file). devflow refuses a run whose tree differs from its trusted
+  base in any of them (exit 3); `tooling/protected-coverage.test.mjs` fails when a new
+  entrypoint is not listed. A product ticket never edits them; the specs in `apps/e2e/tests/`
+  may change with the flow they test.
 - A change that needs an application setting at build time breaks `verify:build`: configuration
   is validated lazily at the boundary, never at import.
 - Screenshots are judged by the visual reviewer from the verified run artifacts, not from

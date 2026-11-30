@@ -43,6 +43,20 @@ Vitest. Biome and `tsc` already enforce formatting, lint rules and types: do not
   Postgres, Redis and NATS; mocks only at system boundaries (network, time, randomness), never our
   own modules; concurrency claims need a test that actually races.
 
+## Verification and E2E
+
+- A change to a buyer-visible flow (events, queue, seat map, hold, checkout, order status) keeps
+  [`apps/e2e`](../../apps/e2e/tests/purchase.spec.ts) true: a flow the suite covers that changes
+  without the suite following it is a Spec finding.
+- The E2E suite and the build profile are protected workflow files; a product ticket never edits
+  [`tooling/build-profile.mjs`](../../tooling/build-profile.mjs), `apps/e2e/run.mjs`,
+  `apps/e2e/playwright.config.ts`, the CI workflow or `.devflow/config.json`. Test specs in
+  `apps/e2e/tests/` may change with the flow they test.
+- A change that needs an application setting at build time breaks `verify:build`: configuration
+  is validated lazily at the boundary, never at import.
+- Screenshots are judged by the visual reviewer from the verified run artifacts, not from
+  descriptions.
+
 ## Technical debt
 
 [`docs/technical-debt.md`](../technical-debt.md) is a frozen record from the harness-v1 era. A

@@ -53,40 +53,40 @@ Tests:
 ```bash
 pnpm infra:up                 # the same compose services
 cp .env.test.example .env.test
-pnpm check                    # lint + typecheck + unit and integration tests
+pnpm run verify:gate          # lint + typecheck + unit and integration tests + tooling tests
+pnpm run verify:build         # clean production build, no app settings or secrets needed
+pnpm run verify:e2e           # Playwright on that build (Docker; first: pnpm --filter
+                              # @ticketarena/e2e exec playwright install chromium)
 ```
 
 ## How it is built: agentic TDD
 
-The workflow combines [Matt Pocock's skills](https://github.com/mattpocock/skills) with an
-automated harness:
+The [devflow](docs/workflow/index.md) Claude Code plugin drives the work:
 
-1. **`/grill-me`**: a design-tree interview that settles every decision before any code exists.
-2. **`/to-spec`**: synthesise those decisions into a PRD in `docs/specs/`.
-3. **`/to-tickets`**: split the spec into tracer-bullet vertical slices in `issues/`.
-4. **`ralph-loop.sh`**: for each unblocked ticket, inside a Docker sandbox, an agent goes
-   **Red** (a failing test is required) → **Green** (Biome + tsc + Vitest must pass) →
-   **Refactor** → **Docs**. Only green slices are committed, one atomic commit per branch.
+1. **`/devflow:grill-me`**: a design-tree interview that settles every decision before any code exists.
+2. **`/devflow:to-spec`**: synthesise those decisions into a PRD in `docs/specs/`.
+3. **`/devflow:to-tickets`**: split the spec into tracer-bullet vertical slices in `issues/`.
+4. **`/devflow:run`**: up to three tickets, one at a time, test-first, each gated, documented and
+   reviewed; then the committed head is verified again (gate, build, E2E with screenshot
+   review) and published as a pull request. A human reviews and merges; nothing is deployed
+   from a run.
 
-```bash
-export ANTHROPIC_API_KEY=...
-pnpm sandbox --once           # build the image and run one ticket in the sandbox
-pnpm sandbox --max-tickets 3  # a bounded batch: GitHub CI must pass between tickets
-./ralph-loop.sh --dry-run     # show which ticket would run next
-```
-
-Details: [`docs/workflow/`](docs/workflow/index.md) · skills: [`skills/`](skills/README.md).
+The earlier Ralph harness (`ralph-loop.sh` and its Docker sandbox) is frozen at the `harness-v1`
+tag: [harness v1](docs/workflow/harness-v1.md). Details: [`docs/workflow/`](docs/workflow/index.md).
 
 ## Repository layout
 
 ```text
 apps/web/        Next.js app and tRPC API
+apps/worker/     worker: admission, outbox relay, payment and notification consumers
+apps/e2e/        Playwright end-to-end suite
 packages/db/     Prisma schema, migrations and client factory
 docs/            hierarchical architecture docs (system map → areas → ADRs)
-issues/          local ticket tracker consumed by the harness
-skills/          agent workflow skills
-ralph-loop.sh    Red-Green-Refactor harness
-Dockerfile       agent sandbox
+issues/          local ticket tracker consumed by devflow
+tooling/         verification scripts (clean build profile)
+skills/          harness-v1 agent workflow skills (frozen)
+ralph-loop.sh    harness v1 (frozen)
+Dockerfile       harness-v1 agent sandbox (frozen)
 ```
 
 ## License

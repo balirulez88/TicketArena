@@ -13,9 +13,12 @@ Agent instructions for TicketArena. Humans: see `README.md`.
 The **devflow** Claude Code plugin drives the work (installed per machine; config in
 `.devflow/config.json`):
 `/devflow:grill-me` → `/devflow:to-spec` → `/devflow:to-tickets` → `/devflow:run`, with
-`/devflow:status` and `/devflow:stop` during a run. A run implements one ticket at a time
-test-first, gates it, reviews it once, and commits it on a `devflow/run-*` branch; it never pushes.
-Questions it answered itself are in `.devflow/questions.md`.
+`/devflow:status`, `/devflow:stop` and `/devflow:resume` during a run. A run takes at most three
+tickets, one at a time: test-first, the gate, docs and a Hungarian learning note, two read-only
+reviews, a commit on a `devflow/run-*` branch. It then verifies the head (gate, build, E2E,
+screenshot review), pushes the branch and opens a pull request; it never merges or deploys.
+Questions it answered itself are in `.devflow/questions.md`. Details:
+[`docs/workflow/`](docs/workflow/index.md).
 
 The previous harness (`ralph-loop.sh`, `scripts/ralph-*`, the Docker sandbox) is **frozen** at the
 `harness-v1` tag: do not extend or fix it, and do not run it.
@@ -23,15 +26,16 @@ The previous harness (`ralph-loop.sh`, `scripts/ralph-*`, the Docker sandbox) is
 ## Quality gate (all must pass, zero warnings)
 
 ```bash
-pnpm infra:up       # local Postgres/Redis/NATS for integration tests (TEST_* in .env.test)
-pnpm run lint       # biome ci --error-on-warnings
-pnpm run typecheck  # tsc strict in every workspace
-pnpm run test       # vitest
-pnpm run format     # auto-fix formatting + import order
+pnpm infra:up          # local Postgres/Redis/NATS for integration tests (TEST_* in .env.test)
+pnpm run verify:gate   # lint (biome, zero warnings) + typecheck + vitest + tooling tests
+pnpm run format        # auto-fix formatting + import order
 ```
 
-These four checks are the devflow gate. `pnpm run check` additionally runs the frozen harness's
-self-tests (`test:harness`, `check:debt`); it is not part of a ticket.
+`verify:gate` is the devflow gate and the CI job "Quality gate". A run's final verification and
+the CI job "Build and E2E" also run `pnpm run verify:build` (a clean production build with no
+app settings or secrets) and `pnpm run verify:e2e` (Playwright on that build; needs Docker).
+`pnpm run check` additionally runs the frozen harness's self-tests (`test:harness`, `check:debt`);
+it is not part of a ticket.
 
 Never weaken the gate: no `biome-ignore`, `@ts-ignore`, `@ts-expect-error`, `any`, non-null `!`,
 skipped tests, or edits that relax `biome.json` / `tsconfig.base.json`.
@@ -71,6 +75,9 @@ decides which become tickets.
 
 ```text
 apps/web          Next.js App Router + tRPC API
+apps/worker       long-running worker: admission, outbox relay, payment and notification consumers
+apps/e2e          Playwright end-to-end suite (verify:e2e)
+tooling/          verification scripts (verify:build) and their node:test tests
 packages/db       Prisma schema, migrations, client factory (Neon adapter)
 docs/             architecture memory (keep current via skills/update-docs.md)
 issues/           local ticket tracker (contract: issues/README.md); issues/done/ = completed

@@ -45,6 +45,13 @@ warnings. It is the devflow gate (`pnpm infra:up` first) and the CI job **Qualit
   lockfile change; on Windows that failed intermittently with
   `ENOTEMPTY: directory not empty, rmdir '...\node_modules\.vitest-cache'`.
   `scripts/vitest-cache.test.mjs` resolves every package's config and keeps it that way.
+  Turbo runs the packages' tests one package at a time (`turbo run test --concurrency=1`); Vitest
+  still runs each package's files in parallel. Measured on an 8-core Windows workstation
+  (2026-11-30, `--force`): every run with 2, 4 or 10 packages at once failed on an integration
+  timeout (messaging, worker, control-center, contracts; 6 of 6 runs), while one package at a
+  time passed. The timeouts are load, not defects: each failing package passes alone. An
+  unattended run must not read a load timeout as a broken ticket, so the gate pays the minutes.
+  The tests themselves are unchanged: real services, no retries.
 - **Tooling tests** (`test:tooling`): `node:test` for the scripts in `tooling/`.
 
 `pnpm run check` additionally runs the frozen harness's self-tests (`check:debt`,
@@ -56,8 +63,10 @@ of the gate.
 Two more checks run on the final head of every devflow run and in the CI job **Build and E2E**:
 
 - **`pnpm run verify:build`** ([`tooling/build-profile.mjs`](../../tooling/build-profile.mjs)):
-  a clean production build of the web app with no application setting or secret in its
-  environment. It deletes `apps/web/.next` first, so no cache can hide a dependency, and refuses
+  a clean production build of the web app whose environment holds only the toolchain's own
+  variables (an allowlist: `PATH`, home, temp and locale folders, the Windows system folders,
+  `npm_config_*` without credentials), so no application setting or credential reaches it under
+  any name. It deletes `apps/web/.next` first, so no cache can hide a dependency, and refuses
   to run while `apps/web` has a `.env*` file Next.js would load. The web app validates its
   configuration lazily, when a request first needs a value
   ([`env.ts`](../../apps/web/src/server/env.ts)), so the build needs none and validation stays on.
@@ -74,20 +83,31 @@ Two more checks run on the final head of every devflow run and in the CI job **B
   - free ports for the web app and the worker health endpoint, unless `E2E_WEB_PORT` /
     `E2E_WORKER_PORT` fix them; fresh throwaway secrets.
 
-  Every container, network and database is labelled with its owner (host, platform, pid).
-  SIGINT/SIGTERM clean up at once; a run killed outright (a timeout, `taskkill /F`) is cleaned
-  up by the next run, which first removes whatever belongs to an exited owner on this host.
-  `E2E_REDIS_URL` / `E2E_NATS_URL` use existing servers instead, which the run neither cleans
-  nor removes. One checkout still runs one E2E at a time: its build, screenshots and Playwright
-  report are per checkout.
+  Every container, network and database is labelled with its owner (host, platform, pid). A run
+  first removes whatever belongs to an exited owner on this host and platform, so a run killed
+  outright (a timeout, `taskkill /F`) is cleaned up by the next one; a resource whose owner it
+  cannot read (from before owners were recorded, such as the old shared `ticketarena_e2e`
+  database) is only reported, for a human to remove. Each command a run starts (migrations,
+  seed, Playwright with the servers) is an owned process tree
+  ([`process-tree.mjs`](../../apps/e2e/process-tree.mjs)): its own process group on POSIX,
+  registered with devflow's supervisors (`DEVFLOW_PROC_REGISTRY`), `taskkill /t` on Windows. On
+  SIGINT/SIGTERM the run ends the whole tree, waits for it (bounded) and only then drops the
+  database and the containers. `E2E_REDIS_URL` with `E2E_REDIS_REST_URL` and
+  `E2E_REDIS_REST_TOKEN` (all three or none), or `E2E_NATS_URL`, use existing servers instead,
+  which the run neither cleans nor removes. One checkout still runs one E2E at a time: its build,
+  screenshots and Playwright report are per checkout.
   - [`purchase.spec.ts`](../../apps/e2e/tests/purchase.spec.ts): two buyers queue for an event
     whose sale starts in 20 s, are admitted, one holds and buys a seat (mock payment, order
     confirmed) while the other sees it held, then sold; a reload restores a hold; an order placed
-    after its hold expired is refused. Any page error, console error or failed request fails the
-    test unless the test expects it.
+    after its hold expired is refused, and another buyer then sees that seat available and holds
+    it. Any page error, console error, failed request or HTTP error response fails the test; a
+    buyer may expect exactly one refusal by endpoint, status and business error
+    (`expectFailure`), which then also has to happen.
   - Screenshots and `screenshots.json` (page, viewport, state of each image) go to
-    `DEVFLOW_ARTIFACTS_DIR` when devflow runs the check, else to `apps/e2e/artifacts/`; the
-    Playwright report and failure traces to `apps/e2e/playwright-report/` and `test-results/`.
+    `DEVFLOW_ARTIFACTS_DIR` when devflow runs the check, else to `apps/e2e/artifacts/`. A run
+    removes only the screenshots the previous run's `screenshots.json` lists there, never the
+    folder, and refuses a folder that is a filesystem root, the project, the home folder or one
+    containing them. The Playwright report and failure traces to `apps/e2e/playwright-report/` and `test-results/`.
 
 ## Integration test infrastructure
 

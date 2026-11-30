@@ -13,31 +13,37 @@
 // The run id is DEVFLOW_RUN (when devflow runs the check) plus a random suffix. Every container,
 // network and database carries its owner (host/platform/pid); a run first removes those whose
 // owner on this host has exited, so a run killed outright (timeout, `taskkill /F`) is cleaned up
-// by the next one. SIGINT/SIGTERM/SIGHUP clean up at once. E2E_REDIS_URL / E2E_NATS_URL point a
-// run at existing servers instead, which it then neither cleans nor removes.
+// by the next one; a resource without a readable owner (from before owners were recorded) is
+// only reported. SIGINT/SIGTERM/SIGHUP stop the whole process tree (process-tree.mjs), wait for
+// it, then clean up. E2E_REDIS_URL with E2E_REDIS_REST_URL and E2E_REDIS_REST_TOKEN, or
+// E2E_NATS_URL, point a run at existing servers instead, which it then neither cleans nor removes.
 //
 // One checkout runs one E2E at a time: the build, the screenshots and the Playwright report live
 // in the checkout. Screenshots and their screenshots.json go to DEVFLOW_ARTIFACTS_DIR when devflow
-// runs the check, otherwise to apps/e2e/artifacts/. Arguments are passed on to `playwright test`.
-import { spawn, spawnSync } from "node:child_process";
+// runs the check, otherwise to apps/e2e/artifacts/; a run removes only the screenshots the previous
+// one recorded there. Arguments are passed on to `playwright test`.
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import {
+  checkArtifactsDir,
+  clearPreviousScreenshots,
   DATABASE_PREFIX,
   databaseName,
   imageOf,
-  isStale,
-  legacyContainerOwner,
   OWNER_LABEL,
+  ownership,
   ownerTag,
   RESOURCE_PREFIX,
+  redisOverride,
   runId,
 } from "./isolation.mjs";
+import { handleTermination, startOwned } from "./process-tree.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
@@ -61,6 +67,9 @@ const adminUrl = new URL(
 const databaseUrl = new URL(adminUrl);
 databaseUrl.pathname = `/${database}`;
 const artifactsDir = resolve(process.env.DEVFLOW_ARTIFACTS_DIR ?? join(here, "artifacts"));
+
+/** The single shared database runs used before each had its own; never dropped automatically. */
+const LEGACY_DATABASE = "ticketarena_e2e";
 
 const docker = (...args) => spawnSync("docker", args, { encoding: "utf8" });
 const lines = (text) => (text ?? "").split(/\r?\n/).filter((line) => line.trim() !== "");
@@ -129,18 +138,19 @@ function listed(output) {
 
 /** Removes containers, networks and databases left by runs on this host that have exited. */
 async function removeStaleResources() {
-  const format = `{{.Names}}\t{{.Label "${OWNER_LABEL}"}}`;
+  const judge = (tag) => ownership(tag, self, isAlive);
+  const unknown = [];
+  const format = `{{.Names}}	{{.Label "${OWNER_LABEL}"}}`;
   const containers = listed(
     docker("ps", "--all", "--filter", `name=${RESOURCE_PREFIX}`, "--format", format).stdout,
-  )
-    .filter(({ name, tag }) => {
-      const tagOrLegacy = tag === "" ? (legacyContainerOwner(name, self) ?? "") : tag;
-      return isStale(tagOrLegacy, self, isAlive);
-    })
+  );
+  unknown.push(...containers.filter(({ tag }) => judge(tag) === "unknown").map(({ name }) => name));
+  const staleContainers = containers
+    .filter(({ tag }) => judge(tag) === "stale")
     .map(({ name }) => name);
-  if (containers.length > 0) {
-    say(`removing containers of exited runs: ${containers.join(", ")}`);
-    docker("rm", "--force", "--volumes", ...containers);
+  if (staleContainers.length > 0) {
+    say(`removing containers of exited runs: ${staleContainers.join(", ")}`);
+    docker("rm", "--force", "--volumes", ...staleContainers);
   }
   const networks = listed(
     docker(
@@ -152,7 +162,7 @@ async function removeStaleResources() {
       format.replace(".Names", ".Name"),
     ).stdout,
   )
-    .filter(({ tag }) => isStale(tag, self, isAlive))
+    .filter(({ tag }) => judge(tag) === "stale")
     .map(({ name }) => name);
   if (networks.length > 0) {
     say(`removing networks of exited runs: ${networks.join(", ")}`);
@@ -160,18 +170,27 @@ async function removeStaleResources() {
   }
   await withAdmin(async (admin) => {
     const { rows } = await admin.query(
-      `select datname, shobj_description(oid, 'pg_database') as tag
-         from pg_database where starts_with(datname, $1)`,
-      [DATABASE_PREFIX],
+      `select datname, shobj_description(oid, 'pg_database') as tag from pg_database
+        where starts_with(datname, $1) or datname = $2`,
+      [DATABASE_PREFIX, LEGACY_DATABASE],
     );
     for (const row of rows) {
       const tag = (row.tag ?? "").replace(`${OWNER_LABEL}=`, "");
-      if (isStale(tag, self, isAlive)) {
+      const verdict = judge(tag);
+      if (verdict === "stale") {
         say(`dropping the database of an exited run: ${row.datname}`);
         await admin.query(`drop database if exists "${row.datname}" with (force)`);
+      } else if (verdict === "unknown") {
+        unknown.push(`database ${row.datname}`);
       }
     }
   });
+  if (unknown.length > 0) {
+    // Their owner cannot be judged, so they may belong to a live run: a human removes them.
+    say(
+      `left alone, owner unknown (remove by hand once no E2E run uses them): ${unknown.join(", ")}`,
+    );
+  }
 }
 
 async function createDatabase() {
@@ -258,7 +277,11 @@ async function startRedis(image, labels) {
     `SRH_CONNECTION_STRING=redis://${network}-redis:6379`,
     image("hiett/serverless-redis-http"),
   ]);
-  const urls = { redis: `redis://${redis(6379)}`, redisRest: `http://${rest(80)}` };
+  const urls = {
+    redis: `redis://${redis(6379)}`,
+    redisRest: `http://${rest(80)}`,
+    redisRestToken: "ticketarena",
+  };
   // An authenticated PING through the proxy proves both Redis and the proxy are up.
   await waitFor("the Redis containers", async () => {
     const response = await fetch(urls.redisRest, {
@@ -291,7 +314,7 @@ async function startNats(image, labels) {
  * Starts the run's private Redis, its Upstash-compatible REST proxy and a JetStream server, on a
  * network of their own so the proxy reaches Redis by name. Returns the URLs the apps use.
  */
-async function startServices() {
+async function startServices(redisServer) {
   const compose = readFileSync(join(root, "docker-compose.yml"), "utf8");
   const image = (repository) =>
     imageOf(compose, repository) ?? fail(`docker-compose.yml names no ${repository} image`);
@@ -302,49 +325,39 @@ async function startServices() {
   }
   undo.push(() => docker("network", "rm", network));
 
-  const redis = process.env.E2E_REDIS_URL
-    ? // The compose REST proxy and its token (docker-compose.yml); only metrics go through it.
-      { redis: process.env.E2E_REDIS_URL, redisRest: "http://localhost:8079" }
-    : await startRedis(image, labels);
+  const redis = redisServer ?? (await startRedis(image, labels));
   const nats = process.env.E2E_NATS_URL || (await startNats(image, labels));
   return { ...redis, nats };
 }
 
-/** The child process running now, so a signal can stop it before cleaning up. */
+/** The process tree running now, so a signal can stop it (and wait) before cleaning up. */
 let current;
 
-function stopCurrent() {
-  if (current === undefined || current.exitCode !== null) {
-    return;
-  }
-  if (process.platform === "win32") {
-    // The child is a shell running pnpm running Playwright and the servers: end the whole tree.
-    spawnSync("taskkill", ["/pid", String(current.pid), "/t", "/f"], { stdio: "ignore" });
-  } else {
-    current.kill("SIGTERM");
-  }
+/** Runs a command as an owned process tree, without blocking, so signals are handled meanwhile. */
+function exec(command, args, options) {
+  current = startOwned(command, args, options);
+  return current.exited;
 }
 
-/** Runs a command to completion without blocking, so signals are handled meanwhile. */
-function exec(command, args, options) {
-  return new Promise((done) => {
-    current = spawn(command, args, { stdio: "inherit", ...options });
-    current.once("error", (error) => {
-      console.error(`verify:e2e: cannot start ${command}: ${error.message}`);
-      done(1);
-    });
-    current.once("exit", (code) => done(code ?? 1));
-  });
+/** Settings that are wrong before anything is created: the Redis override, the artifacts folder. */
+function checkSettings() {
+  try {
+    checkArtifactsDir(artifactsDir, { root, home: homedir() });
+    return redisOverride(process.env);
+  } catch (error) {
+    return fail(error.message);
+  }
 }
 
 async function main() {
   if (!existsSync(join(root, "apps", "web", ".next", "BUILD_ID"))) {
     fail("no production build of the web app; run `pnpm verify:build` first");
   }
+  const redisServer = checkSettings();
   say(`run ${id} (owner ${owner})`);
   await removeStaleResources();
   await createDatabase();
-  const urls = await startServices();
+  const urls = await startServices(redisServer);
   say(`Redis at ${urls.redis}, NATS at ${urls.nats}`);
   const webPort = await port(process.env.E2E_WEB_PORT);
   const workerPort = await port(process.env.E2E_WORKER_PORT);
@@ -356,7 +369,7 @@ async function main() {
     DATABASE_DRIVER: "pg",
     REDIS_URL: urls.redis,
     UPSTASH_REDIS_REST_URL: urls.redisRest,
-    UPSTASH_REDIS_REST_TOKEN: "ticketarena",
+    UPSTASH_REDIS_REST_TOKEN: urls.redisRestToken,
     NATS_URL: urls.nats,
     // Throwaway values for this run only.
     SESSION_SECRET: randomBytes(32).toString("hex"),
@@ -375,8 +388,8 @@ async function main() {
   await step("applying the migrations", "pnpm --filter @ticketarena/db db:deploy");
   await step("seeding the catalog", "pnpm --filter @ticketarena/worker db:seed");
 
-  rmSync(artifactsDir, { recursive: true, force: true });
   mkdirSync(artifactsDir, { recursive: true });
+  clearPreviousScreenshots(artifactsDir);
   say(`screenshots go to ${artifactsDir}`);
 
   return await exec("pnpm", ["exec", "playwright", "test", ...process.argv.slice(2)], {
@@ -392,23 +405,13 @@ async function main() {
   });
 }
 
-let signalled = false;
-for (const [signal, code] of [
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
-  ["SIGHUP", 129],
-]) {
-  process.on(signal, () => {
-    if (signalled) {
-      return;
-    }
-    signalled = true;
-    say(`${signal}: stopping and cleaning up`);
-    stopCurrent();
-    cleanUp().finally(() => process.exit(code));
-  });
-}
-// Last resort when the process exits with cleanup unfinished (e.g. a second signal).
+const signalled = handleTermination(async (signal) => {
+  say(`${signal}: stopping the running command and cleaning up`);
+  // The servers must be gone before their database and containers are dropped.
+  await current?.stop();
+  await cleanUp();
+});
+// Last resort when the process exits with cleanup unfinished (e.g. a fatal error in a handler).
 process.on("exit", () => {
   if (undo.length > 0) {
     removeOwnDockerResources();
@@ -421,7 +424,7 @@ try {
 } catch (error) {
   console.error(`verify:e2e: ${error instanceof Failure ? error.message : error.stack}`);
 }
-if (!signalled) {
+if (!signalled()) {
   await cleanUp();
   process.exit(status);
 }

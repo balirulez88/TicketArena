@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, parse } from "node:path";
 import { test } from "node:test";
 import {
+  checkArtifactsDir,
+  clearPreviousScreenshots,
   databaseName,
   imageOf,
   isStale,
-  legacyContainerOwner,
+  ownership,
   ownerTag,
+  redisOverride,
   runId,
 } from "../apps/e2e/isolation.mjs";
 
@@ -57,10 +63,29 @@ test("treats a resource as stale only when its owner ran on this host and has ex
   }
 });
 
-test("reads the owner of a container started before runs were labelled", () => {
-  assert.equal(legacyContainerOwner("ticketarena-e2e-nats-1234", self), "box/win32/1234");
-  assert.equal(legacyContainerOwner("ticketarena-e2e-run1-ab-nats", self), undefined);
-  assert.equal(legacyContainerOwner("ticketarena-nats-1", self), undefined);
+test("leaves a resource without a readable owner alone, whatever platform made it", () => {
+  // An unlabelled `ticketarena-e2e-nats-<pid>` from before labels existed carries only a pid:
+  // made under WSL it would look dead to Windows (and the other way round), so it is never judged.
+  assert.equal(
+    ownership("", self, () => false),
+    "unknown",
+  );
+  assert.equal(
+    ownership("garbage", self, () => false),
+    "unknown",
+  );
+  assert.equal(
+    ownership("box/linux/42", self, () => false),
+    "foreign",
+  );
+  assert.equal(
+    ownership("box/win32/42", self, () => true),
+    "live",
+  );
+  assert.equal(
+    ownership("box/win32/42", self, () => false),
+    "stale",
+  );
 });
 
 test("finds a service's image in docker-compose.yml", () => {
@@ -80,4 +105,66 @@ test("finds a service's image in docker-compose.yml", () => {
     "hiett/serverless-redis-http:0.0.10",
   );
   assert.equal(imageOf(compose, "postgres"), undefined);
+});
+
+test("uses an existing Redis only with its own REST proxy and token, never the compose one", () => {
+  assert.equal(redisOverride({}), undefined);
+  assert.deepEqual(
+    redisOverride({
+      E2E_REDIS_URL: "redis://r:6379",
+      E2E_REDIS_REST_URL: "http://r:8080",
+      E2E_REDIS_REST_TOKEN: "t",
+    }),
+    { redis: "redis://r:6379", redisRest: "http://r:8080", redisRestToken: "t" },
+  );
+  assert.throws(
+    () => redisOverride({ E2E_REDIS_URL: "redis://r:6379" }),
+    /E2E_REDIS_REST_URL, E2E_REDIS_REST_TOKEN/,
+  );
+  assert.throws(
+    () => redisOverride({ E2E_REDIS_REST_TOKEN: "t" }),
+    /E2E_REDIS_URL, E2E_REDIS_REST_URL/,
+  );
+});
+
+test("refuses an artifacts folder that is a filesystem root, the project, an ancestor or home", () => {
+  const base = mkdtempSync(join(tmpdir(), "e2e-artifacts-"));
+  const root = join(base, "project");
+  const home = join(base, "home");
+  const where = { root, home };
+  assert.doesNotThrow(() => checkArtifactsDir(join(root, ".devflow", "runs", "r1", "e2e"), where));
+  assert.doesNotThrow(() => checkArtifactsDir(join(base, "elsewhere", "e2e"), where));
+  for (const bad of [parse(base).root, root, base, home, join(root, "..")]) {
+    assert.throws(() => checkArtifactsDir(bad, where), /DEVFLOW_ARTIFACTS_DIR/, bad);
+  }
+});
+
+test("removes only the screenshots an earlier run recorded, never anything else", () => {
+  const base = mkdtempSync(join(tmpdir(), "e2e-artifacts-"));
+  const dir = join(base, "check");
+  mkdirSync(join(dir, "sub"), { recursive: true });
+  const write = (path) => writeFileSync(path, "x");
+  write(join(dir, "01-events.png"));
+  write(join(dir, "sub", "02.png"));
+  write(join(dir, "sentinel.txt"));
+  write(join(dir, "unlisted.png"));
+  write(join(base, "outside.png"));
+  writeFileSync(
+    join(dir, "screenshots.json"),
+    JSON.stringify([
+      { file: "01-events.png" },
+      { file: "sub/02.png" },
+      { file: "../outside.png" },
+      { file: "sentinel.txt" },
+    ]),
+  );
+  clearPreviousScreenshots(dir);
+  assert.equal(existsSync(join(dir, "01-events.png")), false);
+  assert.equal(existsSync(join(dir, "sub", "02.png")), false);
+  assert.equal(existsSync(join(dir, "screenshots.json")), false);
+  assert.equal(existsSync(join(dir, "sentinel.txt")), true);
+  assert.equal(existsSync(join(dir, "unlisted.png")), true);
+  assert.equal(existsSync(join(base, "outside.png")), true);
+  // A folder that does not exist yet, or holds no index, is fine.
+  assert.doesNotThrow(() => clearPreviousScreenshots(join(base, "missing")));
 });

@@ -62,11 +62,24 @@ Two more checks run on the final head of every devflow run and in the CI job **B
   configuration lazily, when a request first needs a value
   ([`env.ts`](../../apps/web/src/server/env.ts)), so the build needs none and validation stays on.
 - **`pnpm run verify:e2e`** ([`apps/e2e`](../../apps/e2e/run.mjs)): Playwright (Chromium) against
-  that build (`next start`) and the real worker. Needs Docker and `pnpm infra:up`. Each run
-  recreates its own `ticketarena_e2e` database from the migrations and the seed, uses Redis
-  database index 1, starts a throwaway NATS JetStream container of the compose image, and makes
-  fresh throwaway secrets, so it never touches `pnpm dev:local`'s data or worker. Ports: web
-  3100, worker health 8190 (`E2E_WEB_PORT`, `E2E_WORKER_PORT`).
+  that build (`next start`) and the real worker. Needs Docker and `pnpm infra:up`. Each run is
+  isolated, so concurrent runs in different checkouts (worktrees) cannot destroy each other and
+  none touches `pnpm dev:local`'s data or worker:
+  - its own database `ticketarena_e2e_<run id>` on the compose Postgres, created from the
+    migrations and the seed and dropped at the end; the run id is `DEVFLOW_RUN` (or `local`)
+    plus a random suffix;
+  - its own Redis, Upstash-compatible REST proxy and NATS JetStream server: throwaway containers
+    of the compose images on a Docker network of its own (`ticketarena-e2e-<run id>`), removed at
+    the end, so no waiting-room key, metric or message outlives the run;
+  - free ports for the web app and the worker health endpoint, unless `E2E_WEB_PORT` /
+    `E2E_WORKER_PORT` fix them; fresh throwaway secrets.
+
+  Every container, network and database is labelled with its owner (host, platform, pid).
+  SIGINT/SIGTERM clean up at once; a run killed outright (a timeout, `taskkill /F`) is cleaned
+  up by the next run, which first removes whatever belongs to an exited owner on this host.
+  `E2E_REDIS_URL` / `E2E_NATS_URL` use existing servers instead, which the run neither cleans
+  nor removes. One checkout still runs one E2E at a time: its build, screenshots and Playwright
+  report are per checkout.
   - [`purchase.spec.ts`](../../apps/e2e/tests/purchase.spec.ts): two buyers queue for an event
     whose sale starts in 20 s, are admitted, one holds and buys a seat (mock payment, order
     confirmed) while the other sees it held, then sold; a reload restores a hold; an order placed

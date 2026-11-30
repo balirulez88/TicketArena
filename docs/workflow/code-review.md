@@ -50,6 +50,7 @@ Vitest. Biome and `tsc` already enforce formatting, lint rules and types: do not
   without the suite following it is a Spec finding.
 - The E2E suite and the build profile are protected workflow files; a product ticket never edits
   [`tooling/build-profile.mjs`](../../tooling/build-profile.mjs), `apps/e2e/run.mjs`,
+  `apps/e2e/isolation.mjs`,
   `apps/e2e/playwright.config.ts`, the CI workflow or `.devflow/config.json`. Test specs in
   `apps/e2e/tests/` may change with the flow they test.
 - A change that needs an application setting at build time breaks `verify:build`: configuration

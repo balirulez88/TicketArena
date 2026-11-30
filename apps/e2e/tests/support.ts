@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
 import pg from "pg";
+import { type ExpectedFailure, judgeProblems, type Problem } from "./problems";
 
 const artifactsDir =
   process.env["E2E_ARTIFACTS_DIR"] ?? join(import.meta.dirname, "..", "artifacts");
@@ -53,10 +54,11 @@ export async function sql(text: string, values: readonly unknown[] = []): Promis
 /** A buyer's own browser context, watched for page errors, console errors and failed requests. */
 export interface Buyer {
   readonly page: Page;
-  /** Problems seen so far: page errors, console errors and failed requests. */
-  readonly problems: string[];
-  /** Accepts problems this test expects, e.g. the 4xx the server answers to an expired hold. */
-  allow(pattern: RegExp): void;
+  /**
+   * Declares the one refusal this buyer is meant to provoke (endpoint, status, business error).
+   * Its response and the console line for it are then accepted; it must also actually happen.
+   */
+  expectFailure(expected: ExpectedFailure): void;
 }
 
 type Fixtures = {
@@ -64,40 +66,84 @@ type Fixtures = {
   buyer: () => Promise<Buyer>;
 };
 
+/**
+ * Records everything that went wrong in `page`: page errors, console errors, requests that failed
+ * outright and HTTP error responses (4xx/5xx, which `requestfailed` never reports), each with the
+ * URL it concerns so an expectation can match exactly one endpoint.
+ */
+function watch(page: Page): Promise<Problem>[] {
+  const problems: Promise<Problem>[] = [];
+  const add = (problem: Problem) => problems.push(Promise.resolve(problem));
+  page.on("pageerror", (error) => add({ kind: "page", text: `page error: ${error.message}` }));
+  page.on("console", (message) => {
+    if (message.type() === "error") {
+      const url = message.location().url;
+      add({ kind: "console", text: `console error: ${message.text()} (${url})`, url });
+    }
+  });
+  page.on("requestfailed", (request) => {
+    const reason = request.failure()?.errorText ?? "unknown";
+    // Polls cut short by a navigation or reload are not failures.
+    if (!reason.includes("ERR_ABORTED")) {
+      add({
+        kind: "requestfailed",
+        text: `request failed: ${request.method()} ${request.url()}: ${reason}`,
+        url: request.url(),
+      });
+    }
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      const request = response.request();
+      problems.push(
+        response
+          .text()
+          .catch(() => "")
+          .then((body) => ({
+            kind: "http",
+            text: `HTTP ${response.status()}: ${request.method()} ${response.url()} ${body.slice(0, 300)}`,
+            url: response.url(),
+            status: response.status(),
+            body,
+          })),
+      );
+    }
+  });
+  return problems;
+}
+
 export const test = base.extend<Fixtures>({
   buyer: async ({ browser }, use) => {
-    const buyers: Buyer[] = [];
-    const allowed: RegExp[] = [];
+    const watched: Promise<Problem>[][] = [];
+    const expectations: ExpectedFailure[][] = [];
     const contexts: Awaited<ReturnType<typeof browser.newContext>>[] = [];
     await use(async () => {
       const context = await browser.newContext();
       contexts.push(context);
       const page = await context.newPage();
-      const problems: string[] = [];
-      page.on("pageerror", (error) => problems.push(`page error: ${error.message}`));
-      page.on("console", (message) => {
-        if (message.type() === "error") {
-          problems.push(`console error: ${message.text()} (${message.location().url})`);
-        }
-      });
-      page.on("requestfailed", (request) => {
-        const reason = request.failure()?.errorText ?? "unknown";
-        // Polls cut short by a navigation or reload are not failures.
-        if (!reason.includes("ERR_ABORTED")) {
-          problems.push(`request failed: ${request.method()} ${request.url()}: ${reason}`);
-        }
-      });
-      const buyer: Buyer = { page, problems, allow: (pattern) => allowed.push(pattern) };
-      buyers.push(buyer);
-      return buyer;
+      const expected: ExpectedFailure[] = [];
+      watched.push(watch(page));
+      expectations.push(expected);
+      return { page, expectFailure: (failure) => expected.push(failure) };
     });
+    // Each buyer is judged against its own expectations only; response bodies are read before
+    // the contexts close and take them with them.
+    const verdicts = await Promise.all(
+      watched.map(async (problems, index) =>
+        judgeProblems(await Promise.all(problems), expectations[index] ?? []),
+      ),
+    );
     for (const context of contexts) {
       await context.close();
     }
-    const unexpected = buyers
-      .flatMap((b) => b.problems)
-      .filter((problem) => !allowed.some((pattern) => pattern.test(problem)));
-    expect(unexpected, "console errors, page errors or failed requests").toEqual([]);
+    expect(
+      verdicts.flatMap((verdict) => verdict.unexpected),
+      "console errors, page errors, failed requests or HTTP errors",
+    ).toEqual([]);
+    expect(
+      verdicts.flatMap((verdict) => verdict.unmet),
+      "expected refusals that never happened",
+    ).toEqual([]);
   },
 });
 

@@ -5,6 +5,8 @@ import { capture, expect, sql, test } from "./support";
 const EVENT = "Midnight Symphony";
 const ADMISSION_TIMEOUT = 60_000;
 const PAYMENT_TIMEOUT = 60_000;
+// An expired hold's seats show as available once the worker's sweeper (every 15 s) has run.
+const RELEASE_TIMEOUT = 60_000;
 
 /** Puts the event's sale `seconds` from now with its queue already open. */
 function saleStartsIn(seconds: number): Promise<void> {
@@ -100,8 +102,13 @@ test("an order placed after the hold expired is refused and the seats go back", 
 }) => {
   await saleStartsIn(0);
   const c = await buyer();
-  // The server answers the late order with an error status, which the browser logs.
-  c.allow(/console error: Failed to load resource: .*status of 4\d\d/);
+  // The server refuses the late order (412, HOLD_EXPIRED), which the browser also logs; any other
+  // failed request still fails the test.
+  c.expectFailure({
+    path: "/api/trpc/booking.placeOrder",
+    status: 412,
+    domainCode: "HOLD_EXPIRED",
+  });
   await openEvent(c.page);
   await joinAndWaitForAdmission(c.page);
   await holdSeat(c.page, "C", 10);
@@ -126,4 +133,15 @@ test("an order placed after the hold expired is refused and the seats go back", 
     "09-hold-expired",
     "late order refused, the buyer is asked to choose again",
   );
+
+  // The seat went back: another buyer sees it available and can hold it.
+  const d = await buyer();
+  await openEvent(d.page);
+  await joinAndWaitForAdmission(d.page);
+  await expect(seat(d.page, "C", 10, "available")).toBeVisible({ timeout: RELEASE_TIMEOUT });
+  await holdSeat(d.page, "C", 10);
+  await expect(d.page.getByRole("region", { name: "Your hold" })).toContainText(
+    "Section Floor, row C, seat 10",
+  );
+  await capture(d.page, "10-released-seat-held", "buyer D holds Floor C10 after C's hold expired");
 });

@@ -2,41 +2,79 @@
 //
 // The web app validates its environment lazily, when a request first needs a value
 // (apps/web/src/server/env.ts), so `next build` needs no database, Redis, NATS or secrets. This
-// wrapper proves it on every run: it removes every application setting and credential from the
-// environment, deletes the previous build output so no cache can hide a dependency, generates the
-// Prisma client and builds. Validation itself stays on; nothing is skipped or stubbed.
+// wrapper proves it on every run: the build sees only the toolchain's own variables (an
+// allowlist, so no application setting or credential under any name), the previous build output
+// is deleted so no cache can hide a dependency, then it generates the Prisma client and builds.
+// Validation itself stays on; nothing is skipped or stubbed.
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** Every setting the web app and the worker read (apps/web/src/server/env.ts, apps/worker/src/env.ts). */
-const APP_SETTINGS = new Set([
-  "DATABASE_URL",
-  "DATABASE_DRIVER",
-  "REDIS_URL",
-  "REDIS_CONNECT_TIMEOUT_MS",
-  "REDIS_COMMAND_TIMEOUT_MS",
-  "UPSTASH_REDIS_REST_URL",
-  "UPSTASH_REDIS_REST_TOKEN",
-  "NATS_URL",
-  "NATS_TOKEN",
-  "SESSION_SECRET",
-  "ADMISSION_SECRET",
-  "ADMIN_PASSWORD",
-  "WORKER_HEALTH_URL",
-  "ADMIT_RATE_PER_SECOND",
-  "MAX_ACTIVE",
-]);
+/**
+ * The only variables the build sees: what Node, pnpm, Prisma and Next.js need to find their tools,
+ * caches and temporary folders on Linux, macOS and Windows. An allowlist, not a denylist: a
+ * credential under a name nobody thought of (a cloud key, a lowercase `database_url` on a
+ * case-insensitive Windows environment) never reaches the build. Names compare case-insensitively.
+ */
+const TOOLCHAIN = new Set(
+  [
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "CI",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "PNPM_HOME",
+  ].map((name) => name.toUpperCase()),
+);
 
-/** Anything else that looks like a credential stays out of the build too. */
-const CREDENTIAL = /(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIALS?)$/i;
+/** Locale and pnpm/npm settings (registry, store) are passed by prefix, credentials never. */
+const TOOLCHAIN_PREFIXES = ["LC_", "NPM_CONFIG_"];
 
-/** The environment for the build: the caller's, minus application settings and credentials. */
+/** A credential-looking name stays out even when its prefix is allowed (`npm_config__authToken`). */
+const CREDENTIAL = /(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIALS?|_AUTH|AUTH$)/i;
+
+function isToolchain(name) {
+  const upper = name.toUpperCase();
+  if (CREDENTIAL.test(name)) {
+    return false;
+  }
+  return TOOLCHAIN.has(upper) || TOOLCHAIN_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+/** The environment for the build: only the toolchain's variables from the caller's. */
 export function secretFreeEnv(source) {
   const env = {};
   for (const [key, value] of Object.entries(source)) {
-    if (!(APP_SETTINGS.has(key) || CREDENTIAL.test(key) || key.startsWith("TEST_"))) {
+    if (isToolchain(key)) {
       env[key] = value;
     }
   }

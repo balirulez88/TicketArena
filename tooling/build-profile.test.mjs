@@ -35,6 +35,48 @@ test("drops every application setting and credential, keeps the toolchain's envi
   assert.equal(env.NEXT_TELEMETRY_DISABLED, "1");
 });
 
+test("passes only the toolchain's own variables: cloud keys and unknown names stay out", () => {
+  const env = secretFreeEnv({
+    Path: "C:/Windows",
+    PATHEXT: ".COM;.EXE",
+    TEMP: "C:/Temp",
+    TMP: "C:/Temp",
+    USERPROFILE: "C:/Users/u",
+    APPDATA: "C:/Users/u/AppData/Roaming",
+    LOCALAPPDATA: "C:/Users/u/AppData/Local",
+    ComSpec: "C:/Windows/system32/cmd.exe",
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    CI: "true",
+    npm_config_registry: "https://registry.npmjs.org/",
+    AWS_ACCESS_KEY_ID: "AKIA",
+    AWS_SECRET_ACCESS_KEY: "s",
+    AZURE_CLIENT_SECRET_VALUE: "s",
+    GOOGLE_APPLICATION_CREDENTIALS: "/k.json",
+    database_url: "postgresql://u:p@db/x",
+    npm_config__authToken: "t",
+    "npm_config_//registry.npmjs.org/:_authToken": "t",
+    NPM_TOKEN: "t",
+    STRIPE_KEY: "sk_live",
+    SOME_SERVICE_DSN: "https://k@sentry",
+  });
+  assert.deepEqual(Object.keys(env).sort(), [
+    "APPDATA",
+    "CI",
+    "ComSpec",
+    "LANG",
+    "LC_ALL",
+    "LOCALAPPDATA",
+    "NEXT_TELEMETRY_DISABLED",
+    "PATHEXT",
+    "Path",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "npm_config_registry",
+  ]);
+});
+
 test("names the web app's env files Next.js would still load", () => {
   const dir = mkdtempSync(join(tmpdir(), "build-profile-"));
   mkdirSync(join(dir, "sub"));

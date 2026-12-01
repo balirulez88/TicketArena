@@ -1,0 +1,18 @@
+{
+  "name": "@ticketarena/e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser end-to-end tests of the production build against real local services.",
+  "type": "module",
+  "scripts": {
+    "e2e": "node run.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "26.6.5",
+    "@types/pg": "8.23.1",
+    "pg": "8.23.1",
+    "typescript": "6.0.3"
+  }
+}

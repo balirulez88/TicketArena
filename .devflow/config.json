@@ -2,10 +2,65 @@
   "base": "main",
   "issues": "issues",
   "done": "issues/done",
-  "gate": "pnpm infra:up && pnpm run lint && pnpm run typecheck && pnpm run test",
+  "gate": "pnpm infra:up && pnpm run verify:gate",
+  "checks": {
+    "build": {
+      "command": "pnpm run verify:build",
+      "timeoutMinutes": 45
+    },
+    "e2e": {
+      "command": "pnpm infra:up && pnpm run verify:e2e",
+      "timeoutMinutes": 45,
+      "visual": true
+    }
+  },
+  "limits": {
+    "commandMinutes": 60,
+    "ciWaitMinutes": 60,
+    "gitMinutes": 5,
+    "ghMinutes": 5,
+    "maxTickets": 3,
+    "repeatedFailures": 3
+  },
   "docs": "docs/index.md",
-  "protected": ["biome.json", "tsconfig.base.json", ".github/workflows/ci.yml"],
-  "maxTicketsPerRun": 10,
+  "publish": {
+    "repo": "balirulez88/TicketArena",
+    "remote": "origin",
+    "checks": ["Quality gate", "Build and E2E"]
+  },
+  "protected": [
+    ".github/workflows/**",
+    "biome.json",
+    "tsconfig.base.json",
+    "turbo.json",
+    "vitest.config.ts",
+    "docker-compose.yml",
+    "tooling/**",
+    "apps/e2e/run.mjs",
+    "apps/e2e/isolation.mjs",
+    "apps/e2e/process-tree.mjs",
+    "apps/e2e/playwright.config.ts",
+    "apps/e2e/tests/support.ts",
+    "apps/e2e/tests/problems.ts",
+    "docs/workflow/code-review.md",
+    "package.json#scripts.verify:gate",
+    "package.json#scripts.verify:build",
+    "package.json#scripts.verify:e2e",
+    "package.json#scripts.lint",
+    "package.json#scripts.format",
+    "package.json#scripts.typecheck",
+    "package.json#scripts.test",
+    "package.json#scripts.test:tooling",
+    "package.json#scripts.infra:up",
+    "apps/e2e/package.json#scripts.e2e",
+    "apps/web/package.json#scripts.build",
+    "apps/web/package.json#scripts.start",
+    "apps/worker/package.json#scripts.start",
+    "apps/worker/package.json#scripts.db:seed",
+    "packages/db/package.json#scripts.db:generate",
+    "packages/db/package.json#scripts.db:deploy"
+  ],
+  "maxTicketsPerRun": 3,
   "learning": {
     "dir": "docs/learning",
     "language": "Hungarian"

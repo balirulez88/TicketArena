@@ -240,11 +240,14 @@ async function port(fixed) {
   });
 }
 
-async function waitFor(what, probe) {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+async function waitFor(what, probe, { seconds = 30, gone = () => false } = {}) {
+  for (let attempt = 0; attempt < seconds * 2; attempt += 1) {
     checkpoint();
     if (await probe().catch(() => false)) {
       return;
+    }
+    if (gone()) {
+      fail(`${what} exited before it became ready`);
     }
     await new Promise((done) => setTimeout(done, 500));
   }
@@ -349,14 +352,44 @@ async function startServices(redisServer) {
   return { ...redis, nats };
 }
 
-/** The process tree running now, so a signal can stop it (and wait) before cleaning up. */
-let current;
+/** The process trees running now (a step, the servers, Playwright), so a signal can stop them. */
+const running = new Set();
 
-/** Runs a command as an owned process tree, without blocking, so signals are handled meanwhile. */
-function exec(command, args, options) {
+/** Starts a command as an owned process tree, without blocking, so signals are handled meanwhile. */
+function own(command, args, options) {
   checkpoint();
-  current = startOwned(command, args, options);
-  return current.exited;
+  const tree = startOwned(command, args, options);
+  running.add(tree);
+  tree.exited.then(() => running.delete(tree));
+  return tree;
+}
+
+const exec = (command, args, options) => own(command, args, options).exited;
+
+/**
+ * Starts the web app or the worker and waits until `url` answers as Playwright would (below 404).
+ * The run owns the servers itself rather than Playwright's `webServer`: Playwright puts a server
+ * in a process group of its own on POSIX, which neither this run's group nor a devflow supervisor
+ * (DEVFLOW_PROC_REGISTRY) reaches, so a killed run would leave it running.
+ */
+async function startServer(name, command, url, env) {
+  const tree = own(command, [], {
+    cwd: root,
+    env,
+    shell: true,
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  // Stopped before the database and containers it uses are removed (undo runs newest first).
+  undo.push(() => tree.stop());
+  let ended = false;
+  tree.exited.then(() => {
+    ended = true;
+  });
+  const answers = async () => {
+    const response = await fetch(url);
+    return response.status >= 200 && response.status < 404;
+  };
+  await waitFor(`the ${name}`, answers, { seconds: 120, gone: () => ended });
 }
 
 /** Settings that are wrong before anything is created: the Redis override, the artifacts folder. */
@@ -412,15 +445,29 @@ async function main() {
   clearPreviousScreenshots(artifactsDir);
   say(`screenshots go to ${artifactsDir}`);
 
+  const testEnv = {
+    ...env,
+    E2E_WEB_PORT: webPort,
+    E2E_WORKER_PORT: workerPort,
+    E2E_DATABASE_URL: databaseUrl.href,
+    E2E_ARTIFACTS_DIR: artifactsDir,
+  };
+  say("starting the web app and the worker");
+  await startServer(
+    "web app",
+    "pnpm --filter @ticketarena/web start",
+    `http://localhost:${webPort}/events`,
+    { ...testEnv, PORT: webPort },
+  );
+  await startServer(
+    "worker",
+    "pnpm --filter @ticketarena/worker start",
+    `http://localhost:${workerPort}/health`,
+    { ...testEnv, PORT: workerPort },
+  );
   return await exec("pnpm", ["exec", "playwright", "test", ...process.argv.slice(2)], {
     cwd: here,
-    env: {
-      ...env,
-      E2E_WEB_PORT: webPort,
-      E2E_WORKER_PORT: workerPort,
-      E2E_DATABASE_URL: databaseUrl.href,
-      E2E_ARTIFACTS_DIR: artifactsDir,
-    },
+    env: testEnv,
     shell: process.platform === "win32",
   });
 }
@@ -433,7 +480,7 @@ const signalled = handleTermination(async (signal) => {
   say(`${signal}: stopping the running command and cleaning up`);
   stopping = true;
   // The servers must be gone before their database and containers are dropped.
-  await current?.stop();
+  await Promise.all([...running].map((tree) => tree.stop()));
   // A provisioning step may be in flight (a database or container being created). `main` starts
   // nothing new now, so let it settle (bounded): what it created is then registered for cleanup.
   await Promise.race([settled, new Promise((done) => setTimeout(done, 60_000))]);
@@ -441,6 +488,9 @@ const signalled = handleTermination(async (signal) => {
 });
 // Last resort when the process exits with cleanup unfinished (e.g. a fatal error in a handler).
 process.on("exit", () => {
+  for (const tree of running) {
+    tree.kill();
+  }
   if (undo.length > 0) {
     removeOwnDockerResources();
   }

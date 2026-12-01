@@ -3,17 +3,18 @@
 // `pnpm infra:up`, a build). CI runs it after the E2E suite; run it by hand on other platforms.
 //
 // provisioning: the signal arrives right after the run starts creating its database and
-// containers. running: it arrives once the web app answers, while Playwright runs the specs.
+// containers. running: it arrives once the servers answer and Playwright runs the specs.
 // Signals: SIGINT, SIGTERM (POSIX; sent to run.mjs as a supervisor would), SIGBREAK (Windows: a
-// genuine Ctrl+Break on the run's own console), SIGKILL (the run gets no say: `kill -9`, or
-// `taskkill /t /f` on Windows, as devflow does at a deadline). After a catchable signal nothing of
+// genuine Ctrl+Break on the run's own console), SIGKILL (the run gets no say; as devflow does at a
+// deadline: `kill -9` of run.mjs's process group and of every group registered in
+// DEVFLOW_PROC_REGISTRY on POSIX, `taskkill /t /f` on Windows). After a catchable signal nothing of
 // the run may remain: no container, network or database of its owner, nothing on its ports.
 // After SIGKILL its labelled leftovers remain, and the next run must remove them.
 // In every case the dev resources (the compose services and the `ticketarena` database) and a
 // foreign run's container and database (planted here, owner on another host) must survive.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -88,7 +89,13 @@ const portTaken = (port) =>
 function start(log) {
   if (!isWindows) {
     const out = openSync(log, "w");
-    const child = spawn(process.execPath, [runner], { cwd: root, stdio: ["ignore", out, out] });
+    // A process group of its own with a registry, as devflow's supervisor starts a gate command.
+    const child = spawn(process.execPath, [runner], {
+      cwd: root,
+      detached: true,
+      env: { ...process.env, DEVFLOW_PROC_REGISTRY: registry },
+      stdio: ["ignore", out, out],
+    });
     closeSync(out);
     return child.pid;
   }
@@ -103,10 +110,37 @@ function start(log) {
   return Number(started.stdout.trim());
 }
 
+/** The groups run.mjs registered and has not reported finished (devflow's `liveNested`). */
+function registered() {
+  const live = new Set();
+  for (const line of lines(existsSync(registry) ? readFileSync(registry, "utf8") : "")) {
+    const pid = Number(line.slice(1));
+    if (line.startsWith("+")) {
+      live.add(pid);
+    } else {
+      live.delete(pid);
+    }
+  }
+  return [...live];
+}
+
+function killGroup(pid) {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+}
+
 /** Delivers `signal` the way that platform's terminal or supervisor does. */
 function send(pid) {
   if (signal === "SIGKILL" && isWindows) {
     run("taskkill", ["/pid", String(pid), "/t", "/f"]);
+  } else if (signal === "SIGKILL") {
+    killGroup(pid);
+    for (const nested of registered()) {
+      killGroup(nested);
+    }
   } else if (signal === "SIGBREAK") {
     // Ctrl+Break on the run's console reaches every process attached to it, as in a terminal.
     run("powershell", [
@@ -136,6 +170,7 @@ async function until(what, test, ms) {
   throw new Error(`timed out waiting for ${what}`);
 }
 
+const registry = join(tmpdir(), `e2e-interrupt-${randomBytes(3).toString("hex")}.procs`);
 const output = (log) => (existsSync(log) ? readFileSync(log, "utf8") : "");
 const ownerOf = (log) => /verify:e2e: run (\S+) \(owner (\S+)\)/.exec(output(log));
 const portsOf = (log) => /web on port (\d+), worker health on port (\d+)/.exec(output(log));
@@ -195,13 +230,9 @@ async function main() {
   const log = join(tmpdir(), `e2e-interrupt-${randomBytes(3).toString("hex")}.log`);
   const pid = start(log);
   say(`run.mjs started (pid ${pid}), output in ${log}`);
-  const trigger = phase === "provisioning" ? /verify:e2e: creating the / : /screenshots go to /;
-  await until(`the ${phase} phase`, () => trigger.test(output(log)), 180_000);
-  if (phase === "running") {
-    // Let Playwright bring the web app up, so the signal meets live servers.
-    const ports = await until("the run's ports", () => portsOf(log), 10_000);
-    await until("the web app to listen", () => portTaken(ports[1]), 180_000);
-  }
+  // running: the servers answer before Playwright starts, so the signal meets live servers.
+  const trigger = phase === "provisioning" ? /verify:e2e: creating the / : /Running \d+ tests? /;
+  await until(`the ${phase} phase`, () => trigger.test(output(log)), 300_000);
   const [, id, tag] = ownerOf(log) ?? [];
   const runPid = Number(tag?.split("/").pop());
   say(`sending ${signal} during ${phase} to run ${id} (run.mjs pid ${runPid})`);
@@ -240,6 +271,7 @@ async function main() {
     );
   }
   checkSentinels(sentinels);
+  rmSync(registry, { force: true });
   say(failures.length === 0 ? "all checks passed" : `${failures.length} check(s) failed`);
   process.exit(failures.length === 0 ? 0 : 1);
 }

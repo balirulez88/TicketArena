@@ -97,9 +97,11 @@ Two more checks run on the final head of every devflow run and in the CI job **B
   outright (a timeout, `taskkill /F`) is cleaned up by the next one; a resource whose owner it
   cannot read (from before owners were recorded, such as the old shared `ticketarena_e2e`
   database) is only reported, for a human to remove. Each command a run starts (migrations,
-  seed, Playwright with the servers) is an owned process tree
+  seed, the web app and the worker, Playwright) is an owned process tree
   ([`process-tree.mjs`](../../apps/e2e/process-tree.mjs)): its own process group on POSIX,
-  registered with devflow's supervisors (`DEVFLOW_PROC_REGISTRY`), `taskkill /t` on Windows. On
+  registered with devflow's supervisors (`DEVFLOW_PROC_REGISTRY`), `taskkill /t` on Windows. The
+  run starts the servers itself, not through Playwright's `webServer`, which puts each in a
+  process group that neither the run nor a supervisor reaches. On
   SIGINT/SIGTERM (Ctrl+Break, SIGBREAK, on Windows) the run ends the whole tree, starts nothing
   new, lets an in-flight provisioning step finish (bounded) and only then drops the database and
   the containers; each resource's removal is registered before it is created, so an interrupted

@@ -1,6 +1,6 @@
-// Owning the process trees `pnpm verify:e2e` starts (pnpm -> Playwright -> the web app and the
-// worker), so that stopping a run stops all of them before the run drops the database and the
-// containers they use. Tested in tooling/e2e-process-tree.test.mjs.
+// Owning the process trees `pnpm verify:e2e` starts (the migrations, the seed, the web app, the
+// worker, Playwright), so that stopping a run stops all of them before the run drops the database
+// and the containers they use. Tested in tooling/e2e-process-tree.test.mjs.
 //
 // POSIX: each command gets a process group of its own, so one signal reaches every descendant
 // (signalling only the immediate child would reach pnpm or the shell, not Playwright or Next).
@@ -49,7 +49,7 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
  * Starts a command as an owned process tree. `exited` resolves with its exit code once the
  * command has finished and, on POSIX, every straggler of its group is gone. `stop()` ends the
  * whole tree: politely first (SIGTERM to the group), forcibly after `graceMs`, and resolves only
- * when nothing of it is left, or after `graceMs` more at worst.
+ * when nothing of it is left, or after `graceMs` more at worst. `kill()` ends it at once.
  */
 export function startOwned(command, args, { env, cwd, shell = false, stdio = "inherit" }) {
   const registries = String(env[REGISTRY_ENV] ?? "")
@@ -81,13 +81,25 @@ export function startOwned(command, args, { env, cwd, shell = false, stdio = "in
     return code;
   });
 
+  /** Ends the tree at once, synchronously: the last resort when the run itself is exiting. */
+  function kill() {
+    if (pid === undefined) {
+      return;
+    }
+    if (isWindows) {
+      spawnSync("taskkill", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore" });
+    } else {
+      signalGroup(pid, "SIGKILL");
+    }
+  }
+
   async function stop({ graceMs = 10_000 } = {}) {
     if (pid === undefined) {
       return;
     }
     if (isWindows) {
       // Console programs ignore a polite taskkill; the tree has to be ended outright.
-      spawnSync("taskkill", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore" });
+      kill();
     } else {
       signalGroup(pid, "SIGTERM");
       const ended = await Promise.race([
@@ -95,13 +107,13 @@ export function startOwned(command, args, { env, cwd, shell = false, stdio = "in
         sleep(graceMs).then(() => false),
       ]);
       if (!ended) {
-        signalGroup(pid, "SIGKILL");
+        kill();
       }
     }
     await Promise.race([exited, sleep(graceMs)]);
   }
 
-  return { pid, exited, stop };
+  return { pid, exited, stop, kill };
 }
 
 /**

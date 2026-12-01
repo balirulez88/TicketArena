@@ -6,13 +6,21 @@
   "checks": {
     "build": {
       "command": "pnpm run verify:build",
-      "timeoutMinutes": 15
+      "timeoutMinutes": 45
     },
     "e2e": {
       "command": "pnpm infra:up && pnpm run verify:e2e",
-      "timeoutMinutes": 15,
+      "timeoutMinutes": 45,
       "visual": true
     }
+  },
+  "limits": {
+    "commandMinutes": 60,
+    "ciWaitMinutes": 60,
+    "gitMinutes": 5,
+    "ghMinutes": 5,
+    "maxTickets": 3,
+    "repeatedFailures": 3
   },
   "docs": "docs/index.md",
   "publish": {

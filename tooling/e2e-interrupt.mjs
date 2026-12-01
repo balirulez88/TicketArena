@@ -17,7 +17,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -26,7 +26,8 @@ const isWindows = process.platform === "win32";
 const OWNER_LABEL = "ticketarena.e2e.owner";
 const [phase, signal] = process.argv.slice(2);
 const SIGNALS = isWindows ? ["SIGBREAK", "SIGKILL"] : ["SIGINT", "SIGTERM", "SIGKILL"];
-if (!(["provisioning", "running"].includes(phase) && SIGNALS.includes(signal))) {
+const invoked = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invoked && !(["provisioning", "running"].includes(phase) && SIGNALS.includes(signal))) {
   console.error(
     `usage: node tooling/e2e-interrupt.mjs <provisioning|running> <${SIGNALS.join("|")}>`,
   );
@@ -221,59 +222,101 @@ function checkSentinels({ container, database, services }) {
     docker("compose", "ps", "--status", "running", "--format", "{{.Service}}").stdout,
   ).sort();
   check(now.join(",") === services.join(","), `the compose services still run (${now.join(", ")})`);
+}
+
+function removeSentinels({ container, database }) {
   docker("rm", "--force", container);
   psql(`drop database if exists ${database}`);
 }
 
-async function main() {
-  const sentinels = plantSentinels();
-  const log = join(tmpdir(), `e2e-interrupt-${randomBytes(3).toString("hex")}.log`);
-  const pid = start(log);
-  say(`run.mjs started (pid ${pid}), output in ${log}`);
-  // running: the servers answer before Playwright starts, so the signal meets live servers.
-  const trigger = phase === "provisioning" ? /verify:e2e: creating the / : /Running \d+ tests? /;
-  await until(`the ${phase} phase`, () => trigger.test(output(log)), 300_000);
-  const [, id, tag] = ownerOf(log) ?? [];
-  const runPid = Number(tag?.split("/").pop());
-  say(`sending ${signal} during ${phase} to run ${id} (run.mjs pid ${runPid})`);
-  send(pid);
-  await until("run.mjs to exit", () => !(isAlive(runPid) || isAlive(pid)), 120_000);
-  const text = output(log);
-  check(!/\d+ passed/.test(text), "the run was interrupted before the suite finished");
-  if (signal !== "SIGKILL") {
-    check(text.includes(`${signal}: stopping`), `run.mjs handled ${signal} itself`);
-  }
-  const ports = portsOf(log);
-  for (const port of ports === null ? [] : ports.slice(1)) {
-    await until(`port ${port} to be released`, async () => !(await portTaken(port)), 30_000).catch(
-      () => undefined,
-    );
-    check(!(await portTaken(port)), `nothing listens on the run's port ${port}`);
-  }
-  const left = leftovers(tag, id);
-  const total = left.containers.length + left.networks.length + left.databases.length;
-  if (signal !== "SIGKILL") {
-    check(total === 0, `nothing of the run is left (${JSON.stringify(left)})`);
+function stopDiagnostic(pid, log) {
+  if (isWindows) {
+    for (const owned of [pid, Number(ownerOf(log)?.[2]?.split("/").pop())]) {
+      if (Number.isInteger(owned) && owned > 0 && isAlive(owned)) {
+        run("taskkill", ["/pid", String(owned), "/t", "/f"]);
+      }
+    }
   } else {
-    say(`left by the killed run: ${JSON.stringify(left)}`);
-    say("starting the next run, which must remove them");
-    const next = spawnSync(process.execPath, [runner, "--list"], { cwd: root, encoding: "utf8" });
-    check(next.status === 0, `the next run passes (exit ${next.status})`);
-    const after = leftovers(tag, id);
-    check(
-      after.containers.length + after.networks.length === 0,
-      `the next run removed the killed run's containers and network (${JSON.stringify(after)})`,
-    );
-    // A database is only removable once its owner comment exists; a kill before it is reported.
-    check(
-      after.databases.length === 0 || /owner unknown/.test(next.stdout),
-      "the killed run's database is removed or reported",
-    );
+    killGroup(pid);
+    for (const nested of registered()) {
+      killGroup(nested);
+    }
   }
-  checkSentinels(sentinels);
-  rmSync(registry, { force: true });
-  say(failures.length === 0 ? "all checks passed" : `${failures.length} check(s) failed`);
-  process.exit(failures.length === 0 ? 0 : 1);
 }
 
-await main();
+export async function main({
+  createSentinels = plantSentinels,
+  startRun = start,
+  wait = until,
+  stopRun = stopDiagnostic,
+  disposeSentinels = removeSentinels,
+} = {}) {
+  const sentinels = createSentinels();
+  const log = join(tmpdir(), `e2e-interrupt-${randomBytes(3).toString("hex")}.log`);
+  let stopUnfinished = () => undefined;
+  try {
+    const pid = startRun(log);
+    stopUnfinished = () => stopRun(pid, log);
+    say(`run.mjs started (pid ${pid}), output in ${log}`);
+    // running: the servers answer before Playwright starts, so the signal meets live servers.
+    const trigger = phase === "provisioning" ? /verify:e2e: creating the / : /Running \d+ tests? /;
+    await wait(`the ${phase} phase`, () => trigger.test(output(log)), 300_000);
+    const [, id, tag] = ownerOf(log) ?? [];
+    const runPid = Number(tag?.split("/").pop());
+    say(`sending ${signal} during ${phase} to run ${id} (run.mjs pid ${runPid})`);
+    send(pid);
+    await wait("run.mjs to exit", () => !(isAlive(runPid) || isAlive(pid)), 120_000);
+    stopUnfinished = () => undefined;
+    const text = output(log);
+    check(!/\d+ passed/.test(text), "the run was interrupted before the suite finished");
+    if (signal !== "SIGKILL") {
+      check(text.includes(`${signal}: stopping`), `run.mjs handled ${signal} itself`);
+    }
+    const ports = portsOf(log);
+    for (const port of ports === null ? [] : ports.slice(1)) {
+      await until(
+        `port ${port} to be released`,
+        async () => !(await portTaken(port)),
+        30_000,
+      ).catch(() => undefined);
+      check(!(await portTaken(port)), `nothing listens on the run's port ${port}`);
+    }
+    const left = leftovers(tag, id);
+    const total = left.containers.length + left.networks.length + left.databases.length;
+    if (signal !== "SIGKILL") {
+      check(total === 0, `nothing of the run is left (${JSON.stringify(left)})`);
+    } else {
+      say(`left by the killed run: ${JSON.stringify(left)}`);
+      say("starting the next run, which must remove them");
+      const next = spawnSync(process.execPath, [runner, "--list"], { cwd: root, encoding: "utf8" });
+      check(next.status === 0, `the next run passes (exit ${next.status})`);
+      const after = leftovers(tag, id);
+      check(
+        after.containers.length + after.networks.length === 0,
+        `the next run removed the killed run's containers and network (${JSON.stringify(after)})`,
+      );
+      // A database is only removable once its owner comment exists; a kill before it is reported.
+      check(
+        after.databases.length === 0 || /owner unknown/.test(next.stdout),
+        "the killed run's database is removed or reported",
+      );
+    }
+    checkSentinels(sentinels);
+    say(failures.length === 0 ? "all checks passed" : `${failures.length} check(s) failed`);
+    return failures.length === 0 ? 0 : 1;
+  } finally {
+    try {
+      await stopUnfinished();
+    } finally {
+      try {
+        disposeSentinels(sentinels);
+      } finally {
+        rmSync(registry, { force: true });
+      }
+    }
+  }
+}
+
+if (invoked) {
+  process.exitCode = await main();
+}

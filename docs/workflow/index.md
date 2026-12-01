@@ -105,10 +105,13 @@ Two more checks run on the final head of every devflow run and in the CI job **B
   SIGINT/SIGTERM (Ctrl+Break, SIGBREAK, on Windows) the run ends the whole tree, starts nothing
   new, lets an in-flight provisioning step finish (bounded) and only then drops the database and
   the containers; each resource's removal is registered before it is created, so an interrupted
-  creation is removed too. `node tooling/e2e-interrupt.mjs <provisioning|running> <signal>`
+  creation is removed too. The Docker client uses a hidden console on Windows so Ctrl+Break
+  does not cut its request short while the daemon is still creating a resource.
+  `node tooling/e2e-interrupt.mjs <provisioning|running> <signal>`
   interrupts a real run and checks that nothing of it is left (containers, network, database,
   ports) while a foreign run's resources and the dev services survive; after SIGKILL it checks
-  that the next run removes the leftovers. CI runs it with SIGTERM, SIGINT and SIGKILL after the
+  that the next run removes the leftovers. The diagnostic also stops its own unfinished runner
+  and removes its sentinel resources when startup or a wait fails. CI runs it with SIGTERM, SIGINT and SIGKILL after the
   suite. `E2E_REDIS_URL` with `E2E_REDIS_REST_URL` and
   `E2E_REDIS_REST_TOKEN` (all three or none), or `E2E_NATS_URL`, use existing servers instead,
   which the run neither cleans nor removes. One checkout still runs one E2E at a time: its build,

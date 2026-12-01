@@ -71,7 +71,13 @@ const artifactsDir = resolve(process.env.DEVFLOW_ARTIFACTS_DIR ?? join(here, "ar
 /** The single shared database runs used before each had its own; never dropped automatically. */
 const LEGACY_DATABASE = "ticketarena_e2e";
 
-const docker = (...args) => spawnSync("docker", args, { encoding: "utf8" });
+// A console-wide Ctrl+Break must not kill the Docker client while the daemon is still creating
+// its resource. Let the in-flight request finish, then handle the signal and clean up its result.
+const docker = (...args) =>
+  spawnSync("docker", args, {
+    encoding: "utf8",
+    windowsHide: true,
+  });
 const lines = (text) => (text ?? "").split(/\r?\n/).filter((line) => line.trim() !== "");
 
 function isAlive(pid) {

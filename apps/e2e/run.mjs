@@ -98,7 +98,22 @@ async function withAdmin(work) {
   }
 }
 
-/** Undo steps for what this run created, newest last; run once, on success, failure or signal. */
+/**
+ * Set by the first termination signal. From then on no step starts (`checkpoint`), so whatever the
+ * run creates is either already registered in `undo` or never created.
+ */
+let stopping = false;
+function checkpoint() {
+  if (stopping) {
+    fail("stopped by a signal; nothing further is started");
+  }
+}
+
+/**
+ * Undo steps for what this run creates, newest last; run once, on success, failure or signal.
+ * Each step is registered before its resource is created and is idempotent (`if exists`,
+ * `--force`), so a resource whose creation was interrupted is still removed.
+ */
 const undo = [];
 let cleaning;
 function cleanUp() {
@@ -194,15 +209,16 @@ async function removeStaleResources() {
 }
 
 async function createDatabase() {
+  checkpoint();
   say(`creating the ${database} database`);
+  undo.push(() =>
+    withAdmin(async (cleanup) => {
+      await cleanup.query(`drop database if exists "${database}" with (force)`);
+      say(`dropped the ${database} database`);
+    }),
+  );
   await withAdmin(async (admin) => {
     await admin.query(`create database "${database}"`);
-    undo.push(() =>
-      withAdmin(async (cleanup) => {
-        await cleanup.query(`drop database if exists "${database}" with (force)`);
-        say(`dropped the ${database} database`);
-      }),
-    );
     // The owner lets a later run drop this database if this one is killed before its cleanup.
     const comment = `${OWNER_LABEL}=${owner}`.replaceAll("'", "''");
     await admin.query(`comment on database "${database}" is '${comment}'`);
@@ -226,6 +242,7 @@ async function port(fixed) {
 
 async function waitFor(what, probe) {
   for (let attempt = 0; attempt < 60; attempt += 1) {
+    checkpoint();
     if (await probe().catch(() => false)) {
       return;
     }
@@ -236,7 +253,10 @@ async function waitFor(what, probe) {
 
 /** Starts one service container on the run's network; returns how to read its host ports. */
 function startContainer(service, labels, args) {
+  checkpoint();
   const name = `${network}-${service}`;
+  // Registered first: an interrupted `docker run` may have created the container anyway.
+  undo.push(() => docker("rm", "--force", "--volumes", name));
   const started = docker(
     "run",
     "--detach",
@@ -247,8 +267,6 @@ function startContainer(service, labels, args) {
     network,
     ...args,
   );
-  // Registered even when `docker run` fails: it may have created the container anyway.
-  undo.push(() => docker("rm", "--force", "--volumes", name));
   if (started.status !== 0) {
     fail(`cannot start the ${service} container: ${started.stderr.trim()}`);
   }
@@ -319,11 +337,12 @@ async function startServices(redisServer) {
   const image = (repository) =>
     imageOf(compose, repository) ?? fail(`docker-compose.yml names no ${repository} image`);
   const labels = ["--label", `${OWNER_LABEL}=${owner}`];
+  checkpoint();
+  undo.push(() => docker("network", "rm", network));
   const created = docker("network", "create", ...labels, network);
   if (created.status !== 0) {
     fail(`cannot create a Docker network (is Docker running?): ${created.stderr.trim()}`);
   }
-  undo.push(() => docker("network", "rm", network));
 
   const redis = redisServer ?? (await startRedis(image, labels));
   const nats = process.env.E2E_NATS_URL || (await startNats(image, labels));
@@ -335,6 +354,7 @@ let current;
 
 /** Runs a command as an owned process tree, without blocking, so signals are handled meanwhile. */
 function exec(command, args, options) {
+  checkpoint();
   current = startOwned(command, args, options);
   return current.exited;
 }
@@ -405,10 +425,18 @@ async function main() {
   });
 }
 
+let status = 1;
+/** Settles when `main` has returned or failed; a signal waits for it before cleaning up. */
+let settled = Promise.resolve();
+
 const signalled = handleTermination(async (signal) => {
   say(`${signal}: stopping the running command and cleaning up`);
+  stopping = true;
   // The servers must be gone before their database and containers are dropped.
   await current?.stop();
+  // A provisioning step may be in flight (a database or container being created). `main` starts
+  // nothing new now, so let it settle (bounded): what it created is then registered for cleanup.
+  await Promise.race([settled, new Promise((done) => setTimeout(done, 60_000))]);
   await cleanUp();
 });
 // Last resort when the process exits with cleanup unfinished (e.g. a fatal error in a handler).
@@ -418,12 +446,15 @@ process.on("exit", () => {
   }
 });
 
-let status = 1;
-try {
-  status = await main();
-} catch (error) {
-  console.error(`verify:e2e: ${error instanceof Failure ? error.message : error.stack}`);
-}
+settled = main().then(
+  (code) => {
+    status = code;
+  },
+  (error) => {
+    console.error(`verify:e2e: ${error instanceof Failure ? error.message : error.stack}`);
+  },
+);
+await settled;
 if (!signalled()) {
   await cleanUp();
   process.exit(status);

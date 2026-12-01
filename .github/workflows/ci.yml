@@ -132,6 +132,16 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+      # After the upload: an interrupted run replaces the suite's screenshots.
+      - name: Interrupt E2E while it provisions (SIGTERM)
+        run: node tooling/e2e-interrupt.mjs provisioning SIGTERM
+
+      - name: Interrupt E2E while the specs run (SIGINT)
+        run: node tooling/e2e-interrupt.mjs running SIGINT
+
+      - name: Kill E2E while the specs run (SIGKILL), next run cleans up
+        run: node tooling/e2e-interrupt.mjs running SIGKILL
+
       - name: Service logs
         if: failure()
         run: docker compose logs --no-color

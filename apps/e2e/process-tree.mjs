@@ -105,7 +105,7 @@ export function startOwned(command, args, { env, cwd, shell = false, stdio = "in
 }
 
 /**
- * Runs `onSignal` once on the first SIGINT, SIGTERM or SIGHUP, then exits with the signal's
+ * Runs `onSignal` once on the first SIGINT, SIGTERM, SIGHUP or SIGBREAK, then exits with the signal's
  * conventional code. Later signals while it runs are ignored, so a second Ctrl+C cannot cut a
  * cleanup short (a supervisor's SIGKILL still can; the next run removes what is left).
  */
@@ -115,6 +115,8 @@ export function handleTermination(onSignal) {
     ["SIGINT", 130],
     ["SIGTERM", 143],
     ["SIGHUP", 129],
+    // Windows: Ctrl+Break in the console (Ctrl+C can be disabled for a whole process tree there).
+    ["SIGBREAK", 149],
   ]) {
     process.on(signal, () => {
       if (handling) {

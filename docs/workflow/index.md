@@ -25,6 +25,15 @@ build and E2E checks below, a review of the E2E screenshots), pushes its branch 
 request. It never merges and never deploys: a human reviews and merges. `/devflow:status`,
 `/devflow:stop` and `/devflow:resume` work during a run.
 
+No money or cumulative time budget ends a run: slow hardware and repeated Docker builds must not
+fail a productive ticket. devflow limits each single operation instead (`limits` in the config):
+a command such as the gate 60 minutes (`commandMinutes`; the serial gate takes about 5 here), the
+build and E2E checks 45 minutes each (`checks.<name>.timeoutMinutes`), the CI wait 60, one git
+or GitHub call 5, and a run pauses for a human when the same failure comes back 3 times
+(`repeatedFailures`). At a deadline devflow ends the command's whole process tree; the E2E
+runner's own trees are registered with it (`DEVFLOW_PROC_REGISTRY`). The tests' own timeouts are
+unchanged.
+
 ## Quality gate
 
 `pnpm run verify:gate` = `lint` → `typecheck` → `test` → `test:tooling`. All must pass with zero
@@ -91,8 +100,14 @@ Two more checks run on the final head of every devflow run and in the CI job **B
   seed, Playwright with the servers) is an owned process tree
   ([`process-tree.mjs`](../../apps/e2e/process-tree.mjs)): its own process group on POSIX,
   registered with devflow's supervisors (`DEVFLOW_PROC_REGISTRY`), `taskkill /t` on Windows. On
-  SIGINT/SIGTERM the run ends the whole tree, waits for it (bounded) and only then drops the
-  database and the containers. `E2E_REDIS_URL` with `E2E_REDIS_REST_URL` and
+  SIGINT/SIGTERM (Ctrl+Break, SIGBREAK, on Windows) the run ends the whole tree, starts nothing
+  new, lets an in-flight provisioning step finish (bounded) and only then drops the database and
+  the containers; each resource's removal is registered before it is created, so an interrupted
+  creation is removed too. `node tooling/e2e-interrupt.mjs <provisioning|running> <signal>`
+  interrupts a real run and checks that nothing of it is left (containers, network, database,
+  ports) while a foreign run's resources and the dev services survive; after SIGKILL it checks
+  that the next run removes the leftovers. CI runs it with SIGTERM, SIGINT and SIGKILL after the
+  suite. `E2E_REDIS_URL` with `E2E_REDIS_REST_URL` and
   `E2E_REDIS_REST_TOKEN` (all three or none), or `E2E_NATS_URL`, use existing servers instead,
   which the run neither cleans nor removes. One checkout still runs one E2E at a time: its build,
   screenshots and Playwright report are per checkout.

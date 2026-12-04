@@ -229,7 +229,7 @@ the admin limiter ([Admin API](#admin-api)), which is global per action.
 `GET /api/seat-map/stream?eventId=<uuid>` sends an event's seat map as server-sent events
 ([ADR 0027](../adr/0027-live-seat-map-over-server-sent-events.md)). It shows what `seats.map`
 returns, through the same query, database client and catalog limit (connecting counts as one
-query). The event page does not use it yet: it polls `seats.map`.
+query). The event page of an admitted buyer is its client ([Live seat map](#web-ui)).
 
 | Event        | Data                                           | When                                                                                  |
 | ------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------- |
@@ -249,7 +249,8 @@ query). The event page does not use it yet: it polls `seats.map`.
   query per event and minute can pile up on the database pool.
 - **Refusals** come before the stream, as JSON `{ "error": … }`: 429 with `Retry-After` (not
   logged, before the database is used), 400 for a malformed event id, 404 for an unknown event, 500
-  for a failed read. A browser's `EventSource` does not reconnect by itself after any of them.
+  for a failed read. A browser's `EventSource` does not reconnect by itself after any of them; the
+  event page opens it again.
 
 ## Web UI
 
@@ -328,9 +329,17 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   expired one, is refunded automatically with an email when the refund starts and completes),
   not the progress of a particular refund. After an order the hold button does not return until
   the page is reloaded.
-- **Heartbeat:** once admitted, the seat map (`seats.map`) and `queue.status` both poll every 3 s,
-  through the hold and its checkout too, so the slot is never idle long enough to be reaped and seats taken by
-  others appear while the buyer chooses.
+- **Heartbeat:** once admitted, `queue.status` polls every 3 s, through the hold and its checkout
+  too, so the slot is never idle long enough to be reaped. The live seat map does not change this.
+- **Live seat map** (`components/events/use-seat-map-stream.ts`): once admitted, the page opens the
+  [seat map stream](#seat-map-stream) and writes each map into the `seats.map` cache entry, after
+  cancelling any `seats.map` request still on its way, which may be older. The stream is **live** from
+  the first valid map of a connection until anything goes wrong. While it is live, `seats.map` is not
+  polled; it is read once after the buyer's own hold, release or order, so that shows at once. While
+  it is not live (connecting, refused, lost, an invalid message, 15 s of silence), `seats.map` polls
+  every 3 s and the last known seats stay on screen. The browser reconnects by itself after the
+  server's planned close, usually before the first poll; any other failed connection is opened again
+  after 10 s. A browser without `EventSource` only polls.
 - **Admin dashboard** (`components/admin/admin-dashboard.tsx`): polls `admin.snapshot` every 1 s
   (`refetchInterval`, `SNAPSHOT_POLL_MS`) and shows pending payments, an "Orders by status" table
   and a "Seats, queue and metrics per event" table. Polling stops once a poll returns
@@ -359,6 +368,7 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
 - **Component tests** run in jsdom (`// @vitest-environment jsdom` per file) with Testing Library;
   the event, queue-and-hold and admin tests fake only `fetch` behind a real tRPC client (and the
   clock, with `vi.useFakeTimers({ shouldAdvanceTime: true })`, for the polls and the countdown).
+  jsdom has no `EventSource`, so pages under test poll unless a test puts a fake one there.
 
 ## Worker
 

@@ -43,3 +43,4 @@ Ticketenként egy rövid jegyzet, amely az interjún megvédhető tervezési dö
 - [71: Queue storm 5 000 VU-n](71-queue-storm-5k-target.md): csúszó egy másodperces ablak az admit scriptben (ADR 0026), admission log, mért okok (event loop lag), 6 web process HAProxy mögött 32/process korláttal
 - [72: Catalog rate limit](72-catalog-rate-limit.md): `catalogProcedure` az input és a DB előtt, atomi Lua ablakszámláló, megbízható proxy fejléc csak Vercelen, fail open korlátos várakozással
 - [73: Live seat map stream](73-live-seat-map-stream.md): SSE teljes térképekkel replay nélkül, egy közös olvasó eseményenként, korlátos kapcsolat (240 mp), beragadt olvasás elengedése, közös katalóguslimit
+- [74: Az eseményoldal élő seat map-je](74-event-page-live-seat-map.md): stream a `seats.map` cache-be, polling csak tartalék, `cancelQueries` a késő válasz ellen, 15 mp csend, ismert korlát a saját művelet után

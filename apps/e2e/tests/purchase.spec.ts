@@ -72,7 +72,7 @@ test("two buyers queue, one buys a seat the other then sees taken", async ({ buy
   await holdSeat(a.page, "A", 1);
   await capture(a.page, "04-held", "buyer A holds Floor A1, countdown and checkout form");
 
-  // Buyer B's map polls: A's seat turns unavailable without a reload.
+  // Buyer B's map is live: A's seat turns unavailable without a reload.
   await expect(seat(b.page, "A", 1, "held")).toBeVisible();
   await capture(b.page, "05-other-buyer-sees-held", "buyer B sees Floor A1 held by someone else");
 

@@ -82,6 +82,8 @@ let activeHoldDelay: Promise<void> | null;
 let seatsHeld = false;
 /** seats.map's refusal; `null` answers with the seats. */
 let seatsRefusal: TrpcFailure | null;
+/** While set, seats.map's answer, already decided, arrives only once it resolves. */
+let seatsDelay: Promise<void> | null;
 let calls: { procedure: string; input: unknown }[];
 
 function callsTo(procedure: string) {
@@ -118,8 +120,13 @@ async function fakeApi(
   switch (procedure) {
     case "events.get":
       return respond({ data: event });
-    case "seats.map":
-      return respond(seatsAnswer());
+    case "seats.map": {
+      const answer = seatsAnswer();
+      if (seatsDelay !== null) {
+        await seatsDelay;
+      }
+      return respond(answer);
+    }
     case "queue.join":
       return respond(joinAnswer);
     case "queue.status": {
@@ -166,6 +173,7 @@ const NOT_QUEUED: Answer = { data: { status: "NOT_QUEUED" } };
 /** Renders the page; pass the previous render's client to remount as in-app navigation does. */
 function renderEventPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  reactStrictMode = false,
 ) {
   const trpcClient = createTRPCClient<AppRouter>({
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
@@ -176,6 +184,7 @@ function renderEventPage(
         <EventPage eventId={EVENT_ID} />
       </TRPCProvider>
     </QueryClientProvider>,
+    { reactStrictMode },
   );
   return { queryClient, unmount };
 }
@@ -184,6 +193,74 @@ async function advance(ms: number) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
   });
+}
+
+/** The browser's connection to the seat map stream, driven by the test. */
+class FakeEventSource extends EventTarget {
+  static opened: FakeEventSource[] = [];
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+  readyState = FakeEventSource.CONNECTING;
+
+  constructor(readonly url: string) {
+    super();
+    FakeEventSource.opened.push(this);
+  }
+
+  close() {
+    this.readyState = FakeEventSource.CLOSED;
+  }
+
+  send(type: "seat-map" | "keep-alive", data: string) {
+    this.readyState = FakeEventSource.OPEN;
+    act(() => {
+      this.dispatchEvent(new MessageEvent(type, { data }));
+    });
+  }
+
+  sendSeats(status: "AVAILABLE" | "HELD") {
+    this.send("seat-map", JSON.stringify({ eventId: EVENT_ID, seats: seatsWith(status) }));
+  }
+
+  /** The connection was lost and the browser is already reconnecting by itself. */
+  drop() {
+    this.readyState = FakeEventSource.CONNECTING;
+    act(() => {
+      this.dispatchEvent(new Event("error"));
+    });
+  }
+
+  /** The server refused: the browser gives up. */
+  refuse() {
+    this.readyState = FakeEventSource.CLOSED;
+    act(() => {
+      this.dispatchEvent(new Event("error"));
+    });
+  }
+}
+
+function openConnections() {
+  return FakeEventSource.opened.filter((source) => source.readyState !== FakeEventSource.CLOSED);
+}
+
+function connection(): FakeEventSource {
+  const [source, ...others] = openConnections();
+  if (source === undefined || others.length > 0) {
+    throw new Error(`Expected one open connection, found ${openConnections().length}`);
+  }
+  return source;
+}
+
+/** Renders the admitted page with both seats selected and its stream delivering seats. */
+async function admittedWithLiveSeats() {
+  const page = await admittedWithBothSeatsSelected();
+  connection().sendSeats("AVAILABLE");
+  return page;
+}
+
+function seatButtons(status: string) {
+  return screen.queryAllByRole("button", { name: new RegExp(`^Section Floor.*, ${status}$`) });
 }
 
 /** Renders the page already admitted and selects both seats. */
@@ -209,6 +286,7 @@ beforeEach(() => {
   activeHoldDelay = null;
   seatsHeld = false;
   seatsRefusal = null;
+  seatsDelay = null;
   calls = [];
   // Time is the faked boundary; it still advances on its own so Testing Library can wait.
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -218,6 +296,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("Queue room", () => {
@@ -687,4 +766,212 @@ describe("Heartbeat", () => {
 
     expect(callsTo("queue.status")).toHaveLength(statusPolls);
   });
+});
+
+describe("Live seat map", () => {
+  beforeEach(() => {
+    FakeEventSource.opened = [];
+    vi.stubGlobal("EventSource", FakeEventSource);
+  });
+
+  test("an admitted buyer sees each update of the stream, and only queue.status is polled", async () => {
+    await admittedWithLiveSeats();
+    expect(connection().url).toBe(`/api/seat-map/stream?eventId=${EVENT_ID}`);
+    const seatPolls = callsTo("seats.map").length;
+    const statusPolls = callsTo("queue.status").length;
+
+    connection().sendSeats("HELD");
+    expect(seatButtons("held")).toHaveLength(2);
+    connection().sendSeats("AVAILABLE");
+    expect(seatButtons("available")).toHaveLength(2);
+    await advance(9000);
+
+    expect(callsTo("seats.map")).toHaveLength(seatPolls);
+    expect(callsTo("queue.status")).toHaveLength(statusPolls + 3);
+    expect(FakeEventSource.opened).toHaveLength(1);
+  });
+
+  test("a visitor who is not admitted opens no stream", async () => {
+    statusAnswers = [QUEUED_AT(3, 1)];
+    renderEventPage();
+    await screen.findByRole("region", { name: "Queue room" });
+    await vi.waitFor(() => expect(seatButtons("available")).toHaveLength(2));
+
+    expect(FakeEventSource.opened).toHaveLength(0);
+  });
+
+  test.each([
+    { name: "is refused", fail: async (source: FakeEventSource) => source.refuse() },
+    {
+      name: "is lost and does not come back",
+      fail: async (source: FakeEventSource) => source.drop(),
+    },
+    {
+      name: "sends something that is not a seat map",
+      fail: async (source: FakeEventSource) => source.send("seat-map", '{"seats":"none"}'),
+    },
+    {
+      name: "sends something that is not JSON",
+      fail: async (source: FakeEventSource) => source.send("seat-map", "<html>"),
+    },
+    { name: "goes silent", fail: () => advance(15_000) },
+  ])(
+    "when the stream $name, polling takes over and the hold stays, until a new connection works",
+    async ({ fail }) => {
+      await admittedWithLiveSeats();
+      fireEvent.click(screen.getByRole("button", { name: "Hold 2 seats" }));
+      await screen.findByRole("form", { name: "Checkout" });
+      await advance(0);
+      const seatPolls = callsTo("seats.map").length;
+
+      await fail(connection());
+      expect(callsTo("seats.map")).toHaveLength(seatPolls);
+      const statusPolls = callsTo("queue.status").length;
+      expect(seatButtons("held")).toHaveLength(2);
+      await advance(9000);
+
+      expect(callsTo("seats.map")).toHaveLength(seatPolls + 3);
+      expect(callsTo("queue.status")).toHaveLength(statusPolls + 3);
+      expect(screen.getByRole("form", { name: "Checkout" })).toBeTruthy();
+      expect(seatButtons("held")).toHaveLength(2);
+
+      while (openConnections().length === 0) {
+        await advance(1000);
+      }
+      connection().sendSeats("HELD");
+      const pollsWhenBack = callsTo("seats.map").length;
+      await advance(9000);
+      expect(callsTo("seats.map")).toHaveLength(pollsWhenBack);
+    },
+  );
+
+  test("a connection that opens but never delivers leaves the polling on", async () => {
+    await admittedWithBothSeatsSelected();
+    const seatPolls = callsTo("seats.map").length;
+
+    await advance(30_000);
+
+    expect(callsTo("seats.map")).toHaveLength(seatPolls + 10);
+    expect(openConnections().length).toBeLessThanOrEqual(1);
+  });
+
+  test("keep-alive messages keep the stream live while no seat changes", async () => {
+    await admittedWithLiveSeats();
+    const seatPolls = callsTo("seats.map").length;
+
+    for (let sent = 0; sent < 6; sent += 1) {
+      await advance(5000);
+      connection().send("keep-alive", "{}");
+    }
+
+    expect(callsTo("seats.map")).toHaveLength(seatPolls);
+    expect(FakeEventSource.opened).toHaveLength(1);
+  });
+
+  test("a planned reconnect keeps the seats, shows no error and needs no poll", async () => {
+    await admittedWithLiveSeats();
+    // A refresh that failed meanwhile says nothing about seats the stream keeps current.
+    seatsRefusal = { code: "TOO_MANY_REQUESTS", httpStatus: 429, message: "Too many" };
+    fireEvent.click(screen.getByRole("button", { name: "Hold 2 seats" }));
+    await screen.findByRole("timer");
+    await advance(100);
+    const seatPolls = callsTo("seats.map").length;
+    expect(screen.queryByText(/could not be refreshed/)).toBeNull();
+
+    connection().drop();
+    expect(screen.queryByText(/could not be refreshed/)).toBeNull();
+    await advance(1000);
+    expect(screen.queryByText(/could not be refreshed/)).toBeNull();
+    expect(seatButtons("available")).toHaveLength(2);
+    connection().sendSeats("HELD");
+    await advance(9000);
+
+    expect(seatButtons("held")).toHaveLength(2);
+    expect(callsTo("seats.map")).toHaveLength(seatPolls);
+    expect(FakeEventSource.opened).toHaveLength(1);
+  });
+
+  test("seats from the stream replace a failed poll's message", async () => {
+    await admittedWithBothSeatsSelected();
+    seatsRefusal = { code: "TOO_MANY_REQUESTS", httpStatus: 429, message: "Too many" };
+    await advance(3000);
+    expect(await screen.findByText(/could not be refreshed/)).toBeTruthy();
+
+    connection().sendSeats("HELD");
+
+    expect(screen.queryByText(/could not be refreshed/)).toBeNull();
+    expect(seatButtons("held")).toHaveLength(2);
+  });
+
+  test("a seats.map answer already on its way does not replace newer seats", async () => {
+    await admittedWithBothSeatsSelected();
+    let deliver: (() => void) | undefined;
+    seatsDelay = new Promise((resolve) => {
+      deliver = resolve;
+    });
+    const seatPolls = callsTo("seats.map").length;
+    await advance(3000);
+    expect(callsTo("seats.map")).toHaveLength(seatPolls + 1);
+
+    connection().sendSeats("HELD");
+    deliver?.();
+    await advance(1000);
+
+    expect(seatButtons("held")).toHaveLength(2);
+  });
+
+  test("the buyer's own hold shows on the map without waiting for the stream", async () => {
+    await admittedWithLiveSeats();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hold 2 seats" }));
+
+    await vi.waitFor(() => expect(seatButtons("held")).toHaveLength(2));
+  });
+
+  test("returning to the tab or the network does not read seats.map while the stream is live", async () => {
+    await admittedWithLiveSeats();
+    const seatPolls = callsTo("seats.map").length;
+    const statusPolls = callsTo("queue.status").length;
+
+    window.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+    await advance(100);
+
+    expect(callsTo("queue.status").length).toBeGreaterThan(statusPolls);
+    expect(callsTo("seats.map")).toHaveLength(seatPolls);
+  });
+
+  test("losing the admission closes the stream for good", async () => {
+    await admittedWithLiveSeats();
+    statusAnswers = [NOT_QUEUED];
+    await advance(3000);
+    await screen.findByRole("button", { name: "Join the queue" });
+    const opened = FakeEventSource.opened.length;
+
+    await advance(60_000);
+
+    expect(openConnections()).toHaveLength(0);
+    expect(FakeEventSource.opened).toHaveLength(opened);
+  });
+
+  test.each([
+    { name: "live", prepare: () => connection().sendSeats("AVAILABLE") },
+    { name: "waiting to reopen", prepare: () => connection().refuse() },
+  ])(
+    "leaving the page while the stream is $name leaves nothing behind, in StrictMode too",
+    async ({ prepare }) => {
+      statusAnswers = [ADMITTED];
+      const { unmount } = renderEventPage(undefined, true);
+      await screen.findByRole("button", { name: /^Hold/ });
+      prepare();
+      const opened = FakeEventSource.opened.length;
+
+      unmount();
+      await advance(60_000);
+
+      expect(openConnections()).toHaveLength(0);
+      expect(FakeEventSource.opened).toHaveLength(opened);
+    },
+  );
 });

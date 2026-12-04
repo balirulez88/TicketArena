@@ -6,7 +6,7 @@
 
 | Workspace               | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Depends on                                   |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
-| `apps/web`              | Next.js App Router UI and the tRPC API (the only public entry)                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `db`, `booking`, `contracts`, `waiting-room` |
+| `apps/web`              | Next.js App Router UI, the tRPC API and the seat map stream (the only public entry)                                                                                                                                                                                                                                                                                                                                                                                                                                | `db`, `booking`, `contracts`, `waiting-room` |
 | `packages/db`           | Prisma schema, migrations, client factory over the Neon adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                    | (none)                                       |
 | `packages/contracts`    | Zod schemas for the event envelope and payloads (`seat.held`, `hold.released`, `hold.expired`, `order.placed`, `payment.succeeded`, `payment.failed`, `order.confirmed`, `order.cancelled`, `order.expired`); `Logger` port, id helpers                                                                                                                                                                                                                                                                            | (none)                                       |
 | `packages/booking`      | `BookingService`: `holdSeats` (1–6 seats, buyer limit), `getHold`, `activeHold` (the session's live hold for an event, seats priced), `releaseHold`, `placeOrder`, `getOrder`, `sweepExpired` (sweeper step: holds, then overdue orders), `reconcileRefunds` / `retryRefund` / `refundPendingAgeMax` (refund reconciler, `refund-reconciler.ts`); payment saga handler over the pure `decide` matrix (confirms, or cancels on a final failure); `BookingMetrics` and `SagaMetrics` ports, Redis adapter and reader | `contracts`, `db`                            |
@@ -223,6 +223,33 @@ the admin limiter ([Admin API](#admin-api)), which is global per action.
 - **Outage:** the limiter fails open, unlike the admin one. A store that fails or does not answer
   within 1 s lets the query pass and logs a warning without the address; an invalid configuration is
   logged once per process.
+
+### Seat map stream
+
+`GET /api/seat-map/stream?eventId=<uuid>` sends an event's seat map as server-sent events
+([ADR 0027](../adr/0027-live-seat-map-over-server-sent-events.md)). It shows what `seats.map`
+returns, through the same query, database client and catalog limit (connecting counts as one
+query). The event page does not use it yet: it polls `seats.map`.
+
+| Event        | Data                                           | When                                                                                  |
+| ------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `seat-map`   | the full seat map, plain JSON (no `superjson`) | first on every connection, then after each seat change; the first sets `retry: 1000`  |
+| `keep-alive` | `{}`                                           | every 5 s, so a client can notice a silent connection; skipped for a client that lags |
+- **Reader** ([`seat-map-feed.ts`](../../apps/web/src/server/seat-map-feed.ts)): one per event and
+  server process, shared by all its viewers. Reads start at least 1 s apart and do not overlap
+  (one exception under Failure), also when viewers leave and rejoin. A viewer who rejoins at once
+  waits for the running or next read; no finished map is kept for it. The reads stop when the last
+  viewer leaves.
+- **Connection** ([`seat-map-stream.ts`](../../apps/web/src/server/seat-map-stream.ts)): a slow client
+  gets only the latest map. The server closes the connection after 240 s, and the browser reconnects.
+- **Failure:** a read that fails, or takes longer than 10 s, closes the event's connections and is
+  logged once, also if it hangs first and fails later. While a hanging read has not settled, new
+  connections for the event on that process get a 500. After 60 s it is given up: the next
+  connection starts a new read, and the old one's late result is ignored. So at most one hanging
+  query per event and minute can pile up on the database pool.
+- **Refusals** come before the stream, as JSON `{ "error": … }`: 429 with `Retry-After` (not
+  logged, before the database is used), 400 for a malformed event id, 404 for an unknown event, 500
+  for a failed read. A browser's `EventSource` does not reconnect by itself after any of them.
 
 ## Web UI
 

@@ -45,7 +45,7 @@ below shows what is built.
 | Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6    | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (harness-v1 era)                | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A   | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 17 accepted                                   | [adr/](adr/index.md)                   |
+| Decisions (ADRs)    | 25 accepted                                   | [adr/](adr/index.md)                   |
 | Feature specs       | MVP ready                                     | [specs/](specs/index.md)               |
 | Domain vocabulary   | seeded                                        | [glossary.md](glossary.md)             |
 
@@ -105,7 +105,7 @@ below shows what is built.
   [architecture/](architecture/index.md#identity).
 - `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues, sections, rows, events,
   per-event seats; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
-  `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it. The `holds` table backs
+  `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it, and the seat map stream sends an event's seat map as it changes ([ADR 0027](adr/0027-live-seat-map-over-server-sent-events.md); the event page does not use it yet). The `holds` table backs
   `booking.holdSeats` / `booking.getHold` / `booking.activeHold` / `booking.releaseHold` (`packages/booking`), which write
   `seat.held` and `hold.released` outbox events; the worker's sweeper expires abandoned holds every 15 s and writes `hold.expired`, and expires unpaid orders at `paymentDeadline + 60 s` (`order.expired`, seats freed); `orders` and `order_lines` back `booking.placeOrder` / `booking.getOrder`, which write
   `order.placed`; envelope schemas live in `packages/contracts`.

@@ -155,8 +155,9 @@ export function lazyBooking(
 }
 
 // One client per server process: the Neon driver pools internally, and a fresh client per
-// request would open a new connection pool on every call.
-const sharedBooking = lazyBooking(() => process.env);
+// request would open a new connection pool on every call. Exported, like `sharedServices`, only for
+// route handlers outside tRPC.
+export const sharedBooking = lazyBooking(() => process.env);
 
 /**
  * The booking counters for a procedure that books, or none when they are not configured: counters
@@ -234,7 +235,7 @@ const logger = createWebLogger();
 /** The API route's `onError`: procedure failures go through the same redacting logger. */
 export const onProcedureError = logProcedureError(logger);
 
-const sharedServices = createContextServices({ readEnv: () => process.env, logger });
+export const sharedServices = createContextServices({ readEnv: () => process.env, logger });
 
 const random: Random = { next: () => Math.random() };
 

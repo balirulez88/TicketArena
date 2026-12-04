@@ -216,7 +216,7 @@ the admin limiter ([Admin API](#admin-api)), which is global per action.
   counts.
 - **Refusal:** `TOO_MANY_REQUESTS` before the input is parsed or the database is used, with the time
   left of the window as `retryAfterMs` in the error data. The event page keeps the last known seats
-  and the hold controls.
+  and the hold controls. Refusals are not logged, so a flood of queries is not a flood of log lines.
 - **Address:** only the `x-vercel-forwarded-for` header, only when `VERCEL` is `1`, and only when it
   is one valid IP address. Anywhere else a client could write that header, so the query passes
   uncounted ([what Vercel needs](../operations/deployment.md#one-time-setup-runbook)).

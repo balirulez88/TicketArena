@@ -7,6 +7,7 @@ import { createTRPCClient, httpBatchLink } from "@trpc/client";
 import superjson from "superjson";
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { type CatalogLimitOptions, createCatalogLimit } from "../catalog-rate-limit";
+import { logProcedureError } from "../logger";
 import { refusedUrl, startFakeUpstash } from "../testing/fake-upstash";
 import { rejectionOf, WIRE_URL, wireFetch } from "../testing/wire-client";
 import {
@@ -75,7 +76,7 @@ function clients(services: ContextServices, runtime = booking) {
           url: WIRE_URL,
           transformer: superjson,
           headers,
-          fetch: wireFetch(appRouter, createContext),
+          fetch: wireFetch(appRouter, createContext, logProcedureError(logger)),
         }),
       ],
     });
@@ -175,6 +176,24 @@ describe("the catalog limit", () => {
     ]);
   });
 
+  test("refused queries write no log lines, other failures still do", async () => {
+    const refused = serverInstance({ limit: 0 })(ALICE);
+    const refusals = await Promise.all([
+      rejectionOf<AppRouter>(refused.events.list.query()),
+      rejectionOf<AppRouter>(refused.seats.map.query({ eventId })),
+    ]);
+    expect(refusals.map(({ data }) => data?.code)).toEqual([
+      "TOO_MANY_REQUESTS",
+      "TOO_MANY_REQUESTS",
+    ]);
+    expect(logs).toEqual([]);
+
+    await rejectionOf<AppRouter>(
+      serverInstance()(ALICE).events.get.query({ eventId: randomUUID() }),
+    );
+    expect(logs).toHaveLength(1);
+  });
+
   test("a refused query never uses the database", async () => {
     let uses = 0;
     const runtime = {
@@ -232,10 +251,14 @@ describe("when the store fails the query passes and the failure is logged withou
 
   test.each(["silent", "error"] as const)("answering: %s", async (mode) => {
     const fake = await startFakeUpstash(mode);
+    // The deadline itself, not the elapsed time, which also holds the database query.
+    const deadlines = vi.spyOn(AbortSignal, "timeout");
     try {
       await expectPass({ ...onVercel(), UPSTASH_REDIS_REST_URL: fake.url });
       expect(fake.commands).toHaveLength(1);
+      expect(deadlines.mock.calls).toEqual([[1000]]);
     } finally {
+      deadlines.mockRestore();
       await fake.close();
     }
   });

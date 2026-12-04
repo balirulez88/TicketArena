@@ -25,7 +25,8 @@ from Postgres.
   Reads do not overlap, and they stop with the last viewer. Only a read that has not settled after
   60 s is given up, so that a lost database connection cannot block an event for ever.
 - **Bounded connections:** the server closes each connection after 240 s, before the platform's
-  300 s limit, and the browser reconnects.
+  300 s limit, and the browser reconnects. A process holds at most 500; above that a new one is
+  refused and its page polls.
 - **Display only:** Postgres alone decides a hold ([ADR 0005](0005-postgres-seat-state-row-locks.md)).
 
 This is consistent with the earlier decisions:

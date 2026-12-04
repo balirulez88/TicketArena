@@ -9,6 +9,8 @@ import { useTRPC } from "@/trpc/react";
 const SILENCE_MS = 15_000;
 /** The pause before a connection the browser gave up on (a refusal) is opened again. */
 const REOPEN_MS = 10_000;
+/** A `seats.map` answer newer than this may show a change that the stream is about to send. */
+const SETTLE_MS = 2_000;
 
 function parseSeatMap(data: string) {
   try {
@@ -34,6 +36,8 @@ export function useSeatMapStream(eventId: string, enabled: boolean): boolean {
     }
     const queryKey = trpc.seats.map.queryKey({ eventId });
     let live = false;
+    /** The stream's last seats, as the cache holds them. */
+    let streamed: ReturnType<typeof parseSeatMap>;
     let source: EventSource | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -68,9 +72,24 @@ export function useSeatMapStream(eventId: string, enabled: boolean): boolean {
       // An answer still on its way may be older than this map. The cancel restores the cache to
       // what it was before that request, synchronously, so it has to come before the write.
       void queryClient.cancelQueries({ queryKey });
-      queryClient.setQueryData(queryKey, seatMap);
+      streamed = queryClient.setQueryData(queryKey, seatMap);
       live = true;
       setIsLive(true);
+      expectMessage();
+    };
+
+    // The refresh after the buyer's own action can catch a state that begins and ends between two
+    // reads of the stream. The server then has nothing new to send, so its last seats come back here.
+    const onKeepAlive = () => {
+      const cached = queryClient.getQueryState(queryKey);
+      if (
+        live &&
+        cached !== undefined &&
+        cached.data !== streamed &&
+        Date.now() - cached.dataUpdatedAt > SETTLE_MS
+      ) {
+        queryClient.setQueryData(queryKey, streamed);
+      }
       expectMessage();
     };
 
@@ -78,7 +97,7 @@ export function useSeatMapStream(eventId: string, enabled: boolean): boolean {
       const opened = new EventSource(`/api/seat-map/stream?eventId=${encodeURIComponent(eventId)}`);
       source = opened;
       opened.addEventListener("seat-map", onSeatMap);
-      opened.addEventListener("keep-alive", expectMessage);
+      opened.addEventListener("keep-alive", onKeepAlive);
       opened.addEventListener("error", () => {
         if (opened.readyState === EventSource.CLOSED) {
           reopenLater();

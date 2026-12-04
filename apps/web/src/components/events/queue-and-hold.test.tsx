@@ -928,6 +928,23 @@ describe("Live seat map", () => {
     await vi.waitFor(() => expect(seatButtons("held")).toHaveLength(2));
   });
 
+  test("a keep-alive replaces a seats.map answer that showed a state the stream never saw", async () => {
+    await admittedWithLiveSeats();
+    // Held and freed between two reads of the stream: it has no newer seats to send.
+    fireEvent.click(screen.getByRole("button", { name: "Hold 2 seats" }));
+    await vi.waitFor(() => expect(seatButtons("held")).toHaveLength(2));
+
+    // Right after the answer the stream may still be about to send it, so nothing flickers back.
+    connection().send("keep-alive", "{}");
+    await advance(0);
+    expect(seatButtons("held")).toHaveLength(2);
+
+    await advance(5000);
+    connection().send("keep-alive", "{}");
+    await advance(0);
+    expect(seatButtons("available")).toHaveLength(2);
+  });
+
   test("returning to the tab or the network does not read seats.map while the stream is live", async () => {
     await admittedWithLiveSeats();
     const seatPolls = callsTo("seats.map").length;

@@ -242,14 +242,15 @@ query). The event page of an admitted buyer is its client ([Live seat map](#web-
   viewer leaves.
 - **Connection** ([`seat-map-stream.ts`](../../apps/web/src/server/seat-map-stream.ts)): a slow client
   gets only the latest map. The server closes the connection after 240 s, and the browser reconnects.
+  One process holds at most 500 connections, because the catalog limit counts only attempts.
 - **Failure:** a read that fails, or takes longer than 10 s, closes the event's connections and is
   logged once, also if it hangs first and fails later. While a hanging read has not settled, new
   connections for the event on that process get a 500. After 60 s it is given up: the next
   connection starts a new read, and the old one's late result is ignored. So at most one hanging
   query per event and minute can pile up on the database pool.
 - **Refusals** come before the stream, as JSON `{ "error": … }`: 429 with `Retry-After` (not
-  logged, before the database is used), 400 for a malformed event id, 404 for an unknown event, 500
-  for a failed read. A browser's `EventSource` does not reconnect by itself after any of them; the
+  logged, before the database is used), 400 for a malformed event id, 404 for an unknown event, 503
+  when the process holds all its connections (before the database is used), 500 for a failed read. A browser's `EventSource` does not reconnect by itself after any of them; the
   event page opens it again.
 
 ## Web UI
@@ -335,7 +336,8 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   [seat map stream](#seat-map-stream) and writes each map into the `seats.map` cache entry, after
   cancelling any `seats.map` request still on its way, which may be older. The stream is **live** from
   the first valid map of a connection until anything goes wrong. While it is live, `seats.map` is not
-  polled; it is read once after the buyer's own hold, release or order, so that shows at once. While
+  polled; it is read once after the buyer's own hold, release or order, so that shows at once. If that
+  answer still differs from the stream's last map after 2 s, the next keep-alive restores that map. While
   it is not live (connecting, refused, lost, an invalid message, 15 s of silence), `seats.map` polls
   every 3 s and the last known seats stay on screen. The browser reconnects by itself after the
   server's planned close, usually before the first poll; any other failed connection is opened again

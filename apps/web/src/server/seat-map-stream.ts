@@ -32,6 +32,11 @@ export interface SeatMapStreamConfig {
   readonly logger: Logger;
   /** Production uses the defaults; tests inject shorter ones. */
   readonly timings?: Partial<SeatMapStreamTimings>;
+  /**
+   * The most connections open at once in this process. The catalog limit counts only attempts, so
+   * without this one client could pile up connections for their whole lifetime.
+   */
+  readonly maxConnections?: number;
 }
 
 /** How soon a browser reconnects after the server closed the connection. */
@@ -61,6 +66,7 @@ export function createSeatMapStream({
   catalogLimit,
   logger,
   timings,
+  maxConnections = 500,
 }: SeatMapStreamConfig): (request: Request) => Promise<Response> {
   const { readIntervalMs, readTimeoutMs, readAbandonMs, keepAliveMs, lifetimeMs } = {
     ...DEFAULT_SEAT_MAP_STREAM_TIMINGS,
@@ -78,8 +84,11 @@ export function createSeatMapStream({
     readAbandonMs,
   });
 
+  let connections = 0;
+
   /** Answers once the first map is there, so a refusal can still be an HTTP status. */
   function open(eventId: string, signal: AbortSignal): Promise<Response> {
+    connections += 1;
     return new Promise((resolve) => {
       const encoder = new TextEncoder();
       let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -112,6 +121,7 @@ export function createSeatMapStream({
 
       const release = () => {
         released = true;
+        connections -= 1;
         leave();
         clearInterval(keepAlive);
         clearTimeout(deadline);
@@ -171,8 +181,11 @@ export function createSeatMapStream({
       return refusal(400, "eventId must be a UUID");
     }
     // An abort before this point fires no event any more.
-    return request.signal.aborted
-      ? refusal(499, "Client closed the connection")
+    if (request.signal.aborted) {
+      return refusal(499, "Client closed the connection");
+    }
+    return connections >= maxConnections
+      ? refusal(503, "Too many open seat maps")
       : open(input.data.eventId, request.signal);
   };
 }

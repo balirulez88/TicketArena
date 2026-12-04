@@ -446,6 +446,49 @@ describe("a read that never settles", () => {
   );
 });
 
+describe("when every connection a process may hold is open", () => {
+  const closings: Record<string, (client: SseClient, disconnect: AbortController) => unknown> = {
+    "the browser leaves": (client) => client.close(),
+    "the request is aborted": (_client, disconnect) => disconnect.abort(),
+    "the lifetime ends": (client) => client.rest(),
+  };
+
+  test.each(Object.entries(closings))(
+    "a new one is refused before the database, until %s",
+    async (_case, closeFirst) => {
+      const instance = serverInstance({
+        maxConnections: 1,
+        timings: { readIntervalMs: 30, lifetimeMs: 1_000 },
+      });
+      const disconnect = new AbortController();
+      const client = new SseClient(await connect(instance, undefined, undefined, disconnect));
+
+      // A read would find this event unknown and answer 404.
+      const refused = await connect(instance, `eventId=${randomUUID()}`);
+      expect(refused.status).toBe(503);
+
+      await closeFirst(client, disconnect);
+      expect((await connect(instance)).status).toBe(200);
+      expect(logs).toEqual([]);
+    },
+  );
+
+  test("a connection refused after its first read does not keep its place", async () => {
+    const instance = serverInstance({ maxConnections: 1 });
+
+    expect((await connect(instance, `eventId=${randomUUID()}`)).status).toBe(404);
+    expect((await connect(instance)).status).toBe(200);
+  });
+
+  test("production holds 500", async () => {
+    const instance = serverInstance();
+    const opened = await Promise.all(Array.from({ length: 500 }, () => connect(instance)));
+
+    expect(new Set(opened.map(({ status }) => status))).toEqual(new Set([200]));
+    expect((await connect(instance)).status).toBe(503);
+  });
+});
+
 describe("connecting", () => {
   test("counts as a catalog query: above the limit it is refused before the database", async () => {
     const address = { "x-vercel-forwarded-for": "203.0.113.7" };

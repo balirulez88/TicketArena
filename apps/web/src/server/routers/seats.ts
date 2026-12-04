@@ -1,9 +1,9 @@
-import { createTRPCRouter, publicProcedure } from "../trpc";
+import { catalogProcedure, createTRPCRouter } from "../trpc";
 import { seatMapInput, seatMapOutput } from "./catalog-schemas";
 import { eventNotFound } from "./event-not-found";
 
 export const seatsRouter = createTRPCRouter({
-  map: publicProcedure
+  map: catalogProcedure
     .input(seatMapInput)
     .output(seatMapOutput)
     .query(async ({ ctx, input }) => {

@@ -64,6 +64,8 @@ type TrpcFailure = {
   /** What the server's error formatter adds for a mapped domain error. */
   readonly domainCode?: string;
   readonly seatIds?: readonly string[];
+  /** What the error formatter adds for a query above the catalog limit. */
+  readonly retryAfterMs?: number;
 };
 
 /** The fake API's scripted answers; each test sets what it needs. */
@@ -78,10 +80,18 @@ let activeHoldAnswer: Answer;
 /** While set, booking.activeHold answers only once it resolves: a slow restore read. */
 let activeHoldDelay: Promise<void> | null;
 let seatsHeld = false;
+/** seats.map's refusal; `null` answers with the seats. */
+let seatsRefusal: TrpcFailure | null;
 let calls: { procedure: string; input: unknown }[];
 
 function callsTo(procedure: string) {
   return calls.filter((call) => call.procedure === procedure);
+}
+
+function seatsAnswer(): Answer {
+  return seatsRefusal === null
+    ? { data: { eventId: EVENT_ID, seats: seatsWith(seatsHeld ? "HELD" : "AVAILABLE") } }
+    : { error: seatsRefusal };
 }
 
 function respond(answer: Answer): Response {
@@ -109,9 +119,7 @@ async function fakeApi(
     case "events.get":
       return respond({ data: event });
     case "seats.map":
-      return respond({
-        data: { eventId: EVENT_ID, seats: seatsWith(seatsHeld ? "HELD" : "AVAILABLE") },
-      });
+      return respond(seatsAnswer());
     case "queue.join":
       return respond(joinAnswer);
     case "queue.status": {
@@ -200,6 +208,7 @@ beforeEach(() => {
   activeHoldAnswer = { data: null };
   activeHoldDelay = null;
   seatsHeld = false;
+  seatsRefusal = null;
   calls = [];
   // Time is the faked boundary; it still advances on its own so Testing Library can wait.
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -639,6 +648,23 @@ describe("Heartbeat", () => {
 
     expect(callsTo("queue.status")).toHaveLength(statusPolls + 3);
     expect(callsTo("seats.map")).toHaveLength(seatPolls + 3);
+  });
+
+  test("a seats.map refresh refused with TOO_MANY_REQUESTS keeps the last seats and the hold controls", async () => {
+    await admittedWithBothSeatsSelected();
+    seatsRefusal = {
+      code: "TOO_MANY_REQUESTS",
+      httpStatus: 429,
+      message: "Too many catalog queries; retry in 30000 ms",
+      retryAfterMs: 30_000,
+    };
+
+    await advance(3000);
+
+    expect(await screen.findByText(/seat map could not be refreshed/i)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /^Section Floor, row A, seat/ })).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Hold 2 seats" }));
+    expect(await screen.findByRole("timer")).toBeTruthy();
   });
 
   test("polling continues while seats are held", async () => {

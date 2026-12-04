@@ -115,6 +115,12 @@ const workerHealthEnvSchema = z.object({
   WORKER_HEALTH_URL: serverEnvSchema.shape.WORKER_HEALTH_URL.unwrap(),
 });
 
+/**
+ * Vercel sets `VERCEL=1` at runtime when the project exposes its system environment variables.
+ * Any other value only means "not on Vercel", so this never fails a request.
+ */
+const platformEnvSchema = z.object({ VERCEL: z.string().optional() });
+
 const databaseEnvSchema = serverEnvSchema.pick({ DATABASE_URL: true, DATABASE_DRIVER: true });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
@@ -190,6 +196,11 @@ export function parseQueueEnv(
   source: EnvSource,
 ): Pick<ServerEnv, "REDIS_URL" | "REDIS_CONNECT_TIMEOUT_MS" | "REDIS_COMMAND_TIMEOUT_MS"> {
   return parseEnv(queueEnvSchema, source, "queue");
+}
+
+/** Whether the process runs on Vercel, whose proxy headers can then be trusted. */
+export function parsePlatformEnv(source: EnvSource): { readonly onVercel: boolean } {
+  return { onVercel: parseEnv(platformEnvSchema, source, "platform").VERCEL === "1" };
 }
 
 /**

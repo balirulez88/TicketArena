@@ -16,6 +16,7 @@ import {
   SeatUnavailableError,
 } from "@ticketarena/booking";
 import type { TRPCError } from "@trpc/server";
+import { CatalogRateLimitedError } from "./catalog-rate-limit";
 
 /**
  * The domain errors the routers map to a `TRPCError` (always as its `cause`). An explicit list on
@@ -45,10 +46,14 @@ type DomainError = InstanceType<(typeof DOMAIN_ERRORS)[number]>;
 /** The code the client switches on; tRPC codes alone are shared by several refusals. */
 export type DomainCode = DomainError["code"];
 
-/** Both fields are absent for an error that is not a mapped domain error; `seatIds` is SEAT_UNAVAILABLE's. */
+/**
+ * `domainCode` is absent for an error that is not a mapped domain error; `seatIds` is
+ * SEAT_UNAVAILABLE's and `retryAfterMs` the catalog limit's.
+ */
 export interface DomainErrorData {
   readonly domainCode?: DomainCode;
   readonly seatIds?: readonly string[];
+  readonly retryAfterMs?: number;
 }
 
 function isDomainError(cause: unknown): cause is DomainError {
@@ -61,6 +66,9 @@ function isDomainError(cause: unknown): cause is DomainError {
  * deliberately chose to expose.
  */
 export function domainErrorData(error: TRPCError): DomainErrorData {
+  if (error.cause instanceof CatalogRateLimitedError) {
+    return { retryAfterMs: error.cause.retryAfterMs };
+  }
   if (error.code === "INTERNAL_SERVER_ERROR" || !isDomainError(error.cause)) {
     return {};
   }

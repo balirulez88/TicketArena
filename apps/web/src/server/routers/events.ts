@@ -1,9 +1,9 @@
-import { createTRPCRouter, publicProcedure } from "../trpc";
+import { catalogProcedure, createTRPCRouter } from "../trpc";
 import { eventDetailOutput, eventInput, eventListOutput } from "./catalog-schemas";
 import { eventNotFound } from "./event-not-found";
 
 export const eventsRouter = createTRPCRouter({
-  list: publicProcedure.output(eventListOutput).query(async ({ ctx }) => {
+  list: catalogProcedure.output(eventListOutput).query(async ({ ctx }) => {
     const events = await ctx.db().event.findMany({
       include: { venue: true },
       orderBy: [{ onSaleAt: "asc" }, { name: "asc" }],
@@ -11,7 +11,7 @@ export const eventsRouter = createTRPCRouter({
     return events.map(({ venue, ...event }) => ({ ...event, venueName: venue.name }));
   }),
 
-  get: publicProcedure
+  get: catalogProcedure
     .input(eventInput)
     .output(eventDetailOutput)
     .query(async ({ ctx, input }) => {

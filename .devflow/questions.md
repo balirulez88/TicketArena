@@ -1138,3 +1138,19 @@ How long is the admission log kept?
 Assumed: For the 30-minute admission TTL (at most admitRate x 1,800 entries per event), cleared by clearEvent; immediate admissions after the queue closes are not logged
 
 Answer: Decided (2026-11-29, PR #24 review): Keep it for 30 minutes (the admission TTL). The key's Redis TTL is refreshed to the admission TTL on every tick that admits someone, so the log also expires once the ticker stops. Immediate admissions after the queue closes stay outside the window and the log.
+
+## 2026-12-04 14:44 ticket 72
+
+Where does the client IP address come from?
+
+Assumed: x-vercel-forwarded-for, only when VERCEL=1; anywhere else the query passes uncounted
+
+Answer: (open)
+
+## 2026-12-04 14:44 ticket 72
+
+Fixed or sliding window?
+
+Assumed: Fixed 60 s window from the first query; up to 1,200 queries are possible around a boundary
+
+Answer: (open)

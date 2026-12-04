@@ -32,8 +32,8 @@ Connections:
   (`authorization { token: $NATS_TOKEN }` in `infra/fly/nats/nats.conf`, from a Fly secret);
   the worker sends the same `NATS_TOKEN`, and `parseWorkerEnv` refuses a `*.internal`
   `NATS_URL` without one. The monitoring port (health check) needs no token.
-- **Web and worker → Upstash.** The web app's booking counters and the admin rate limiter use
-  the Upstash REST API (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`). The waiting-room
+- **Web and worker → Upstash.** The web app's booking counters and its admin and catalog rate
+  limiters use the Upstash REST API (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`). The waiting-room
   queue (web and worker) and the worker's saga counters use node-redis over Upstash's TLS Redis
   endpoint (`REDIS_URL=rediss://default:<token>@<host>:6379`), the same database and keys. This
   split amends ADR 0013's "REST adapter in web and worker", as accepted in
@@ -65,7 +65,8 @@ Where each secret lives (also listed, without values, at the end of `.env.exampl
 | --------------------------------------------------------- | ------------ | ---------------------------------------------- | ------------- | ---------------------------------------------------------------- |
 | `DATABASE_URL`                                            | pooled       | direct (`fly secrets`)                         |               | Neon                                                             |
 | `DATABASE_URL_UNPOOLED`                                   |              |                                                | direct        | migrations only                                                  |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`      | yes          |                                                |               | metrics, admin rate limiter                                      |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`      | yes          |                                                |               | metrics, admin and catalog rate limiters                         |
+| `VERCEL`                                                  | by Vercel    |                                                |               | `1` turns the catalog rate limit on; see setup step 6            |
 | `REDIS_URL`                                               | `rediss://…` | `rediss://…` (`fly secrets`)                   |               | waiting-room queue                                               |
 | `SESSION_SECRET`, `ADMISSION_SECRET`                      | yes          |                                                |               | ≥ 32 bytes each, `openssl rand -hex 32`, distinct                |
 | `ADMIN_PASSWORD`                                          | yes          |                                                |               | ≥ 12 characters                                                  |
@@ -179,6 +180,9 @@ for NATS, the host in the worker's `NATS_URL`) and the commands below.
    `ADMISSION_SECRET` and `ADMIN_PASSWORD`; leave `DATABASE_DRIVER` unset. Note the project and
    team ids (`vercel link` writes them to `.vercel/project.json`; do not commit that directory)
    and create a token (Account Settings → Tokens).
+   In Settings → Environment Variables also turn on **Enable access to System Environment
+   Variables**: it sets `VERCEL=1` at runtime, without which the
+   [catalog rate limit](../architecture/index.md#catalog-rate-limit) is silently off.
 7. **GitHub.** Repository Settings → Secrets and variables → Actions: add
    `DATABASE_URL_UNPOOLED` (direct), `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` and
    `FLY_API_TOKEN` (`fly tokens create deploy --app ticketarena-worker`).

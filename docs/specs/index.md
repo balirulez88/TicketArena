@@ -8,3 +8,4 @@ Product specs (PRDs) written by `/to-spec`, one file per feature: `<feature-slug
 | ------------------------------------------- | --------------- | ----------------------- |
 | [TicketArena MVP](ticketarena-mvp.md)       | ready-for-agent | `issues/01`–`issues/40` |
 | [Catalog rate limit](catalog-rate-limit.md) | ready-for-agent | `issues/72`             |
+| [Live seat map](live-seat-map.md)           | ready-for-agent | `issues/73`–`issues/74` |

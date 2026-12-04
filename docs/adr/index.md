@@ -33,3 +33,4 @@ number sequentially, and never rewrite an accepted decision; supersede it with a
 | [0024](0024-frozen-debt-register-check.md)                      | Frozen debt register is checked for changes                     | Accepted                                  |
 | [0025](0025-node-redis-over-tls-for-the-queue.md)               | Queue and worker counters use node-redis over TLS (amends 0013) | Accepted                                  |
 | [0026](0026-strict-one-second-admission-window.md)              | Strict one-second admission window (supersedes 0008 in part)    | Accepted                                  |
+| [0027](0027-live-seat-map-over-server-sent-events.md)           | Live seat map over server-sent events                           | Accepted                                  |

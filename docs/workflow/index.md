@@ -123,6 +123,8 @@ Two more checks run on the final head of every devflow run and in the CI job **B
     it. Any page error, console error, failed request or HTTP error response fails the test; a
     buyer may expect exactly one refusal by endpoint, status and business error
     (`expectFailure`), which then also has to happen.
+  - [`seat-map-stream.spec.ts`](../../apps/e2e/tests/seat-map-stream.spec.ts): a seat held in one
+    browser shows as held in another over the live stream, without a reload or a `seats.map` request.
   - Screenshots and `screenshots.json` (page, viewport, state of each image) go to
     `DEVFLOW_ARTIFACTS_DIR` when devflow runs the check, else to `apps/e2e/artifacts/`. A run
     removes only the screenshots the previous run's `screenshots.json` lists there, never the

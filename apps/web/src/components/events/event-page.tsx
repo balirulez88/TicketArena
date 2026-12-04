@@ -20,6 +20,7 @@ import { formatPrice } from "@/lib/format";
 import type { AppRouter } from "@/server/routers/_app";
 import { useTRPC } from "@/trpc/react";
 import { OnSaleStatus } from "./on-sale-status";
+import { useSeatMapStream } from "./use-seat-map-stream";
 
 type EventDetail = inferRouterOutputs<AppRouter>["events"]["get"];
 
@@ -57,8 +58,9 @@ function EventDetails({ event }: { readonly event: EventDetail }) {
 }
 
 /**
- * The seat map and the hold controls under it. Once admitted the map polls
- * every 3 s like `queue.status`, so seats taken by others show up while the buyer chooses.
+ * The seat map and the hold controls under it. Once admitted the map follows the seat map stream,
+ * so seats taken by others show up while the buyer chooses; while the stream is not live it polls
+ * every 3 s like `queue.status`.
  * A failed background refresh keeps the last seats on screen: the hold controls own the live
  * hold, the checkout and its idempotency key, so unmounting them on a transient error would lose
  * purchase state the server still has.
@@ -71,10 +73,18 @@ function EventSeats({
   readonly admitted: boolean;
 }) {
   const trpc = useTRPC();
+  const live = useSeatMapStream(eventId, admitted);
   const seatMap = useQuery(
     trpc.seats.map.queryOptions(
       { eventId },
-      admitted ? { staleTime: 0, refetchInterval: QUEUE_POLL_MS } : {},
+      admitted
+        ? {
+            staleTime: 0,
+            refetchInterval: live ? false : QUEUE_POLL_MS,
+            refetchOnWindowFocus: !live,
+            refetchOnReconnect: !live,
+          }
+        : {},
     ),
   );
 
@@ -90,7 +100,7 @@ function EventSeats({
   }
   return (
     <>
-      {seatMap.isError ? (
+      {seatMap.isError && !live ? (
         <p role="status" className="text-muted-foreground text-sm">
           The seat map could not be refreshed; it shows the last known seats.
         </p>

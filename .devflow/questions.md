@@ -1154,3 +1154,19 @@ Fixed or sliding window?
 Assumed: Fixed 60 s window from the first query; up to 1,200 queries are possible around a boundary
 
 Answer: (open)
+
+## 2026-12-04 16:23 ticket 73
+
+Must the live seat-map endpoint require an admission token?
+
+Assumed: No: it shows the same public data as seats.map under the same catalog limit; the page opens it only once admitted
+
+Answer: (open)
+
+## 2026-12-04 16:23 ticket 73
+
+When does the server close a connection?
+
+Assumed: At about 240 s, below Vercel's 300 s limit on every plan; the route opts in to supportsCancellation
+
+Answer: (open)

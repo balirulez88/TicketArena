@@ -45,7 +45,7 @@ below shows what is built.
 | Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6    | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (harness-v1 era)                | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A   | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 17 accepted                                   | [adr/](adr/index.md)                   |
+| Decisions (ADRs)    | 25 accepted                                   | [adr/](adr/index.md)                   |
 | Feature specs       | MVP ready                                     | [specs/](specs/index.md)               |
 | Domain vocabulary   | seeded                                        | [glossary.md](glossary.md)             |
 
@@ -61,8 +61,9 @@ below shows what is built.
   data via TanStack Query). The event page is also the queue room (join, position and ETA,
   `queue.status` polled every 3 s) and, once admitted, holds the selection with a countdown to
   `holdExpiresAt`, a release button and a distinct message per hold refusal (a reload restores a
-  live hold through `booking.activeHold`); the seat map and
-  `queue.status` keep polling as the heartbeat. The live hold carries the checkout form (zod
+  live hold through `booking.activeHold`). Once admitted, `queue.status` keeps polling as the
+  heartbeat and the seat map follows the seat map stream, or polls every 3 s while the stream does
+  not work. The live hold carries the checkout form (zod
   validated email and optional phone; one `idempotencyKey` per checkout attempt, reused on
   retries; distinct `HOLD_EXPIRED` and `IDEMPOTENCY_KEY_REUSED` messages), and a placed order is
   followed on the event page and at `/orders/[orderId]`, polling `booking.getOrder` every 2 s until
@@ -105,7 +106,7 @@ below shows what is built.
   [architecture/](architecture/index.md#identity).
 - `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues, sections, rows, events,
   per-event seats; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
-  `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it. The `holds` table backs
+  `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it, and the seat map stream sends an event's seat map as it changes ([ADR 0027](adr/0027-live-seat-map-over-server-sent-events.md)). The `holds` table backs
   `booking.holdSeats` / `booking.getHold` / `booking.activeHold` / `booking.releaseHold` (`packages/booking`), which write
   `seat.held` and `hold.released` outbox events; the worker's sweeper expires abandoned holds every 15 s and writes `hold.expired`, and expires unpaid orders at `paymentDeadline + 60 s` (`order.expired`, seats freed); `orders` and `order_lines` back `booking.placeOrder` / `booking.getOrder`, which write
   `order.placed`; envelope schemas live in `packages/contracts`.

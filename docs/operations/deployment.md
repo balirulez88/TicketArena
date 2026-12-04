@@ -110,6 +110,22 @@ properties (volume and `store_dir`, `sync_interval`, no public services, the wor
 health check, the job order, `vercel.json`), and run the worker's `[env]` plus sample secrets
 through `parseWorkerEnv`.
 
+### Seat map stream
+
+The [seat map stream](../architecture/index.md#seat-map-stream) is the only route with long
+connections. What it needs on Vercel:
+
+- **Time limit:** the route sets `maxDuration` to 300 s, the most the Hobby plan allows; streamed
+  responses count. The server closes each connection after 240 s.
+- **Cancellation:** Vercel ends a function when its client disconnects only if the route opts in.
+  `functions` in `vercel.json` sets `supportsCancellation` for this one route file. **Not verified
+  until the first deploy:** Vercel's documentation shows no App Router example for this key. Check
+  it then by closing the only open stream: the instance's seat queries must stop within a second or
+  two, not at the connection's 240 s deadline.
+
+The route's own function settings may put it in a separate Vercel function with its own database
+pool. The catalog limit is shared either way, because it counts in Upstash.
+
 ### Refund cutover
 
 The refund obligation migrations (`20261127000000_orphan_refund_obligations`,

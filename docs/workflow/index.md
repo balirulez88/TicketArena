@@ -165,6 +165,8 @@ Upstash adapters.
   - `setupTestNats()`: a unique stream-name prefix and root subject token; streams deleted after.
 - Versions are pinned identically in `docker-compose.yml` and the sandbox `Dockerfile`; NATS
   uses one shared config (`infra/nats/nats.conf`, JetStream with `sync_interval: always`).
+  `docker-compose.yml` holds a copy instead of mounting it, so that `pnpm infra:up` in another
+  worktree does not replace the container under a running test.
 - Compose publishes Postgres on host port **55432**, not 5432, so a natively installed Postgres
   cannot shadow it. Redis and NATS keep their default ports; the REST proxy is on **8079**.
 - Stale template databases from old migration sets accumulate harmlessly; `pnpm infra:reset`

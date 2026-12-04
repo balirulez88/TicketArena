@@ -69,14 +69,27 @@ services:
       - "4222:4222"
       - "8222:8222"
     volumes:
-      - ./infra/nats/nats.conf:/etc/nats/nats.conf:ro
       - nats-data:/data
+    configs:
+      - source: nats
+        target: /etc/nats/nats.conf
     healthcheck:
       # Fails until JetStream itself is ready, not just the client port.
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
       interval: 2s
       timeout: 3s
       retries: 30
+
+configs:
+  # A copy of infra/nats/nats.conf, not a mount of it: a mount names the checkout it came from, so
+  # `pnpm infra:up` in another worktree would replace the container under a running test.
+  nats:
+    content: |
+      port: 4222
+      http_port: 8222
+      jetstream {
+        sync_interval: always
+      }
 
 volumes:
   postgres-data:

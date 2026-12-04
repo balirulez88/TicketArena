@@ -35,6 +35,7 @@ services:
   nats:
     extends: { file: ../../docker-compose.yml, service: nats }
     ports: !reset []
+    configs: !reset []
     volumes: !override
       - ${NATS_CONF:-../nats/nats.conf}:/etc/nats/nats.conf:ro
       - nats-data:/data

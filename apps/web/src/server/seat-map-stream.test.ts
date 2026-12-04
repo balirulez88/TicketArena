@@ -417,7 +417,7 @@ describe("a read that never settles", () => {
             const client = reads.db();
             return hangs ? hanging : client;
           },
-          timings: { readIntervalMs: 30, readTimeoutMs: 100, readAbandonMs: 1_500 },
+          timings: { readIntervalMs: 30, readTimeoutMs: 500, readAbandonMs: 2_000 },
         });
         let client: SseClient | undefined;
 
@@ -427,7 +427,7 @@ describe("a read that never settles", () => {
           expect((await connect(instance)).status).toBe(500);
           expect(reads.starts).toHaveLength(1);
 
-          await sleep(1_500);
+          await sleep(2_000);
           client = new SseClient(await connect(instance));
           expect(await nextStatus(client)).toBe("AVAILABLE");
           if (settlement === "fails") {

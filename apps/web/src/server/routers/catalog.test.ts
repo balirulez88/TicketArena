@@ -29,6 +29,7 @@ function caller() {
     workerHealth: () => {
       throw new Error("worker health is not read here");
     },
+    catalogLimit: async () => ({ allowed: true }),
     rateLimiter: () => {
       throw new Error("nothing is rate-limited here");
     },

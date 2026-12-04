@@ -65,6 +65,7 @@ function caller(overrides: Partial<TRPCContext> = {}) {
     workerHealth: () => {
       throw new Error("worker health is not read here");
     },
+    catalogLimit: async () => ({ allowed: true }),
     rateLimiter: () => createAdminRateLimiter(upstashClient, limiterPrefix),
     queueStore: async () => queueStore(),
     random: { next: () => 0 },

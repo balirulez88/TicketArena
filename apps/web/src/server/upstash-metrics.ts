@@ -13,10 +13,30 @@ import type { Logger } from "@ticketarena/contracts";
 import { parseMetricsEnv } from "./env";
 import { createAdminRateLimiter, type RateLimitClient, type RateLimiter } from "./rate-limiter";
 
+/** Counts calls in a fixed window that starts with the first call. */
+export interface WindowCounter {
+  /** Counts this call; resolves to the window's count so far and the time left of the window. */
+  countInWindow(
+    key: string,
+    windowMs: number,
+  ): Promise<{ readonly count: number; readonly remainingMs: number }>;
+}
+
 type UpstashClient = RedisMetricsClient &
   RedisMetricsReadClient &
   RedisMetricsDeleteClient &
-  RateLimitClient;
+  RateLimitClient &
+  WindowCounter;
+
+// One script, so that a crash between counting and expiring can never leave a key that counts
+// forever and refuses its client for good.
+const COUNT_IN_WINDOW = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return { count, redis.call('PTTL', KEYS[1]) }
+`;
 
 const DEFAULT_TIMEOUT_MS = 2000;
 
@@ -85,6 +105,14 @@ export function createUpstashMetricsClient(config: UpstashClientConfig): Upstash
     async pTtl(key) {
       return integerResult("PTTL", await command(["PTTL", key]));
     },
+    async countInWindow(key, windowMs) {
+      const result = await command(["EVAL", COUNT_IN_WINDOW, 1, key, windowMs]);
+      const [count, remainingMs]: unknown[] = Array.isArray(result) ? result : [];
+      return {
+        count: integerResult("EVAL", count),
+        remainingMs: integerResult("EVAL", remainingMs),
+      };
+    },
   };
 }
 
@@ -104,6 +132,7 @@ function fieldOf(body: unknown, name: string): unknown {
 interface LazyMetricsConfig {
   readonly readEnv: () => Readonly<Record<string, string | undefined>>;
   readonly logger: Logger;
+  readonly timeoutMs?: number;
 }
 
 /**
@@ -112,7 +141,7 @@ interface LazyMetricsConfig {
  * without re-reading the environment.
  */
 function lazyFromUpstash<T>(
-  { readEnv, logger }: LazyMetricsConfig,
+  { readEnv, logger, timeoutMs }: LazyMetricsConfig,
   build: (client: UpstashClient) => T,
 ): () => T {
   let outcome: { value: T } | { failure: Error } | undefined;
@@ -125,6 +154,7 @@ function lazyFromUpstash<T>(
             createUpstashMetricsClient({
               url: env.UPSTASH_REDIS_REST_URL,
               token: env.UPSTASH_REDIS_REST_TOKEN,
+              ...(timeoutMs === undefined ? {} : { timeoutMs }),
             }),
           ),
         };
@@ -162,4 +192,9 @@ export function createLazyMetricsReset(config: LazyMetricsConfig): () => Booking
  */
 export function createLazyAdminRateLimiter(config: LazyMetricsConfig): () => RateLimiter {
   return lazyFromUpstash(config, (client) => createAdminRateLimiter(client));
+}
+
+/** The counter behind the catalog limit, in the same shared store as the admin limiter. */
+export function createLazyWindowCounter(config: LazyMetricsConfig): () => WindowCounter {
+  return lazyFromUpstash(config, (client) => client);
 }

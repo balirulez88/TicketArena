@@ -89,7 +89,7 @@ Decision: [ADR 0012](../adr/0012-identity-service-seam.md). Code: `apps/web/src/
   and hand it to the booking service; they are the only booking procedures that do, and with the
   metrics unconfigured they book uncounted instead of failing
   ([database](../database/index.md)). The lazy dependencies (`metrics`, `metricsReader`,
-  `metricsReset`, `rateLimiter`, `queueStore`) and the logger are one `ContextServices` per process
+  `metricsReset`, `rateLimiter`, `catalogLimit`, `queueStore`) and the logger are one `ContextServices` per process
   (`createContextServices` over `process.env`); `createTRPCContextFactory(booking, services)` lets
   a test build the real context over its own environment.
 - **Admin access** (`identity/admin-session.ts`, `identity/admin-login.ts`): separate from the
@@ -112,8 +112,8 @@ Decision: [ADR 0012](../adr/0012-identity-service-seam.md). Code: `apps/web/src/
   shows the wait. A limiter that cannot be reached or configured fails closed: the attempt is
   logged and redirected to `/admin/login?error=unavailable`. **Accepted for the demo:** the limit
   is global, not per IP, so an attacker posting one guess every 10 s keeps the real operator's
-  login waiting (they can still log in in a gap); per-IP limits would need trusted proxy headers
-  and more state.
+  login waiting (they can still log in in a gap). Only the public catalog queries are limited per
+  client address ([Catalog rate limit](#catalog-rate-limit)).
 - **Logout:** `POST /api/admin/logout` (the "Log out" button on `/admin`, a plain form) expires
   the `ta_admin` cookie (`Max-Age=0`, same attributes) and redirects (303) to `/admin/login`; that
   browser then sends no admin cookie, so admin procedures answer `UNAUTHORIZED`. There is no
@@ -203,6 +203,26 @@ Postgres; `parseDatabaseEnv` validates only these two and refuses a direct `*.ne
 the web app must use the `-pooler` endpoint). A missing
 event is a `NOT_FOUND` tRPC error. Integration tests run against real Postgres. See
 [database](../database/index.md).
+
+### Catalog rate limit
+
+`events.list`, `events.get` and `seats.map` use `catalogProcedure`, which lets one client address
+make **600 of these queries per 60 s**, counted together across every server instance
+([`catalog-rate-limit.ts`](../../apps/web/src/server/catalog-rate-limit.ts)). It is separate from
+the admin limiter ([Admin API](#admin-api)), which is global per action.
+
+- **Window:** fixed, starting with the client's first query. One Lua script on the Upstash store
+  counts the query and sets the expiry (`catalog:rate:<address>`). Each query of a batched request
+  counts.
+- **Refusal:** `TOO_MANY_REQUESTS` before the input is parsed or the database is used, with the time
+  left of the window as `retryAfterMs` in the error data. The event page keeps the last known seats
+  and the hold controls. Refusals are not logged, so a flood of queries is not a flood of log lines.
+- **Address:** only the `x-vercel-forwarded-for` header, only when `VERCEL` is `1`, and only when it
+  is one valid IP address. Anywhere else a client could write that header, so the query passes
+  uncounted ([what Vercel needs](../operations/deployment.md#one-time-setup-runbook)).
+- **Outage:** the limiter fails open, unlike the admin one. A store that fails or does not answer
+  within 1 s lets the query pass and logs a warning without the address; an invalid configuration is
+  logged once per process.
 
 ## Web UI
 

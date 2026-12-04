@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-/** `ok` answers like Upstash; `error` answers HTTP 500; `silent` never answers at all. */
+/** `ok` answers like Upstash; `error` answers HTTP 500, repeating the command; `silent` never answers. */
 export type FakeUpstashMode = "ok" | "error" | "silent";
 
 export interface FakeUpstash {
@@ -35,7 +35,7 @@ export async function startFakeUpstash(mode: FakeUpstashMode = "ok"): Promise<Fa
         return;
       }
       if (mode === "error") {
-        answer(res, 500, { error: "ERR fake upstash failure" });
+        answer(res, 500, { error: `ERR fake upstash failure, command was: ${body}` });
         return;
       }
       const [name, key, field, increment] = command;

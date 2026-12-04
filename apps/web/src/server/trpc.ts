@@ -17,13 +17,18 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { z } from "zod";
 import { type AdmissionTokens, admissionSetCookie, createAdmissionTokens } from "./admission-token";
+import {
+  type CatalogLimit,
+  CatalogRateLimitedError,
+  createCatalogLimit,
+} from "./catalog-rate-limit";
 import { domainErrorData } from "./domain-error-data";
 import { parseAdmissionEnv, parseDatabaseEnv, parseSessionEnv } from "./env";
 import { ADMIN_COOKIE, verifyAdminCookieValue } from "./identity/admin-session";
 import { type CookieReader, createIdentityService, type Principal } from "./identity/identity";
 import { createWebLogger, logProcedureError } from "./logger";
 import { createLazyQueueStore } from "./queue-store";
-import type { RateLimiter } from "./rate-limiter";
+import type { RateLimitDecision, RateLimiter } from "./rate-limiter";
 import {
   createLazyAdminRateLimiter,
   createLazyMetrics,
@@ -69,6 +74,8 @@ export interface TRPCContext {
   readonly metricsReset: () => BookingMetricsReset;
   /** Limits the destructive admin actions globally; resolved lazily like `metrics`. */
   readonly rateLimiter: () => RateLimiter;
+  /** Counts one catalog query of this request's client; never rejects. Used by `catalogProcedure`. */
+  readonly catalogLimit: () => Promise<RateLimitDecision>;
   /**
    * Reads the worker's `/health` for the dashboard's NATS figures; resolved on first call and
    * cached per process, so `WORKER_HEALTH_URL` is read only by the admin snapshot.
@@ -192,7 +199,10 @@ export type ContextServices = Pick<
   | "rateLimiter"
   | "workerHealth"
   | "queueStore"
->;
+> & {
+  /** The context binds it to the request's headers. */
+  readonly catalogLimit: CatalogLimit;
+};
 
 export interface ContextServicesConfig {
   readonly readEnv: () => Readonly<Record<string, string | undefined>>;
@@ -213,6 +223,7 @@ export function createContextServices({
     metricsReader: createLazyMetricsReader({ readEnv, logger }),
     metricsReset: createLazyMetricsReset({ readEnv, logger }),
     rateLimiter: createLazyAdminRateLimiter({ readEnv, logger }),
+    catalogLimit: createCatalogLimit({ readEnv, logger }),
     workerHealth: createLazyWorkerHealth({ readEnv, logger }),
     queueStore: createLazyQueueStore({ readEnv, logger, prefix: queuePrefix }),
   };
@@ -268,6 +279,7 @@ async function buildContext(
     db: booking.db,
     bookingTimeouts: booking.timeouts,
     ...services,
+    catalogLimit: () => services.catalogLimit(req.headers),
     random,
     admissionTokens: createAdmissionTokens({
       secret: () => parseAdmissionEnv(process.env).ADMISSION_SECRET,
@@ -322,6 +334,19 @@ const t = initTRPC.context<TRPCContext>().create({
 export const createTRPCRouter = t.router;
 export const createCallerFactory = t.createCallerFactory;
 export const publicProcedure = t.procedure;
+
+/**
+ * The public catalog and seat-map queries, limited together per client address. The limit comes
+ * before the input and the database, so a refused query costs neither.
+ */
+export const catalogProcedure = t.procedure.use(async ({ ctx, next }) => {
+  const decision = await ctx.catalogLimit();
+  if (!decision.allowed) {
+    const cause = new CatalogRateLimitedError(decision.retryAfterMs);
+    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: cause.message, cause });
+  }
+  return next();
+});
 
 /** Operator-only procedures: rejected before any infrastructure is touched without `ta_admin`. */
 export const adminProcedure = t.procedure.use(({ ctx, next }) => {

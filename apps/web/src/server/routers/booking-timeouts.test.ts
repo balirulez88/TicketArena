@@ -53,6 +53,7 @@ function contextFor(db: PrismaClient, principal: Principal): TRPCContext {
     workerHealth: () => {
       throw new Error("worker health is not read here");
     },
+    catalogLimit: async () => ({ allowed: true }),
     rateLimiter: unused("rateLimiter"),
     // Reached only after an order committed; these orders never do.
     queueStore: () => Promise.reject(new Error("queueStore is not used by a failed placeOrder")),

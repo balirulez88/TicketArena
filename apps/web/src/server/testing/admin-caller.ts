@@ -30,6 +30,7 @@ export function adminCaller(
     metrics: unused("metrics"),
     metricsReader: unused("metricsReader"),
     metricsReset: unused("metricsReset"),
+    catalogLimit: async () => ({ allowed: true }),
     rateLimiter: unused("rateLimiter"),
     workerHealth: unused("workerHealth"),
     queueStore: () => Promise.reject(new Error("queueStore is not used here")),

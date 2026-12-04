@@ -1,5 +1,5 @@
 import { type httpLink, TRPCClientError } from "@trpc/client";
-import type { AnyTRPCRouter } from "@trpc/server";
+import type { AnyTRPCRouter, TRPCError } from "@trpc/server";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import type { ContextRequest, TRPCContext } from "../trpc";
 
@@ -11,10 +11,12 @@ export const WIRE_URL = "http://ticketarena.test/api/trpc";
  * Test-only: a `fetch` for `httpLink` that hands each request to the same fetch handler as the API
  * route, so a test sees an error exactly as the browser does: after the error formatter, over the
  * wire. Only the network is replaced; the router, formatter and transformer are the real ones.
+ * `onError` stands where the API route passes `onProcedureError`.
  */
 export function wireFetch(
   router: AnyTRPCRouter,
   createContext: (request: ContextRequest) => Promise<TRPCContext> | TRPCContext,
+  onError?: (failure: { path: string | undefined; error: TRPCError }) => void,
 ): WireFetch {
   return (input, init) => {
     const { signal, ...rest } = init ?? {};
@@ -23,6 +25,7 @@ export function wireFetch(
       req: new Request(input, { ...rest, ...(signal ? { signal } : {}) }),
       router,
       createContext: ({ req, resHeaders }) => createContext({ req, resHeaders }),
+      ...(onError ? { onError } : {}),
     });
   };
 }

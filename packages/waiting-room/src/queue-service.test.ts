@@ -8,6 +8,7 @@ import {
   createRedisQueueStore,
   createScheduleAdmissionPolicy,
   type EventSchedule,
+  type QueueStore,
   type Random,
   type ReapBudget,
 } from "./index";
@@ -55,14 +56,17 @@ function serviceAt(
   random: Random = scriptedRandom([]),
   admitRate = 10,
   reapBudget?: ReapBudget,
+  wrapStore: (store: QueueStore) => QueueStore = (store) => store,
 ) {
   return createQueueService({
     // The admission window on the test's clock, as for a ticker whose command reaches Redis at
     // once; the store contract proves the window on Redis's own clock.
-    store: createRedisQueueStore(client, {
-      prefix: `${redis.prefix}service:`,
-      executionClock: { now: () => clock.now },
-    }),
+    store: wrapStore(
+      createRedisQueueStore(client, {
+        prefix: `${redis.prefix}service:`,
+        executionClock: { now: () => clock.now },
+      }),
+    ),
     policy: createScheduleAdmissionPolicy(),
     clock: { now: () => clock.now },
     random,
@@ -226,6 +230,30 @@ describe("QueueService.status", () => {
       position: 3,
       etaSeconds: 2,
     });
+  });
+
+  test("never answers NOT_QUEUED to a buyer admitted between its reads", async () => {
+    const event = schedule();
+    const clock = { now: AFTER_ON_SALE };
+    const ticker = serviceAt(clock);
+    let ticked = false;
+    const afterRead = async <T>(read: Promise<T>): Promise<T> => {
+      const result = await read;
+      if (!ticked) {
+        ticked = true;
+        await ticker.admitTick(event, { admitRate: 10, maxActive: 10 });
+      }
+      return result;
+    };
+    const service = serviceAt(clock, scriptedRandom([]), 10, undefined, (store) => ({
+      ...store,
+      heartbeat: (...args) => afterRead(store.heartbeat(...args)),
+      position: (...args) => afterRead(store.position(...args)),
+    }));
+    await ticker.join(event, "a");
+
+    expect((await service.status(event.id, "a")).status).not.toBe("NOT_QUEUED");
+    expect((await service.status(event.id, "a")).status).toBe("ADMITTED");
   });
 });
 

@@ -134,6 +134,12 @@ export function createQueueService(deps: QueueServiceDeps): QueueService {
     },
 
     async status(eventId, sessionId) {
+      // The queue first: an admission moves the session from the queue to a slot, so one that falls
+      // between the reads is still seen. The other way round both reads would miss the session.
+      const position = await deps.store.position(eventId, sessionId);
+      if (position !== null) {
+        return queued(position);
+      }
       const now = deps.clock.now();
       if (await deps.store.heartbeat(eventId, sessionId, now)) {
         const admission = await deps.store.admission(eventId, sessionId, now);
@@ -143,8 +149,7 @@ export function createQueueService(deps: QueueServiceDeps): QueueService {
           return { status: "ADMITTED", admission };
         }
       }
-      const position = await deps.store.position(eventId, sessionId);
-      return position === null ? { status: "NOT_QUEUED" } : queued(position);
+      return { status: "NOT_QUEUED" };
     },
 
     async leave(eventId, sessionId) {

@@ -83,5 +83,4 @@ issues/           local ticket tracker (contract: issues/README.md); issues/done
                   tickets, history only: read one only when the current ticket refers to it
 .devflow/         devflow config and the record of questions a run answered itself
 skills/           harness-v1 skills (frozen; devflow ships its own)
-ralph-loop.sh     harness v1 (frozen at the harness-v1 tag)
 ```

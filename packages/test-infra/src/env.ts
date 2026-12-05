@@ -29,7 +29,7 @@ const testEnvSchema = z.object({
 const HINT =
   "Integration tests run against real Postgres, Redis and NATS and are never skipped. " +
   "Start them with `pnpm infra:up` and copy .env.test.example to .env.test " +
-  "(CI and the Ralph sandbox set these variables themselves).";
+  "(CI sets these variables itself).";
 
 /**
  * Validates the test service URLs. Missing variables are an error, not a reason to skip:

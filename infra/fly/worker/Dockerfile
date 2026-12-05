@@ -3,8 +3,8 @@
 # Production image of apps/worker for Fly.io (ADR 0013). Built from the repository root, because
 # the worker runs its workspace packages from source:
 #   docker build -f infra/fly/worker/Dockerfile .
-# BuildKit then applies Dockerfile.dockerignore next to this file (the root .dockerignore belongs
-# to the frozen harness sandbox); `fly deploy` gets the same file through --ignorefile.
+# BuildKit then applies Dockerfile.dockerignore next to this file (the root .dockerignore denies
+# everything); `fly deploy` gets the same file through --ignorefile.
 
 FROM node:24-bookworm-slim
 

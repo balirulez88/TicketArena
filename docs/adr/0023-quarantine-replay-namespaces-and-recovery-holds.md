@@ -1,6 +1,6 @@
 # 0023: Quarantine replay namespaces and recovery holds
 
-- **Status:** Accepted
+- **Status:** Superseded by [0028](0028-devflow-replaces-harness-v1.md) (harness v1 removed from `main`)
 - **Date:** 2026-11-17
 - **Extends:** [0018](0018-host-side-replay-of-a-rejected-candidate.md), [0014](0014-sandbox-trust-boundary.md), [0020](0020-global-fail-closed-debt-hold.md)
 

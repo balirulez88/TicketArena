@@ -1,6 +1,6 @@
 # 0020: Global, fail-closed debt hold
 
-- **Status:** Accepted; blocking rules and the CI audit superseded by [0024](0024-frozen-debt-register-check.md)
+- **Status:** Accepted; blocking rules and the CI audit superseded by [0024](0024-frozen-debt-register-check.md); the rest superseded by [0028](0028-devflow-replaces-harness-v1.md)
 - **Date:** 2026-11-14
 - **Amends:** [0016](0016-risk-based-debt-gate.md)
 

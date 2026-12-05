@@ -25,7 +25,8 @@ next-env.d.ts
 # test & coverage
 coverage/
 
-# Ralph harness run artifacts
+# Run artifacts harness v1 left in older checkouts (logs, reports, rejected bundles).
+# The harness is gone; the rule stays so `git add -A` never picks them up.
 .ralph/
 
 # OS / editor

@@ -63,9 +63,9 @@ warnings. It is the devflow gate (`pnpm infra:up` first) and the CI job **Qualit
   The tests themselves are unchanged: real services, no retries.
 - **Tooling tests** (`test:tooling`): `node:test` for the scripts in `tooling/`.
 
-`pnpm run check` additionally runs the frozen harness's self-tests (`check:debt`,
-`test:harness`), described in [harness v1](harness-v1.md#harness-self-tests); they are not part
-of the gate.
+`pnpm run check` is a short name for `verify:gate`. The frozen harness's self-tests
+(`test:harness`, `check:debt`) no longer have a script on `main`; they live at the `harness-v1` tag
+([harness v1](harness-v1.md#harness-self-tests), [ADR 0028](../adr/0028-devflow-replaces-harness-v1.md)).
 
 ## Build and E2E
 

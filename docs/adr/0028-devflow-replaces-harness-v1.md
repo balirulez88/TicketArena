@@ -41,20 +41,20 @@ them describing a system that no longer exists.
 
 How each harness guarantee stands after the removal:
 
-| Harness guarantee | With devflow |
-| --- | --- |
-| Quality gate | `verify:gate` per ticket, bound to the tree it judged; build and E2E on the final head; CI on the pull request's exact head |
-| The gate's own files cannot change | `protected` in `.devflow/config.json`, read from the base commit; `tooling/protected-coverage.test.mjs` checks that every gate entrypoint is listed |
-| Independent review | two read-only reviewers (spec, security), a visual review of the E2E screenshots, and the human review of the pull request |
-| Rejected work is not published (0021, 0023) | devflow pushes only the run's branch; a blocked ticket's branch stays local |
-| Debt gate (0016, 0020) | already retired by [0024](0024-frozen-debt-register-check.md) |
-| Subscription-only sessions | `devflow launch` checks the claude.ai subscription and removes API settings |
-| Recovery | `devflow resume` reconciles the run with what is committed; integrations replay |
-| **Sandbox trust boundary (0014)** | **not replaced**: a run works in the user's visible session under Claude Code's permission mode |
-| **RED check and import preflight (0019, `ralph-red`)** | **not replaced**: test-first is an instruction, not a mechanical check |
-| **Sensitive-data inspection before a push (`ralph-push-inspect`)** | **not replaced**: `publish` checks protected paths, not content |
+| Harness guarantee                                                  | With devflow                                                                                                                                        |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Quality gate                                                       | `verify:gate` per ticket, bound to the tree it judged; build and E2E on the final head; CI on the pull request's exact head                         |
+| The gate's own files cannot change                                 | `protected` in `.devflow/config.json`, read from the base commit; `tooling/protected-coverage.test.mjs` checks that every gate entrypoint is listed |
+| Independent review                                                 | two read-only reviewers (spec, security), a visual review of the E2E screenshots, and the human review of the pull request                          |
+| Rejected work is not published (0021, 0023)                        | devflow pushes only the run's branch; a blocked ticket's branch stays local                                                                         |
+| Debt gate (0016, 0020)                                             | already retired by [0024](0024-frozen-debt-register-check.md)                                                                                       |
+| Subscription-only sessions                                         | `devflow launch` checks the claude.ai subscription and removes API settings                                                                         |
+| Recovery                                                           | `devflow resume` reconciles the run with what is committed; integrations replay                                                                     |
+| **Sandbox trust boundary (0014)**                                  | **not replaced**: a run works in the user's visible session under Claude Code's permission mode                                                     |
+| **RED check and import preflight (0019, `ralph-red`)**             | **not replaced**: test-first is an instruction, not a mechanical check                                                                              |
+| **Sensitive-data inspection before a push (`ralph-push-inspect`)** | **not replaced**: `publish` checks protected paths, not content                                                                                     |
 
-The three guarantees marked *not replaced* are stated here as facts, not accepted as dropped.
+The three guarantees marked _not replaced_ are stated here as facts, not accepted as dropped.
 Whether each is given up or rebuilt in devflow is an open decision
 ([open decisions](../index.md#open-decisions)).
 

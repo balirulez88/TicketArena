@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { createTRPCClient, httpLink } from "@trpc/client";
+import { type ReactNode, useEffect } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { AppRouter } from "@/server/routers/_app";
-import { TRPCProvider } from "@/trpc/react";
+import { TRPCProvider, useTRPC } from "@/trpc/react";
 import { FeaturedEvents } from "./featured-events";
 
 const NOW = new Date("2027-03-01T12:00:00.000Z");
@@ -32,7 +33,10 @@ type ListedEvent = ReturnType<typeof event>;
  * Answers `events.list` the way the API route does, with whatever `answer` gives at request time;
  * the network is the faked boundary. Returns the query client so a test can refetch.
  */
-function renderWithApi(answer: () => Promise<readonly ListedEvent[]>): QueryClient {
+function renderWithApi(
+  answer: () => Promise<readonly ListedEvent[]>,
+  before?: ReactNode,
+): QueryClient {
   const fakeApi = async (input: RequestInfo | URL): Promise<Response> => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.pathname !== "/api/trpc/events.list") {
@@ -48,6 +52,7 @@ function renderWithApi(answer: () => Promise<readonly ListedEvent[]>): QueryClie
   render(
     <QueryClientProvider client={queryClient}>
       <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+        {before}
         <FeaturedEvents />
       </TRPCProvider>
     </QueryClientProvider>,
@@ -58,6 +63,21 @@ function renderWithApi(answer: () => Promise<readonly ListedEvent[]>): QueryClie
 function renderWithEvents(events: readonly ListedEvent[]) {
   renderWithApi(async () => events);
   return events;
+}
+
+/**
+ * Moves the clock when the events arrive. Effects run in tree order, so placed before
+ * FeaturedEvents this runs after its render and before its effects.
+ */
+function ClockStepOnData({ to }: { readonly to: Date }) {
+  const trpc = useTRPC();
+  const events = useQuery(trpc.events.list.queryOptions());
+  useEffect(() => {
+    if (events.data) {
+      vi.setSystemTime(to);
+    }
+  }, [events.data, to]);
+  return null;
 }
 
 /** Timers are faked too, but still advance with real time so the queries can settle. */
@@ -158,6 +178,26 @@ describe("FeaturedEvents", () => {
     renderWithApi(() => new Promise((resolve) => setTimeout(() => resolve(events), 90_000)));
 
     await advance(90_000);
+
+    expect(await featuredNames()).toEqual(["Fresh Drop", "Spring Fair", "Arena Night"]);
+    expect(await onSaleNow("Fresh Drop")).toBe(true);
+  });
+
+  test("a sale opening between the render and its effect still moves to the front", async () => {
+    fakeTimersFromNow();
+    vi.setSystemTime(new Date("2027-03-01T12:00:59.999Z"));
+    renderWithApi(
+      async () => [
+        event("Old Classic", "2027-01-01T10:00:00.000Z"),
+        event("Arena Night", "2027-02-01T10:00:00.000Z"),
+        event("Spring Fair", "2027-02-15T10:00:00.000Z"),
+        event("Fresh Drop", "2027-03-01T12:01:00.000Z"),
+      ],
+      <ClockStepOnData to={new Date("2027-03-01T12:01:00.001Z")} />,
+    );
+
+    // The render saw 12:00:59.999 and left Fresh Drop out; only a wake-up can bring it in.
+    await advance(10);
 
     expect(await featuredNames()).toEqual(["Fresh Drop", "Spring Fair", "Arena Night"]);
     expect(await onSaleNow("Fresh Drop")).toBe(true);

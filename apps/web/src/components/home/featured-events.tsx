@@ -29,34 +29,28 @@ function pickFeatured(events: readonly EventSummary[], now: number): EventSummar
 }
 
 /**
- * Re-renders when the next listed sale opens, so a page left open re-picks the featured events and
- * their on-sale status from the same data, without a refetch. Every delay is counted from a fresh
- * clock, so late or refetched data is never judged against the time an earlier answer arrived.
+ * The clock this render picks the featured events on, and a re-render when the next listed sale
+ * after it opens, so a page left open re-picks them and their on-sale status from the same data,
+ * without a refetch. The next sale is the one after the render's clock, not after the effect's: a
+ * sale opening in between would otherwise never wake it. The delay itself is counted from a fresh
+ * clock, and one already due wakes at once.
  */
-function useRenderAtNextSale(events: readonly EventSummary[] | undefined): void {
+function useClockWithWakeUp(events: readonly EventSummary[] | undefined): number {
   const [, wake] = useReducer((count: number) => count + 1, 0);
+  const renderedAt = Date.now();
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const now = Date.now();
-      const next = events
-        ?.map((event) => event.onSaleAt.getTime())
-        .filter((at) => at > now)
-        .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
-      if (next === undefined || next === Number.POSITIVE_INFINITY) {
-        return;
-      }
-      timer = setTimeout(
-        () => {
-          wake();
-          schedule();
-        },
-        Math.min(next - now, MAX_TIMER_MS),
-      );
-    };
-    schedule();
+    const next = events
+      ?.map((event) => event.onSaleAt.getTime())
+      .filter((at) => at > renderedAt)
+      .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
+    if (next === undefined || next === Number.POSITIVE_INFINITY) {
+      return;
+    }
+    const delay = Math.min(Math.max(0, next - Date.now()), MAX_TIMER_MS);
+    const timer = setTimeout(() => wake(), delay);
     return () => clearTimeout(timer);
-  }, [events]);
+  }, [events, renderedAt]);
+  return renderedAt;
 }
 
 export function FeaturedEvents() {
@@ -80,7 +74,7 @@ export function FeaturedEvents() {
 }
 
 function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary[], unknown> }) {
-  useRenderAtNextSale(events.data);
+  const now = useClockWithWakeUp(events.data);
   if (events.isPending) {
     return <p className="text-muted-foreground">Loading events…</p>;
   }
@@ -91,7 +85,7 @@ function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary
       </p>
     );
   }
-  const featured = pickFeatured(events.data, Date.now());
+  const featured = pickFeatured(events.data, now);
   if (featured.length === 0) {
     return <p className="text-muted-foreground">No events yet.</p>;
   }

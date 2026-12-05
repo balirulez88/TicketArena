@@ -1,6 +1,6 @@
 # 0015: Isolated reviewers and hardened verification
 
-- **Status:** Accepted
+- **Status:** Superseded by [0028](0028-devflow-replaces-harness-v1.md) (harness v1 removed from `main`)
 - **Date:** 2026-11-04
 - **Extends:** [0014](0014-sandbox-trust-boundary.md)
 

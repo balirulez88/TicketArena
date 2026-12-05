@@ -53,7 +53,7 @@ warnings. It is the devflow gate (`pnpm infra:up` first) and the CI job **Qualit
   workspace root, which every one of Turbo's parallel Vitest processes wiped at startup after a
   lockfile change; on Windows that failed intermittently with
   `ENOTEMPTY: directory not empty, rmdir '...\node_modules\.vitest-cache'`.
-  `scripts/vitest-cache.test.mjs` resolves every package's config and keeps it that way.
+  `tooling/vitest-cache.test.mjs` resolves every package's config and keeps it that way.
   Turbo runs the packages' tests one package at a time (`turbo run test --concurrency=1`); Vitest
   still runs each package's files in parallel. Measured on an 8-core Windows workstation
   (2026-11-30, `--force`): every run with 2, 4 or 10 packages at once failed on an integration

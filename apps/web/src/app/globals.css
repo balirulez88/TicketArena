@@ -75,3 +75,62 @@
     @apply bg-background text-foreground antialiased;
   }
 }
+
+/* Drawn seat map seats (components/seat-map). Colours come from the theme tokens, so light and dark
+   need no extra rules. A seat keeps its element when its status changes, so a hold or release that
+   arrives over the seat map stream plays a short transition instead of a jump. */
+@layer components {
+  .seat {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    border: 1px solid color-mix(in oklch, var(--foreground) 35%, transparent);
+    border-radius: 0.75rem 0.75rem 0.25rem 0.25rem;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-size: 0.75rem;
+    line-height: 1;
+    cursor: pointer;
+    transition-property: background-color, border-color, color, opacity, transform;
+    transition-duration: 250ms;
+    transition-timing-function: ease-out;
+  }
+  .seat:focus-visible {
+    outline: 3px solid color-mix(in oklch, var(--ring) 70%, transparent);
+    outline-offset: 2px;
+  }
+  .seat[data-status="available"]:hover {
+    background-color: var(--accent);
+  }
+  .seat[data-status="held"],
+  .seat[data-status="in-checkout"],
+  .seat[data-status="sold"] {
+    border-color: transparent;
+    background-color: color-mix(in oklch, var(--muted-foreground) 30%, var(--muted));
+    color: var(--muted-foreground);
+    cursor: not-allowed;
+    transform: scale(0.85);
+  }
+  .seat[data-status="sold"] {
+    opacity: 0.6;
+  }
+  .seat[data-selected="true"] {
+    border-color: var(--primary);
+    background-color: var(--primary);
+    color: var(--primary-foreground);
+    cursor: pointer;
+    transform: none;
+  }
+  /* A selected seat someone else took: still deselectable, so still the selected colour, faded. */
+  .seat[data-selected="true"]:not([data-status="available"]) {
+    opacity: 0.6;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .seat {
+    transition: none;
+  }
+}

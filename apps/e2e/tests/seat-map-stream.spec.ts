@@ -74,4 +74,24 @@ test("a seat held in one browser shows as held in another over the live stream",
     "12-live-seat-held",
     "second buyer, no reload: Stalls B5 now shows as held by the first buyer",
   );
+
+  // The drawn map after the live change, in both themes: the held seat keys its look on data-status.
+  const root = watcher.page.locator("html");
+  await expect(seat(watcher.page, "held")).toHaveAttribute("data-status", "held");
+  await expect(watcher.page.getByRole("group", { name: "Section Stalls" })).toBeVisible();
+  await watcher.page.getByRole("button", { name: "Light theme" }).click();
+  await expect(root).not.toHaveClass(/\bdark\b/);
+  await capture(
+    watcher.page,
+    "15-seat-map-light",
+    "second buyer, light theme: the drawn seat map with Stalls B5 held over the live stream",
+  );
+  await watcher.page.getByRole("button", { name: "Dark theme" }).click();
+  await expect(root).toHaveClass(/\bdark\b/);
+  await expect(seat(watcher.page, "held")).toHaveAttribute("data-status", "held");
+  await capture(
+    watcher.page,
+    "16-seat-map-dark",
+    "second buyer, dark theme: the drawn seat map with Stalls B5 held over the live stream",
+  );
 });

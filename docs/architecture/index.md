@@ -371,12 +371,19 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   Query (`useTRPC().….queryOptions`) under `TRPCReactProvider`; no server data is copied into
   client stores. The on-sale badge compares `onSaleAt` with the visitor's clock and is only a
   hint. The catalog has no performance date, so the date shown is the on-sale time.
-- **Seat map** (`components/seat-map/seat-map.tsx`): one CSS grid area per section (a `fieldset`
-  named "Section X"), and inside it a grid of native `<button>`s placed by row and seat number.
-  Each button's `aria-label` is "Section, row, seat, price, status" and `aria-pressed` reflects
-  selection. Held, in-checkout and sold seats stay focusable with `aria-disabled`. Tab, Enter and
-  Space work as for any button; arrow keys move focus to the neighbouring seat in the section.
-  A `role="status"` line announces "n of 6 seats selected" and the limit.
+- **Seat map** (`components/seat-map/seat-map.tsx`): drawn as the venue on the theme tokens, so
+  light and dark need no extra rules. A stage marker sits above the sections; each section is a
+  rounded block (a `fieldset` named "Section X") holding its rows (each a `fieldset` named "Row A"),
+  and each row holds native `<button>`s drawn as seats and placed by seat number, so gaps stay
+  visible. Each button's `aria-label` is "Section, row, seat, price, status" and `aria-pressed`
+  reflects selection. Each seat carries `data-status` (`available`, `held`, `in-checkout`, `sold`)
+  and `data-selected`; the `.seat` rules in `app/globals.css` key colour, opacity and a slight
+  shrink of taken seats on them, with a 250 ms CSS transition that is off under
+  `prefers-reduced-motion`. A seat keeps its element when the seat map stream changes its status,
+  so the change animates and focus stays put. Held, in-checkout and sold seats stay focusable with
+  `aria-disabled`. Tab, Enter and Space work as for any button; arrow keys move focus to the
+  neighbouring seat in the section. A `role="status"` line announces "n of 6 seats selected" and
+  the limit, next to a legend list ("Seat legend": available, selected, taken).
 - **Seat selection** (`components/seat-map/seat-selection.tsx`): a Zustand store created per
   `SeatSelectionProvider` (keyed by event, so it never leaks across events or server requests);
   `toggleSeat` adds only `AVAILABLE` seats, at most `MAX_SELECTED_SEATS` (6), and always allows
@@ -387,7 +394,8 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
 - **Component tests** run in jsdom (`// @vitest-environment jsdom` per file) with Testing Library;
   the event, queue-and-hold and admin tests fake only `fetch` behind a real tRPC client (and the
   clock, with `vi.useFakeTimers({ shouldAdvanceTime: true })`, for the polls and the countdown).
-  jsdom has no `EventSource`, so pages under test poll unless a test puts a fake one there.
+  jsdom has no `EventSource`, so pages under test poll unless a test puts a fake one there;
+  `components/events/seat-map-live.test.tsx` drives the drawn seat map through such a fake.
 
 ## Worker
 

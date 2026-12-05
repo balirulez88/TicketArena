@@ -3,7 +3,6 @@
 import type { inferRouterOutputs } from "@trpc/server";
 import { type KeyboardEvent, useRef } from "react";
 import { formatPrice } from "@/lib/format";
-import { cn } from "@/lib/utils";
 import type { AppRouter } from "@/server/routers/_app";
 import { MAX_SELECTED_SEATS, useSeatSelection } from "./seat-selection";
 
@@ -86,20 +85,47 @@ function neighbour(
   }
 }
 
-function seatClassName(status: SeatStatus, selected: boolean): string {
-  return cn(
-    "flex size-8 items-center justify-center rounded-md border text-xs outline-none transition-colors",
-    "focus-visible:ring-[3px] focus-visible:ring-ring/50",
-    status === "AVAILABLE" && "border-input bg-background hover:bg-accent",
-    status !== "AVAILABLE" &&
-      "cursor-not-allowed border-transparent bg-muted text-muted-foreground",
-    selected && "border-primary bg-primary text-primary-foreground hover:bg-primary/90",
+/** The `data-status` values the seat styles in `globals.css` key their colours and transitions on. */
+const STATUS_ATTRIBUTE: Record<SeatStatus, string> = {
+  AVAILABLE: "available",
+  HELD: "held",
+  IN_CHECKOUT: "in-checkout",
+  SOLD: "sold",
+};
+
+const LEGEND = [
+  { label: "Available", status: "available", selected: false },
+  { label: "Selected", status: "available", selected: true },
+  { label: "Taken", status: "held", selected: false },
+] as const;
+
+function SeatLegend() {
+  return (
+    <ul
+      aria-label="Seat legend"
+      className="flex flex-wrap items-center gap-4 text-muted-foreground text-sm"
+    >
+      {LEGEND.map((entry) => (
+        <li key={entry.label} className="flex items-center gap-2">
+          <span
+            aria-hidden="true"
+            className="seat size-4"
+            data-status={entry.status}
+            data-selected={entry.selected}
+          />
+          {entry.label}
+        </li>
+      ))}
+    </ul>
   );
 }
 
 /**
- * The event's seats as CSS grids of native buttons: one grid area per section, one grid row per
- * seat row. Arrow keys move focus within a section; Tab, Enter and Space work as for any button.
+ * The event's seats drawn as the venue: a stage marker, then one block per section (a `fieldset`
+ * named "Section X") with its rows of seats as native buttons, each placed by its seat number so
+ * gaps in a row stay visible. A seat keeps its element when its status changes, so the CSS
+ * transitions on `data-status` play and focus stays put. Arrow keys move focus within a section;
+ * Tab, Enter and Space work as for any button.
  */
 export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
   const sections = layoutSections(seats);
@@ -126,63 +152,79 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
 
   return (
     <div className="flex flex-col gap-4">
-      <p role="status" className="text-muted-foreground text-sm">
-        {selectedSeatIds.length} of {MAX_SELECTED_SEATS} seats selected.
-        {limitReached && ` You can select up to ${MAX_SELECTED_SEATS} seats.`}
-      </p>
-      <div
-        className="grid gap-6"
-        style={{ gridTemplateAreas: sections.map((_, index) => `"s${index}"`).join(" ") }}
-      >
-        {sections.map((section, sectionIndex) => (
-          <fieldset
-            key={section.name}
-            className="flex min-w-0 flex-col gap-2 overflow-x-auto"
-            style={{ gridArea: `s${sectionIndex}` }}
-          >
-            <legend className="font-medium">Section {section.name}</legend>
-            <div
-              className="grid w-max gap-1"
-              style={{ gridTemplateColumns: `auto repeat(${section.maxNumber}, 2rem)` }}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p role="status" className="text-muted-foreground text-sm">
+          {selectedSeatIds.length} of {MAX_SELECTED_SEATS} seats selected.
+          {limitReached && ` You can select up to ${MAX_SELECTED_SEATS} seats.`}
+        </p>
+        <SeatLegend />
+      </div>
+      <div className="flex flex-col items-center gap-6 rounded-xl border bg-muted/40 p-4 sm:p-6">
+        <div
+          aria-hidden="true"
+          className="w-full max-w-md rounded-b-[2rem] bg-primary/85 py-2 text-center font-semibold text-primary-foreground text-xs uppercase tracking-[0.3em]"
+        >
+          Stage
+        </div>
+        <div className="flex w-full flex-wrap items-start justify-center gap-6">
+          {sections.map((section) => (
+            <fieldset
+              key={section.name}
+              className="flex min-w-0 max-w-full flex-col gap-1.5 overflow-x-auto rounded-xl border bg-card px-4 pt-1 pb-4 text-card-foreground shadow-sm"
             >
-              {section.rows.map((row, rowIndex) => [
-                <span
-                  key={`label-${row[0]?.row}`}
-                  aria-hidden="true"
-                  className="self-center pr-2 text-muted-foreground text-xs"
-                  style={{ gridRow: rowIndex + 1, gridColumn: 1 }}
-                >
-                  {row[0]?.row}
-                </span>,
-                ...row.map((seat, seatIndex) => {
-                  const selected = selectedSeatIds.includes(seat.id);
-                  return (
-                    <button
-                      key={seat.id}
-                      ref={(element) => {
-                        if (element === null) {
-                          buttons.current.delete(seat.id);
-                        } else {
-                          buttons.current.set(seat.id, element);
-                        }
-                      }}
-                      type="button"
-                      aria-label={seatLabel(seat)}
-                      aria-pressed={selected}
-                      aria-disabled={seat.status !== "AVAILABLE" && !selected}
-                      className={seatClassName(seat.status, selected)}
-                      style={{ gridRow: rowIndex + 1, gridColumn: seat.number + 1 }}
-                      onClick={() => toggleSeat(seat)}
-                      onKeyDown={(event) => moveFocus(event, section, rowIndex, seatIndex)}
+              <legend className="px-2 font-medium">Section {section.name}</legend>
+              {section.rows.map((row, rowIndex) => {
+                const rowName = row[0]?.row ?? "";
+                return (
+                  <fieldset
+                    key={rowName}
+                    aria-label={`Row ${rowName}`}
+                    className="flex items-center gap-2"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="w-5 shrink-0 text-right text-muted-foreground text-xs"
                     >
-                      {seat.number}
-                    </button>
-                  );
-                }),
-              ])}
-            </div>
-          </fieldset>
-        ))}
+                      {rowName}
+                    </span>
+                    <div
+                      className="grid w-max gap-1"
+                      style={{ gridTemplateColumns: `repeat(${section.maxNumber}, 2rem)` }}
+                    >
+                      {row.map((seat, seatIndex) => {
+                        const selected = selectedSeatIds.includes(seat.id);
+                        return (
+                          <button
+                            key={seat.id}
+                            ref={(element) => {
+                              if (element === null) {
+                                buttons.current.delete(seat.id);
+                              } else {
+                                buttons.current.set(seat.id, element);
+                              }
+                            }}
+                            type="button"
+                            aria-label={seatLabel(seat)}
+                            aria-pressed={selected}
+                            aria-disabled={seat.status !== "AVAILABLE" && !selected}
+                            data-status={STATUS_ATTRIBUTE[seat.status]}
+                            data-selected={selected}
+                            className="seat"
+                            style={{ gridColumn: seat.number }}
+                            onClick={() => toggleSeat(seat)}
+                            onKeyDown={(event) => moveFocus(event, section, rowIndex, seatIndex)}
+                          >
+                            {seat.number}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
+                );
+              })}
+            </fieldset>
+          ))}
+        </div>
       </div>
     </div>
   );

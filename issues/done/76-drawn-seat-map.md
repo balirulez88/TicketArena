@@ -16,7 +16,9 @@ Spec: docs/specs/new-look-and-local-stack.md
 
 **Shared:** docs/index.md
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-05 on devflow/run-202612051232 (run 202612051232)
 
 - [ ] Each section is drawn as a labelled group containing its rows of seats, and each seat shows its status visually and through a status attribute the transition styles key on
 - [ ] A hold and a release that arrive over the seat map stream change the affected seat on the drawn map (accessible name and status) without a reload, while the stream and polling behaviour stays as before

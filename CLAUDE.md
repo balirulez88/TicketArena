@@ -20,8 +20,8 @@ screenshot review), pushes the branch and opens a pull request; it never merges 
 Questions it answered itself are in `.devflow/questions.md`. Details:
 [`docs/workflow/`](docs/workflow/index.md).
 
-The previous harness (`ralph-loop.sh`, `scripts/ralph-*`, the Docker sandbox) is **frozen** at the
-`harness-v1` tag: do not extend or fix it, and do not run it.
+devflow is the only executor; the previous one left `main`
+([ADR 0028](docs/adr/0028-devflow-replaces-harness-v1.md)). Do not restore it.
 
 ## Quality gate (all must pass, zero warnings)
 
@@ -65,8 +65,8 @@ A devflow run reviews every ticket once; only `CRITICAL`/`HIGH` findings block, 
 
 ## Technical debt
 
-[`docs/technical-debt.md`](docs/technical-debt.md) is a **frozen record** of findings from the
-harness-v1 era. It is not part of any ticket and is not updated by runs. Read an entry only when it
+[`docs/technical-debt.md`](docs/technical-debt.md) is a **frozen record** of findings recorded
+before devflow. It is not part of any ticket and is not updated by runs. Read an entry only when it
 explains a problem in code you are changing. New follow-ups live in commit messages; a human
 decides which become tickets.
 
@@ -78,9 +78,9 @@ apps/worker       long-running worker: admission, outbox relay, payment and noti
 apps/e2e          Playwright end-to-end suite (verify:e2e)
 tooling/          verification scripts (verify:build) and their node:test tests
 packages/db       Prisma schema, migrations, client factory (Neon adapter)
-docs/             architecture memory (keep current via skills/update-docs.md)
+docs/             architecture memory (keep current via /devflow:update-docs)
 issues/           local ticket tracker (contract: issues/README.md); issues/done/ = completed
                   tickets, history only: read one only when the current ticket refers to it
 .devflow/         devflow config and the record of questions a run answered itself
-skills/           harness-v1 skills (frozen; devflow ships its own)
+skills/           vendored code-review skill (Standards and Spec review, used by reviewers)
 ```

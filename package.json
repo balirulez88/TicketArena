@@ -23,7 +23,6 @@
     "verify:build": "node tooling/build-profile.mjs",
     "verify:e2e": "pnpm --filter @ticketarena/e2e e2e",
     "db:generate": "turbo run db:generate",
-    "control-center": "pnpm --filter @ticketarena/control-center start",
     "infra:up": "docker compose up --detach --wait",
     "infra:down": "docker compose down",
     "infra:reset": "docker compose down --volumes"

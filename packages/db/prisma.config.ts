@@ -1,6 +1,6 @@
 import { defineConfig } from "prisma/config";
 
-// `prisma generate` must work without a database (CI, sandbox, fresh clones), so the URL
+// `prisma generate` must work without a database (CI, fresh clones), so the URL
 // is read leniently here. Only migrate/deploy commands actually connect.
 export default defineConfig({
   schema: "prisma/schema.prisma",

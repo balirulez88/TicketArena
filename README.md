@@ -71,8 +71,8 @@ The [devflow](docs/workflow/index.md) Claude Code plugin drives the work:
    review) and published as a pull request. A human reviews and merges; nothing is deployed
    from a run.
 
-The earlier Ralph harness (`ralph-loop.sh` and its Docker sandbox) is frozen at the `harness-v1`
-tag: [harness v1](docs/workflow/harness-v1.md). Details: [`docs/workflow/`](docs/workflow/index.md).
+The executor used before devflow left `main`
+([ADR 0028](docs/adr/0028-devflow-replaces-harness-v1.md)). Details: [`docs/workflow/`](docs/workflow/index.md).
 
 ## Repository layout
 
@@ -84,9 +84,9 @@ packages/db/     Prisma schema, migrations and client factory
 docs/            hierarchical architecture docs (system map → areas → ADRs)
 issues/          local ticket tracker consumed by devflow
 tooling/         verification scripts (clean build profile)
-skills/          harness-v1 agent workflow skills (frozen)
+skills/          vendored code-review skill (Standards and Spec review)
 ```
 
 ## License
 
-MIT. Vendored skills in `skills/` are © Matt Pocock, MIT ([`skills/UPSTREAM-LICENSE`](skills/UPSTREAM-LICENSE)).
+MIT. The vendored skill in `skills/` is © Matt Pocock, MIT ([`skills/UPSTREAM-LICENSE`](skills/UPSTREAM-LICENSE)).

@@ -3,8 +3,9 @@
 [← Workflow](index.md)
 
 The Ralph harness drove TicketArena before devflow: `ralph-loop.sh`, the `scripts/ralph-*`
-helpers, the Docker sandbox and the opt-in lead driver. It is **frozen** at the `harness-v1` tag:
-nothing extends or fixes it, it is not run, and CI no longer runs its self-tests. This page keeps
+helpers, the Docker sandbox and the opt-in lead driver. **Its code left `main`**
+([ADR 0028](../adr/0028-devflow-replaces-harness-v1.md)) and is kept at the `harness-v1` tag; links
+below to removed files point there or no longer resolve on `main`. This page keeps
 its description as it was, as the record the ADRs and the frozen
 [technical-debt register](../technical-debt.md) refer to. Current work follows the
 [workflow](index.md).
@@ -450,7 +451,7 @@ without `--ticket`, exit 2 before a container exists (`scripts/ralph-driver.sh`)
 ## Control Center (read-only dashboard)
 
 `pnpm control-center` serves a local, read-only view of the artifacts below and of the tickets and
-debt gate on `main`: [`apps/control-center`](../../apps/control-center/README.md). It writes
+debt gate on `main`: [`apps/control-center`](https://github.com/balirulez88/TicketArena/blob/harness-v1/apps/control-center/README.md). It writes
 nothing and runs only Git read commands, so it is safe beside a live run. A run counts as live only
 while `run.json` says `active` and its files are recent; process liveness is not checked.
 

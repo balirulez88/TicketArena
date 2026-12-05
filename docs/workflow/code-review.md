@@ -65,7 +65,7 @@ Vitest. Biome and `tsc` already enforce formatting, lint rules and types: do not
 
 ## Technical debt
 
-[`docs/technical-debt.md`](../technical-debt.md) is a frozen record from the harness-v1 era. A
+[`docs/technical-debt.md`](../technical-debt.md) is a frozen record from before devflow. A
 change is not required to resolve its entries, and an existing entry is never a finding against a
 ticket that did not cause it. Only a change that makes a recorded problem worse is rated, by its
 real impact.

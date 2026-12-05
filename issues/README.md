@@ -1,10 +1,10 @@
 # Issues (local tracker)
 
-One file per ticket, written by `/to-tickets` and consumed by `ralph-loop.sh`.
+One file per ticket, written by `/devflow:to-tickets` and run by `/devflow:run`.
 
 ## File contract
 
-The harness parses these files, so the format is strict:
+devflow parses these files, so the format is strict:
 
 - **Name:** `NN-kebab-slug.md`. `NN` is a global, zero-padded, two-digit number in dependency
   order (blockers first). Continue from the highest existing number in `issues/` **and**
@@ -13,30 +13,36 @@ The harness parses these files, so the format is strict:
 - **Blockers:** exactly one line `**Blocked by:** None (can start immediately)` or
   `**Blocked by:** 03, 04` (two-digit numbers; titles may follow in parentheses).
 - **Status:** exactly one line `**Status:** <value>`.
+- **Ownership (optional):** one `**Owns:**` and one `**Shared:**` line, each a comma-separated list
+  of paths or globs, or `None`. A ticket missing either line, or with no `Owns` paths, runs alone.
+  - `Owns`: the paths the ticket's implementer may write in its own worktree while another ticket
+    runs. A change outside them is refused when the ticket is integrated.
+  - `Shared`: files several tickets touch (indexes such as `docs/index.md`). The parallel implementer
+    leaves them alone; they are updated in the run's worktree after the ticket is integrated, one
+    ticket at a time.
+  - Two tickets may run at the same time when neither blocks the other, neither's `Owns` overlaps
+    the other's `Owns` or `Shared`, and the reverse. Two `Shared` lists may overlap.
 
-| Status            | Meaning                                                                                                               |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `ready-for-agent` | Approved; the harness may pick it up once its blockers are `done`                                                     |
-| `in-progress`     | Claimed by a running harness                                                                                          |
-| `done`            | Merged as a green slice; archived in `issues/done/`                                                                   |
-| `blocked`         | The harness rejected it; needs a human (see the local `refs/ralph/rejected/*` ref: never pushed by default, ADR 0021) |
-| `ready-for-human` | Approved, but a human implements it (harness and trust-boundary work); Ralph never selects it                         |
-| `obsolete`        | Closed without being built; archived in `issues/done/` with a `**Closed:**` line giving the reason                    |
+| Status            | Meaning                                                                                            |
+| ----------------- | -------------------------------------------------------------------------------------------------- |
+| `ready-for-agent` | Approved; a run may start it once its blockers are `done`                                          |
+| `in-progress`     | Being implemented by a run                                                                         |
+| `done`            | Finished in a run and archived in `issues/done/`                                                   |
+| `blocked`         | A run could not finish it; needs a human                                                           |
+| `ready-for-human` | Approved, but a human implements it; a run never selects it                                        |
+| `deferred`        | Outside the current scope: never selected, and tickets blocked by it wait                          |
+| `obsolete`        | Closed without being built; archived in `issues/done/` with a `**Closed:**` line giving the reason |
 
 ## Lifecycle
 
-`issues/` is the active queue: the harness picks tickets only from here. When a slice passes
-review and the final gate, the harness marks its ticket `done`, adds
-`**Completed:** <date> by slice/<NN>-<slug> (run <run-id>)` and moves it to `issues/done/`, all
-in the slice's own commit. Archived tickets are never picked again. They still satisfy
-`**Blocked by:**` references and remain the audit record, so never delete them. Rejected and
-interrupted tickets stay here. A ticket paused by a provider failure (usage limit, outage) also
-stays here as `ready-for-agent`: its work is parked on `ralph/paused/<NN>-<slug>` and the next
-run resumes it.
+`issues/` is the active queue: a run picks tickets only from here. When a ticket passes its gate
+and both reviews, the run marks it `done`, adds
+`**Completed:** <date> on devflow/run-<id> (run <id>)` and moves it to `issues/done/`, in the
+ticket's own commit on the run branch. Archived tickets are never picked again. They still satisfy
+`**Blocked by:**` references and remain the audit record, so never delete them. Blocked tickets
+stay here.
 
-Size a ticket for one fresh agent session per phase: the harness never compacts or carries
-conversation between sessions. A ticket whose agents keep running out of context is rejected
-with that diagnosis; split it into smaller tickets.
+Size a ticket for one agent session: a ticket that does not fit is split, not stretched.
 
 ## Template
 
@@ -53,7 +59,7 @@ with that diagnosis; split it into smaller tickets.
 - [ ] Acceptance criterion 2
 ```
 
-Every acceptance criterion (`- [ ]`) must be verifiable by a named test: the host review treats a
-criterion without one as `unverifiable`, which blocks the merge. A documentation requirement is
+Every acceptance criterion (`- [ ]`) must be verifiable by a named test: the reviewers treat a
+criterion without one as not met, which blocks the ticket. A documentation requirement is
 not a criterion. Write it as a `**Documentation deliverable (reviewed, not test-verified):**`
 paragraph and put the behaviour it describes in a criterion that a test asserts.

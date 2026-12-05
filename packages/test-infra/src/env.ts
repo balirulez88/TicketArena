@@ -62,7 +62,7 @@ const LOCAL_ENV_FILE = fileURLToPath(new URL("../../../.env.test", import.meta.u
 
 /**
  * The test boundary: the only place test code reads the process environment. A repo-root
- * `.env.test` is loaded for local runs; variables already set (CI, sandbox) take precedence.
+ * `.env.test` is loaded for local runs; variables already set (CI) take precedence.
  */
 export function loadTestEnv(): TestEnv {
   if (existsSync(LOCAL_ENV_FILE)) {

@@ -185,8 +185,7 @@ for NATS, the host in the worker's `NATS_URL`) and the commands below.
    `fly secrets set --app ticketarena-worker --stage DATABASE_URL=<direct> REDIS_URL=<rediss url> NATS_TOKEN=<the same token>`,
    then from the repository root
    `fly deploy . --config infra/fly/worker/fly.toml --dockerfile infra/fly/worker/Dockerfile --ignorefile infra/fly/worker/Dockerfile.dockerignore --ha=false`.
-   `--ignorefile` matters: the root `.dockerignore` belongs to the frozen harness sandbox and
-   excludes the source. Check: `fly checks list --app ticketarena-worker` shows `health` passing
+   `--ignorefile` matters: the root `.dockerignore` denies everything. Check: `fly checks list --app ticketarena-worker` shows `health` passing
    and `fly logs --app ticketarena-worker` shows `worker listening`. Make sure exactly one machine
    runs (`fly scale count 1 --app ticketarena-worker`).
 6. **Vercel.** Import the GitHub repository as a project with **Root Directory `apps/web`**

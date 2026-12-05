@@ -2,8 +2,9 @@
 
 [← System map](../index.md)
 
-Pages here: [code review focus](code-review.md) (what every reviewer checks) and the frozen
-[harness v1](harness-v1.md) (the Ralph loop and its sandbox, kept as a record).
+Pages here: [code review focus](code-review.md) (what every reviewer checks), and the
+[record of the executor used before devflow](harness-v1.md), which left `main` with
+[ADR 0028](../adr/0028-devflow-replaces-harness-v1.md).
 
 ## Pipeline
 
@@ -41,7 +42,7 @@ warnings. It is the devflow gate (`pnpm infra:up` first) and the CI job **Qualit
 
 - **Biome** (`biome ci --error-on-warnings`): lint, formatting, import order. A warning is a
   failure. Fix with `pnpm run format`; never by loosening `biome.json` or `biome-ignore`.
-  Excluded: vendored `skills/` (kept verbatim to upstream), generated code, `pnpm-lock.yaml`.
+  Excluded: the vendored `skills/code-review` (kept verbatim to upstream), generated code, `pnpm-lock.yaml`.
   The one disabled rule, `useLiteralKeys`, contradicts TypeScript's
   `noPropertyAccessFromIndexSignature`, which deliberately forces `process.env["X"]` so that
   unvalidated env access stands out.
@@ -57,15 +58,13 @@ warnings. It is the devflow gate (`pnpm infra:up` first) and the CI job **Qualit
   Turbo runs the packages' tests one package at a time (`turbo run test --concurrency=1`); Vitest
   still runs each package's files in parallel. Measured on an 8-core Windows workstation
   (2026-11-30, `--force`): every run with 2, 4 or 10 packages at once failed on an integration
-  timeout (messaging, worker, control-center, contracts; 6 of 6 runs), while one package at a
+  timeout (messaging, worker, contracts and a dashboard package removed since; 6 of 6 runs), while one package at a
   time passed. The timeouts are load, not defects: each failing package passes alone. An
   unattended run must not read a load timeout as a broken ticket, so the gate pays the minutes.
   The tests themselves are unchanged: real services, no retries.
 - **Tooling tests** (`test:tooling`): `node:test` for the scripts in `tooling/`.
 
-`pnpm run check` is a short name for `verify:gate`. The frozen harness's self-tests
-(`test:harness`, `check:debt`) no longer have a script on `main`; they live at the `harness-v1` tag
-([harness v1](harness-v1.md#harness-self-tests), [ADR 0028](../adr/0028-devflow-replaces-harness-v1.md)).
+`pnpm run check` is a short name for `verify:gate`.
 
 ## Build and E2E
 
@@ -189,11 +188,10 @@ Both jobs must pass, so a failing E2E also holds the deploy.
 
 A devflow run reviews each ticket with its read-only spec and security reviewers, which read
 [code-review.md](code-review.md). The pull request then gets a final review independent of the
-implementing agent. The Ralph-era review gate is described in
-[harness v1](harness-v1.md#independent-review).
+implementing agent.
 
 ## Technical debt register
 
-[`docs/technical-debt.md`](../technical-debt.md) is a frozen record from the harness-v1 era: runs
-do not update it and CI checks it stays byte-for-byte unchanged. How Ralph maintained it:
-[harness v1](harness-v1.md#technical-debt-register).
+[`docs/technical-debt.md`](../technical-debt.md) is a frozen record from before devflow: runs
+do not update it and CI checks it stays byte-for-byte unchanged. How it was maintained:
+[the earlier record](harness-v1.md#technical-debt-register).

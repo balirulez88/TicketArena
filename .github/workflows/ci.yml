@@ -1,7 +1,5 @@
 # The product quality gate on real infrastructure: Biome, tsc, unit and integration tests, the
-# same checks as the devflow gate in .devflow/config.json. The frozen harness-v1 self-tests
-# (`test:harness`, the Docker sandbox suite) no longer run here: nothing changes that code, and
-# their flaky scenarios only blocked unrelated pull requests. The `harness-v1` tag keeps them.
+# same checks as the devflow gate in .devflow/config.json.
 # Services come from docker-compose.yml, the same definition developers use locally, so CI
 # cannot drift from it. (GitHub `services:` cannot pass NATS its JetStream config.)
 name: CI
@@ -52,8 +50,8 @@ jobs:
         run: pnpm run verify:gate
 
       # ADR 0024: the debt register is frozen, so it must equal the register this push or pull
-      # request started from, byte for byte. The frozen ralph-debt audit is no longer run: its
-      # live ticket links cannot hold for a record nobody updates. A new branch's first push has
+      # request started from, byte for byte. Its old audit script is gone: the
+      # register's live ticket links cannot hold for a record nobody updates. A new branch's first push has
       # no "before" to compare.
       - name: Debt register unchanged
         env:

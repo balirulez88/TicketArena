@@ -56,7 +56,9 @@ below shows what is built.
 - `apps/web`: Next.js App Router with an end-to-end tRPC tracer (`health.check`), validated
   server env (`parseServerEnv`), shadcn/ui tokens on Tailwind v4. The database client is built on
   a procedure's first `ctx.db()` call, so requests that do not use it never need `DATABASE_URL`.
-- Web UI: `/events` and `/events/[eventId]` (venue, on-sale status, prices per section, seat map
+- Web UI: one shared header and footer around every page, a light/dark/system theme switch
+  (`next-themes`), a home page `/` with up to three featured events, and event cards shared by the
+  home page and `/events`. `/events` and `/events/[eventId]` (venue, on-sale status, prices per section, seat map
   of native buttons with accessible names; up to 6 seats selectable in a Zustand store, server
   data via TanStack Query). The event page is also the queue room (join, position and ETA,
   `queue.status` polled every 3 s) and, once admitted, holds the selection with a countdown to

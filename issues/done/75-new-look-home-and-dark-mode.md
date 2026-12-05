@@ -19,7 +19,9 @@ Spec: docs/specs/new-look-and-local-stack.md
 
 **Shared:** docs/index.md
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-05 on devflow/run-202612051232 (run 202612051232)
 
 - [ ] The home page shows at most three featured events as event cards, events on sale before upcoming ones, each linking to its event page, plus a link to all events; with no events it says so
 - [ ] The events list renders every event as the same event card with name, venue, date and on-sale status

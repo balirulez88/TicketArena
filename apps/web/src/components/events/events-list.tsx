@@ -1,10 +1,8 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import Link from "next/link";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useTRPC } from "@/trpc/react";
-import { OnSaleStatus } from "./on-sale-status";
+import { EventCard } from "./event-card";
 
 export function EventsList() {
   const trpc = useTRPC();
@@ -24,22 +22,10 @@ export function EventsList() {
     return <p className="text-muted-foreground">No events yet.</p>;
   }
   return (
-    <ul className="grid gap-4 sm:grid-cols-2">
+    <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {events.data.map((event) => (
         <li key={event.id}>
-          <Card className="h-full">
-            <CardHeader>
-              <CardTitle>
-                <Link href={`/events/${event.id}`} className="hover:underline">
-                  {event.name}
-                </Link>
-              </CardTitle>
-              <CardDescription>{event.venueName}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <OnSaleStatus onSaleAt={event.onSaleAt} />
-            </CardContent>
-          </Card>
+          <EventCard event={event} />
         </li>
       ))}
     </ul>

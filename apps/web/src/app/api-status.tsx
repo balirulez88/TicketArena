@@ -9,10 +9,10 @@ export function ApiStatus() {
   const health = useQuery(trpc.health.check.queryOptions());
 
   if (health.isPending) {
-    return <p className="text-muted-foreground">Checking API…</p>;
+    return <p className="text-muted-foreground text-sm">Checking API…</p>;
   }
   if (health.isError) {
-    return <p className="text-destructive">API unreachable</p>;
+    return <p className="text-destructive text-sm">API unreachable</p>;
   }
-  return <p className="text-muted-foreground">API status: {health.data.status}</p>;
+  return <p className="text-muted-foreground text-sm">API status: {health.data.status}</p>;
 }

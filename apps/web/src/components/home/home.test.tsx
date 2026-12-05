@@ -26,15 +26,20 @@ function event(name: string, onSaleAt: string) {
   };
 }
 
-/** Answers `events.list` the way the API route does; the network is the faked boundary. */
-function renderWithEvents(events: readonly ReturnType<typeof event>[]) {
+type ListedEvent = ReturnType<typeof event>;
+
+/**
+ * Answers `events.list` the way the API route does, with whatever `answer` gives at request time;
+ * the network is the faked boundary. Returns the query client so a test can refetch.
+ */
+function renderWithApi(answer: () => Promise<readonly ListedEvent[]>): QueryClient {
   const fakeApi = async (input: RequestInfo | URL): Promise<Response> => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.pathname !== "/api/trpc/events.list") {
       return Response.json({ error: superjson.serialize({ message: "unknown" }) }, { status: 404 });
     }
     listCalls += 1;
-    return Response.json({ result: { data: superjson.serialize(events) } });
+    return Response.json({ result: { data: superjson.serialize(await answer()) } });
   };
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const trpcClient = createTRPCClient<AppRouter>({
@@ -47,7 +52,29 @@ function renderWithEvents(events: readonly ReturnType<typeof event>[]) {
       </TRPCProvider>
     </QueryClientProvider>,
   );
+  return queryClient;
+}
+
+function renderWithEvents(events: readonly ListedEvent[]) {
+  renderWithApi(async () => events);
   return events;
+}
+
+/** Timers are faked too, but still advance with real time so the queries can settle. */
+function fakeTimersFromNow() {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+  vi.setSystemTime(NOW);
+}
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function onSaleNow(name: string): Promise<boolean> {
+  const card = await screen.findByRole("article", { name });
+  return card.textContent?.includes("On sale now") ?? false;
 }
 
 beforeEach(() => {
@@ -104,9 +131,7 @@ describe("FeaturedEvents", () => {
   });
 
   test("a page left open moves a sale that just opened to the front, from the same data", async () => {
-    // Timers are faked too, but still advance with real time so the queries can settle.
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
-    vi.setSystemTime(NOW);
+    fakeTimersFromNow();
     renderWithEvents([
       event("Old Classic", "2027-01-01T10:00:00.000Z"),
       event("Arena Night", "2027-02-01T10:00:00.000Z"),
@@ -115,15 +140,60 @@ describe("FeaturedEvents", () => {
     ]);
     expect(await featuredNames()).toEqual(["Spring Fair", "Arena Night", "Old Classic"]);
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60_000);
-    });
+    await advance(60_000);
 
     expect(await featuredNames()).toEqual(["Fresh Drop", "Spring Fair", "Arena Night"]);
-    expect(screen.getByRole("article", { name: "Fresh Drop" }).textContent).toContain(
-      "On sale now",
-    );
+    expect(await onSaleNow("Fresh Drop")).toBe(true);
     expect(listCalls).toBe(1);
+  });
+
+  test("a slow first answer is judged on the clock when it arrives", async () => {
+    fakeTimersFromNow();
+    const events = [
+      event("Old Classic", "2027-01-01T10:00:00.000Z"),
+      event("Arena Night", "2027-02-01T10:00:00.000Z"),
+      event("Spring Fair", "2027-02-15T10:00:00.000Z"),
+      event("Fresh Drop", "2027-03-01T12:01:00.000Z"),
+    ];
+    renderWithApi(() => new Promise((resolve) => setTimeout(() => resolve(events), 90_000)));
+
+    await advance(90_000);
+
+    expect(await featuredNames()).toEqual(["Fresh Drop", "Spring Fair", "Arena Night"]);
+    expect(await onSaleNow("Fresh Drop")).toBe(true);
+  });
+
+  test("a changed answer refetched before or after a sale opens keeps the sale on time", async () => {
+    fakeTimersFromNow();
+    const old = [
+      event("Old Classic", "2027-01-01T10:00:00.000Z"),
+      event("Arena Night", "2027-02-01T10:00:00.000Z"),
+      event("Spring Fair", "2027-02-15T10:00:00.000Z"),
+    ];
+    const freshDrop = event("Fresh Drop", "2027-03-01T12:01:00.000Z");
+    const encore = event("Encore", "2027-03-01T12:02:00.000Z");
+    const surprise = event("Surprise Show", "2027-03-01T12:01:15.000Z");
+    let listed: readonly ListedEvent[] = [...old, freshDrop];
+    const queryClient = renderWithApi(async () => listed);
+    expect(await featuredNames()).toEqual(["Spring Fair", "Arena Night", "Old Classic"]);
+
+    // 12:00:50, before Fresh Drop opens: the list changes.
+    await advance(50_000);
+    listed = [...old, freshDrop, encore];
+    await act(() => queryClient.refetchQueries());
+    await advance(10_000);
+    expect(await featuredNames()).toEqual(["Fresh Drop", "Spring Fair", "Arena Night"]);
+
+    // 12:01:30, after Surprise Show opened: it arrives already on sale.
+    await advance(30_000);
+    listed = [...old, freshDrop, surprise, encore];
+    await act(() => queryClient.refetchQueries());
+    expect(await featuredNames()).toEqual(["Surprise Show", "Fresh Drop", "Spring Fair"]);
+    expect(await onSaleNow("Surprise Show")).toBe(true);
+
+    await advance(30_000);
+    expect(await featuredNames()).toEqual(["Encore", "Surprise Show", "Fresh Drop"]);
+    expect(listCalls).toBe(3);
   });
 
   test("links to all events", async () => {

@@ -3,7 +3,7 @@
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useReducer } from "react";
 import { EventCard, type EventSummary } from "@/components/events/event-card";
 import { buttonVariants } from "@/components/ui/button";
 import { useTRPC } from "@/trpc/react";
@@ -29,23 +29,34 @@ function pickFeatured(events: readonly EventSummary[], now: number): EventSummar
 }
 
 /**
- * The visitor's clock, moved forward when the next listed sale opens, so a page left open re-picks
- * the featured events and their on-sale status from the same data, without a refetch.
+ * Re-renders when the next listed sale opens, so a page left open re-picks the featured events and
+ * their on-sale status from the same data, without a refetch. Every delay is counted from a fresh
+ * clock, so late or refetched data is never judged against the time an earlier answer arrived.
  */
-function useClockAtNextSale(events: readonly EventSummary[] | undefined): number {
-  const [now, setNow] = useState(() => Date.now());
+function useRenderAtNextSale(events: readonly EventSummary[] | undefined): void {
+  const [, wake] = useReducer((count: number) => count + 1, 0);
   useEffect(() => {
-    const next = events
-      ?.map((event) => event.onSaleAt.getTime())
-      .filter((at) => at > now)
-      .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
-    if (next === undefined || next === Number.POSITIVE_INFINITY) {
-      return;
-    }
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(next - now, MAX_TIMER_MS));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const now = Date.now();
+      const next = events
+        ?.map((event) => event.onSaleAt.getTime())
+        .filter((at) => at > now)
+        .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
+      if (next === undefined || next === Number.POSITIVE_INFINITY) {
+        return;
+      }
+      timer = setTimeout(
+        () => {
+          wake();
+          schedule();
+        },
+        Math.min(next - now, MAX_TIMER_MS),
+      );
+    };
+    schedule();
     return () => clearTimeout(timer);
-  }, [events, now]);
-  return now;
+  }, [events]);
 }
 
 export function FeaturedEvents() {
@@ -69,7 +80,7 @@ export function FeaturedEvents() {
 }
 
 function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary[], unknown> }) {
-  const now = useClockAtNextSale(events.data);
+  useRenderAtNextSale(events.data);
   if (events.isPending) {
     return <p className="text-muted-foreground">Loading events…</p>;
   }
@@ -80,7 +91,7 @@ function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary
       </p>
     );
   }
-  const featured = pickFeatured(events.data, now);
+  const featured = pickFeatured(events.data, Date.now());
   if (featured.length === 0) {
     return <p className="text-muted-foreground">No events yet.</p>;
   }

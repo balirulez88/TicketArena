@@ -23,7 +23,7 @@ export function SiteShell({ children }: { readonly children: ReactNode }) {
 
 function SiteHeader() {
   return (
-    <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur supports-[backdrop-filter]:bg-background/60">
+    <header className="border-b bg-background">
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4">
         <Link
           href="/"

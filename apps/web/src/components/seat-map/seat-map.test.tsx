@@ -241,7 +241,7 @@ describe("SeatMap drawing", () => {
     expect(available.getAttribute("data-selected")).toBe("true");
   });
 
-  test("a legend explains available, selected and taken seats", () => {
+  test("a legend explains available, selected, held and sold seats", () => {
     renderSeatMap([seat({ row: "A", number: 1 })]);
 
     const legend = screen.getByRole("list", { name: "Seat legend" });
@@ -249,7 +249,33 @@ describe("SeatMap drawing", () => {
       within(legend)
         .getAllByRole("listitem")
         .map((item) => item.textContent),
-    ).toEqual(["Available", "Selected", "Taken"]);
+    ).toEqual(["Available", "Selected", "Held", "Sold"]);
+  });
+
+  test("a sold seat is drawn differently from a held one, matching its legend entry", () => {
+    renderSeatMap([
+      seat({ row: "A", number: 1, status: "HELD" }),
+      seat({ row: "A", number: 2, status: "IN_CHECKOUT" }),
+      seat({ row: "A", number: 3, status: "SOLD" }),
+    ]);
+
+    const legend = screen.getByRole("list", { name: "Seat legend" });
+    const swatchStatus = (label: string) =>
+      within(legend)
+        .getAllByRole("listitem")
+        .find((item) => item.textContent === label)
+        ?.querySelector(".seat")
+        ?.getAttribute("data-status");
+    expect(swatchStatus("Held")).toBe("held");
+    expect(swatchStatus("Sold")).toBe("sold");
+
+    const held = seatButton("Section Floor, row A, seat 1, €45.00, held");
+    const inCheckout = seatButton("Section Floor, row A, seat 2, €45.00, in checkout");
+    const sold = seatButton("Section Floor, row A, seat 3, €45.00, sold");
+    expect(held.getAttribute("data-status")).toBe(swatchStatus("Held"));
+    expect(inCheckout.getAttribute("data-status")).toBe("in-checkout");
+    expect(sold.getAttribute("data-status")).toBe(swatchStatus("Sold"));
+    expect(sold.getAttribute("data-status")).not.toBe(held.getAttribute("data-status"));
   });
 
   test("a seat that becomes taken changes its status in place, keeping focus", () => {

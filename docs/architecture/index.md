@@ -258,7 +258,7 @@ query). The event page of an admitted buyer is its client ([Live seat map](#web-
 Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client components).
 
 - **Layout and theme:** the root layout renders `SiteShell` (`components/site/site-shell.tsx`)
-  once around every page: a header (the TicketArena brand linking to `/`, an "Events" link and the
+  once around every page: a plain header that scrolls with the page (the TicketArena brand linking to `/`, an "Events" link and the
   theme switch) and a footer; pages render only their own `<main>`. Dark mode is `next-themes`
   with the `class` strategy (`components/theme/`): `dark` on `<html>` switches the `.dark` tokens
   in `globals.css`. The theme switch is a "Theme" group of three toggle buttons (light, dark,
@@ -378,12 +378,15 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   visible. Each button's `aria-label` is "Section, row, seat, price, status" and `aria-pressed`
   reflects selection. Each seat carries `data-status` (`available`, `held`, `in-checkout`, `sold`)
   and `data-selected`; the `.seat` rules in `app/globals.css` key colour, opacity and a slight
-  shrink of taken seats on them, with a 250 ms CSS transition that is off under
+  shrink of taken seats on them (held and in-checkout share a muted fill; sold is a dark fill
+  crossed by a diagonal stroke, so it never reads as a hold; a selected seat keeps its look on
+  hover), with a 250 ms CSS transition that is off under
   `prefers-reduced-motion`. A seat keeps its element when the seat map stream changes its status,
   so the change animates and focus stays put. Held, in-checkout and sold seats stay focusable with
   `aria-disabled`. Tab, Enter and Space work as for any button; arrow keys move focus to the
   neighbouring seat in the section. A `role="status"` line announces "n of 6 seats selected" and
-  the limit, next to a legend list ("Seat legend": available, selected, taken).
+  the limit, next to a legend list ("Seat legend": available, selected, held, sold; "held" covers
+  in-checkout) whose swatches are static (`.seat-swatch`: no pointer, hover or transition).
 - **Seat selection** (`components/seat-map/seat-selection.tsx`): a Zustand store created per
   `SeatSelectionProvider` (keyed by event, so it never leaks across events or server requests);
   `toggleSeat` adds only `AVAILABLE` seats, at most `MAX_SELECTED_SEATS` (6), and always allows

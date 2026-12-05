@@ -33,6 +33,8 @@ describe("SiteShell", () => {
       "/events",
     );
     expect(within(header).getByRole("group", { name: "Theme" })).toBeTruthy();
+    // A sticky header is drawn mid-page over the content in full-page captures.
+    expect(header.classList.contains("sticky")).toBe(false);
 
     expect(screen.getByRole("main").textContent).toBe("Page content");
 

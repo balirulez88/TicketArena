@@ -93,10 +93,12 @@ const STATUS_ATTRIBUTE: Record<SeatStatus, string> = {
   SOLD: "sold",
 };
 
+/** "Held" also stands for in-checkout seats: both are drawn alike, only sold seats look final. */
 const LEGEND = [
   { label: "Available", status: "available", selected: false },
   { label: "Selected", status: "available", selected: true },
-  { label: "Taken", status: "held", selected: false },
+  { label: "Held", status: "held", selected: false },
+  { label: "Sold", status: "sold", selected: false },
 ] as const;
 
 function SeatLegend() {
@@ -109,7 +111,7 @@ function SeatLegend() {
         <li key={entry.label} className="flex items-center gap-2">
           <span
             aria-hidden="true"
-            className="seat size-4"
+            className="seat seat-swatch size-4"
             data-status={entry.status}
             data-selected={entry.selected}
           />

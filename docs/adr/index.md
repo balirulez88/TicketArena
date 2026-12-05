@@ -20,17 +20,18 @@ number sequentially, and never rewrite an accepted decision; supersede it with a
 | [0011](0011-delivery-retry-dlq-recovery.md)                     | Delivery guarantees, retries, DLQ and consumer recovery         | Accepted                                  |
 | [0012](0012-identity-service-seam.md)                           | Anonymous sessions behind an `IdentityService` seam             | Accepted                                  |
 | [0013](0013-deployment-topology.md)                             | Deployment topology and CI                                      | Accepted; Redis line amended by 0025      |
-| [0014](0014-sandbox-trust-boundary.md)                          | Sandbox trust boundary: bundles in, validated bundles out       | Accepted                                  |
-| [0015](0015-review-and-verification-isolation.md)               | Isolated host reviews and hardened, staged verification         | Accepted                                  |
-| [0016](0016-risk-based-debt-gate.md)                            | Risk-based technical debt gate                                  | Superseded in part by 0024                |
-| [0017](0017-opt-in-lead-driver.md)                              | Opt-in lead driver for ticket execution                         | Accepted                                  |
-| [0018](0018-host-side-replay-of-a-rejected-candidate.md)        | Host-side replay of a rejected candidate                        | Accepted                                  |
-| [0019](0019-readiness-checks-for-the-lead-driver.md)            | Readiness checks for the lead driver                            | Accepted                                  |
-| [0020](0020-global-fail-closed-debt-hold.md)                    | Global, fail-closed debt hold (amends 0016)                     | Superseded in part by 0024                |
-| [0021](0021-rejected-work-is-not-published-by-default.md)       | Rejected work is not published by default                       | Accepted                                  |
+| [0014](0014-sandbox-trust-boundary.md)                          | Sandbox trust boundary: bundles in, validated bundles out       | Superseded by 0028                        |
+| [0015](0015-review-and-verification-isolation.md)               | Isolated host reviews and hardened, staged verification         | Superseded by 0028                        |
+| [0016](0016-risk-based-debt-gate.md)                            | Risk-based technical debt gate                                  | Superseded by 0024 and 0028               |
+| [0017](0017-opt-in-lead-driver.md)                              | Opt-in lead driver for ticket execution                         | Superseded by 0028                        |
+| [0018](0018-host-side-replay-of-a-rejected-candidate.md)        | Host-side replay of a rejected candidate                        | Superseded by 0028                        |
+| [0019](0019-readiness-checks-for-the-lead-driver.md)            | Readiness checks for the lead driver                            | Superseded by 0028                        |
+| [0020](0020-global-fail-closed-debt-hold.md)                    | Global, fail-closed debt hold (amends 0016)                     | Superseded by 0024 and 0028               |
+| [0021](0021-rejected-work-is-not-published-by-default.md)       | Rejected work is not published by default                       | Superseded by 0028                        |
 | [0022](0022-terminal-failed-outbox-events.md)                   | Terminal FAILED outbox events release their aggregate           | Accepted (implemented by ticket 59)       |
-| [0023](0023-quarantine-replay-namespaces-and-recovery-holds.md) | Quarantine replay namespaces and recovery holds                 | Accepted                                  |
-| [0024](0024-frozen-debt-register-check.md)                      | Frozen debt register is checked for changes                     | Accepted                                  |
+| [0023](0023-quarantine-replay-namespaces-and-recovery-holds.md) | Quarantine replay namespaces and recovery holds                 | Superseded by 0028                        |
+| [0024](0024-frozen-debt-register-check.md)                      | Frozen debt register is checked for changes                     | Accepted; one line superseded by 0028     |
 | [0025](0025-node-redis-over-tls-for-the-queue.md)               | Queue and worker counters use node-redis over TLS (amends 0013) | Accepted                                  |
 | [0026](0026-strict-one-second-admission-window.md)              | Strict one-second admission window (supersedes 0008 in part)    | Accepted                                  |
 | [0027](0027-live-seat-map-over-server-sent-events.md)           | Live seat map over server-sent events                           | Accepted                                  |
+| [0028](0028-devflow-replaces-harness-v1.md)                     | devflow replaces harness v1, whose code leaves `main`           | Accepted                                  |

@@ -1,6 +1,6 @@
 # 0024: The frozen debt register is checked for changes, not audited for ticket links
 
-- **Status:** Accepted
+- **Status:** Accepted; the line keeping `scripts/ralph-debt.mjs` superseded by [0028](0028-devflow-replaces-harness-v1.md)
 - **Date:** 2026-11-22
 - **Supersedes:** [0016](0016-risk-based-debt-gate.md) and [0020](0020-global-fail-closed-debt-hold.md) in part: their blocking rules and the CI audit
 

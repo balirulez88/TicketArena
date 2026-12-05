@@ -1,6 +1,6 @@
 # 0017: Opt-in lead driver for ticket execution
 
-- **Status:** Accepted
+- **Status:** Superseded by [0028](0028-devflow-replaces-harness-v1.md) (harness v1 removed from `main`)
 - **Date:** 2026-11-06
 - **Extends:** [0014](0014-sandbox-trust-boundary.md), [0015](0015-review-and-verification-isolation.md), [0016](0016-risk-based-debt-gate.md)
 

@@ -34,8 +34,7 @@ pnpm run format        # auto-fix formatting + import order
 `verify:gate` is the devflow gate and the CI job "Quality gate". A run's final verification and
 the CI job "Build and E2E" also run `pnpm run verify:build` (a clean production build with no
 app settings or secrets) and `pnpm run verify:e2e` (Playwright on that build; needs Docker).
-`pnpm run check` additionally runs the frozen harness's self-tests (`test:harness`, `check:debt`);
-it is not part of a ticket.
+`pnpm run check` is a short name for `verify:gate`.
 
 Never weaken the gate: no `biome-ignore`, `@ts-ignore`, `@ts-expect-error`, `any`, non-null `!`,
 skipped tests, or edits that relax `biome.json` / `tsconfig.base.json`.

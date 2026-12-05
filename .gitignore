@@ -25,9 +25,6 @@ next-env.d.ts
 # test & coverage
 coverage/
 
-# Ralph harness run artifacts
-.ralph/
-
 # OS / editor
 .DS_Store
 Thumbs.db

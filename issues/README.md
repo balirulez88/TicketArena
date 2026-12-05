@@ -13,9 +13,15 @@ devflow parses these files, so the format is strict:
 - **Blockers:** exactly one line `**Blocked by:** None (can start immediately)` or
   `**Blocked by:** 03, 04` (two-digit numbers; titles may follow in parentheses).
 - **Status:** exactly one line `**Status:** <value>`.
-- **Ownership (optional):** one `**Owns:**` and one `**Shared:**` line listing the paths the ticket
-  writes, comma-separated, or `None`. Only tickets whose lines do not overlap may run at the same
-  time; a ticket without them runs alone.
+- **Ownership (optional):** one `**Owns:**` and one `**Shared:**` line, each a comma-separated list
+  of paths or globs, or `None`. A ticket missing either line, or with no `Owns` paths, runs alone.
+  - `Owns`: the paths the ticket's implementer may write in its own worktree while another ticket
+    runs. A change outside them is refused when the ticket is integrated.
+  - `Shared`: files several tickets touch (indexes such as `docs/index.md`). The parallel implementer
+    leaves them alone; they are updated in the run's worktree after the ticket is integrated, one
+    ticket at a time.
+  - Two tickets may run at the same time when neither blocks the other, neither's `Owns` overlaps
+    the other's `Owns` or `Shared`, and the reverse. Two `Shared` lists may overlap.
 
 | Status            | Meaning                                                                                            |
 | ----------------- | -------------------------------------------------------------------------------------------------- |

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -11,6 +11,7 @@ import { FeaturedEvents } from "./featured-events";
 const NOW = new Date("2027-03-01T12:00:00.000Z");
 
 let sequence = 0;
+let listCalls = 0;
 function event(name: string, onSaleAt: string) {
   sequence += 1;
   const at = new Date(onSaleAt);
@@ -32,6 +33,7 @@ function renderWithEvents(events: readonly ReturnType<typeof event>[]) {
     if (url.pathname !== "/api/trpc/events.list") {
       return Response.json({ error: superjson.serialize({ message: "unknown" }) }, { status: 404 });
     }
+    listCalls += 1;
     return Response.json({ result: { data: superjson.serialize(events) } });
   };
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -49,6 +51,7 @@ function renderWithEvents(events: readonly ReturnType<typeof event>[]) {
 }
 
 beforeEach(() => {
+  listCalls = 0;
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
 });
@@ -98,6 +101,29 @@ describe("FeaturedEvents", () => {
     expect(card.textContent).toContain("Arena Night Hall");
     expect(card.textContent).toContain("On sale now");
     expect(card.textContent).toContain("Feb 1, 2027");
+  });
+
+  test("a page left open moves a sale that just opened to the front, from the same data", async () => {
+    // Timers are faked too, but still advance with real time so the queries can settle.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    vi.setSystemTime(NOW);
+    renderWithEvents([
+      event("Old Classic", "2027-01-01T10:00:00.000Z"),
+      event("Arena Night", "2027-02-01T10:00:00.000Z"),
+      event("Spring Fair", "2027-02-15T10:00:00.000Z"),
+      event("Fresh Drop", "2027-03-01T12:01:00.000Z"),
+    ]);
+    expect(await featuredNames()).toEqual(["Spring Fair", "Arena Night", "Old Classic"]);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+
+    expect(await featuredNames()).toEqual(["Fresh Drop", "Spring Fair", "Arena Night"]);
+    expect(screen.getByRole("article", { name: "Fresh Drop" }).textContent).toContain(
+      "On sale now",
+    );
+    expect(listCalls).toBe(1);
   });
 
   test("links to all events", async () => {

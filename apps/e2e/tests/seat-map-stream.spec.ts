@@ -11,6 +11,19 @@ function seat(page: Page, status: string) {
   });
 }
 
+const SEAT_TRANSITION = "background-color, border-color, color, opacity, transform";
+
+/** Checks the transition the browser computed, so a lost CSS rule fails, not just the attribute. */
+async function expectSeatTransition(
+  page: Page,
+  status: string,
+  property: string,
+  duration: string,
+) {
+  await expect(seat(page, status)).toHaveCSS("transition-property", property);
+  await expect(seat(page, status)).toHaveCSS("transition-duration", duration);
+}
+
 async function openEventAndGetAdmitted(page: Page): Promise<void> {
   await page.goto("/events");
   await page.getByRole("link", { name: EVENT }).click();
@@ -67,6 +80,7 @@ test("a seat held in one browser shows as held in another over the live stream",
   await holder.page.getByRole("button", { name: "Hold 1 seat" }).click();
   await expect(holder.page.getByRole("heading", { name: "Your seats are held" })).toBeVisible();
   await expect(seat(watcher.page, "held")).toBeVisible();
+  await expectSeatTransition(watcher.page, "held", SEAT_TRANSITION, "0.25s");
 
   expect(forbidden, "seats.map requests or reloads of the second browser").toEqual([]);
   await capture(
@@ -94,4 +108,13 @@ test("a seat held in one browser shows as held in another over the live stream",
     "16-seat-map-dark",
     "second buyer, dark theme: the drawn seat map with Stalls B5 held over the live stream",
   );
+
+  // With reduced motion the release over the stream changes the seat at once; without it, it glides.
+  await watcher.page.emulateMedia({ reducedMotion: "reduce" });
+  await holder.page.getByRole("button", { name: "Release seats" }).click();
+  await expect(seat(watcher.page, "available")).toBeVisible();
+  await expectSeatTransition(watcher.page, "available", "none", "0s");
+  await watcher.page.emulateMedia({ reducedMotion: "no-preference" });
+  await expectSeatTransition(watcher.page, "available", SEAT_TRANSITION, "0.25s");
+  expect(forbidden, "seats.map requests or reloads of the second browser").toEqual([]);
 });

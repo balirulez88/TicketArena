@@ -3,11 +3,14 @@
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
 import Link from "next/link";
+import { useEffect, useState } from "react";
 import { EventCard, type EventSummary } from "@/components/events/event-card";
 import { buttonVariants } from "@/components/ui/button";
 import { useTRPC } from "@/trpc/react";
 
 const FEATURED_COUNT = 3;
+/** setTimeout fires at once for longer delays; a later sale is waited for in steps. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * The events worth a visitor's attention right now, chosen from `events.list` on the client so the
@@ -23,6 +26,26 @@ function pickFeatured(events: readonly EventSummary[], now: number): EventSummar
     .filter((event) => onSaleAt(event) > now)
     .sort((a, b) => onSaleAt(a) - onSaleAt(b));
   return [...onSale, ...upcoming].slice(0, FEATURED_COUNT);
+}
+
+/**
+ * The visitor's clock, moved forward when the next listed sale opens, so a page left open re-picks
+ * the featured events and their on-sale status from the same data, without a refetch.
+ */
+function useClockAtNextSale(events: readonly EventSummary[] | undefined): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const next = events
+      ?.map((event) => event.onSaleAt.getTime())
+      .filter((at) => at > now)
+      .reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY);
+    if (next === undefined || next === Number.POSITIVE_INFINITY) {
+      return;
+    }
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(next - now, MAX_TIMER_MS));
+    return () => clearTimeout(timer);
+  }, [events, now]);
+  return now;
 }
 
 export function FeaturedEvents() {
@@ -46,6 +69,7 @@ export function FeaturedEvents() {
 }
 
 function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary[], unknown> }) {
+  const now = useClockAtNextSale(events.data);
   if (events.isPending) {
     return <p className="text-muted-foreground">Loading events…</p>;
   }
@@ -56,7 +80,7 @@ function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary
       </p>
     );
   }
-  const featured = pickFeatured(events.data, Date.now());
+  const featured = pickFeatured(events.data, now);
   if (featured.length === 0) {
     return <p className="text-muted-foreground">No events yet.</p>;
   }

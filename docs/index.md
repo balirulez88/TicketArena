@@ -36,18 +36,18 @@ capacity by orders of magnitude within seconds. The system must:
 The diagram shows the target of the [MVP spec](specs/ticketarena-mvp.md); "What exists today"
 below shows what is built.
 
-| Area                | Status                                        | Map                                    |
-| ------------------- | --------------------------------------------- | -------------------------------------- |
-| Monorepo & modules  | scaffolded                                    | [architecture/](architecture/index.md) |
-| Database & Prisma   | catalog, holds, orders, payment, notification | [database/](database/index.md)         |
-| Async messaging     | relay, consumer runner, recovery runbook      | [messaging/](messaging/index.md)       |
-| Agent workflow & CI | operational                                   | [workflow/](workflow/index.md)         |
-| Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6    | [operations/](operations/index.md)     |
-| Technical debt      | frozen record (harness-v1 era)                | [technical-debt.md](technical-debt.md) |
-| Learning notes      | one per ticket: decision, alternatives, Q&A   | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 25 accepted                                   | [adr/](adr/index.md)                   |
-| Feature specs       | MVP ready                                     | [specs/](specs/index.md)               |
-| Domain vocabulary   | seeded                                        | [glossary.md](glossary.md)             |
+| Area                | Status                                                  | Map                                    |
+| ------------------- | ------------------------------------------------------- | -------------------------------------- |
+| Monorepo & modules  | scaffolded                                              | [architecture/](architecture/index.md) |
+| Database & Prisma   | catalog, holds, orders, payment, notification           | [database/](database/index.md)         |
+| Async messaging     | relay, consumer runner, recovery runbook                | [messaging/](messaging/index.md)       |
+| Agent workflow & CI | operational                                             | [workflow/](workflow/index.md)         |
+| Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6; local stack | [operations/](operations/index.md)     |
+| Technical debt      | frozen record (harness-v1 era)                          | [technical-debt.md](technical-debt.md) |
+| Learning notes      | one per ticket: decision, alternatives, Q&A             | [learning/](learning/index.md)         |
+| Decisions (ADRs)    | 25 accepted                                             | [adr/](adr/index.md)                   |
+| Feature specs       | MVP ready                                               | [specs/](specs/index.md)               |
+| Domain vocabulary   | seeded                                                  | [glossary.md](glossary.md)             |
 
 ## What exists today
 
@@ -56,8 +56,11 @@ below shows what is built.
 - `apps/web`: Next.js App Router with an end-to-end tRPC tracer (`health.check`), validated
   server env (`parseServerEnv`), shadcn/ui tokens on Tailwind v4. The database client is built on
   a procedure's first `ctx.db()` call, so requests that do not use it never need `DATABASE_URL`.
-- Web UI: `/events` and `/events/[eventId]` (venue, on-sale status, prices per section, seat map
-  of native buttons with accessible names; up to 6 seats selectable in a Zustand store, server
+- Web UI: one shared header and footer around every page, a light/dark/system theme switch
+  (`next-themes`), a home page `/` with up to three featured events, and event cards shared by the
+  home page and `/events`. `/events` and `/events/[eventId]` (venue, on-sale status, prices per section, a seat map
+  drawn as the venue (section blocks with rows of seat-shaped native buttons with accessible names,
+  CSS transitions on `data-status` that are off under reduced motion); up to 6 seats selectable in a Zustand store, server
   data via TanStack Query). The event page is also the queue room (join, position and ETA,
   `queue.status` polled every 3 s) and, once admitted, holds the selection with a countdown to
   `holdExpiresAt`, a release button and a distinct message per hold refusal (a reload restores a
@@ -118,6 +121,10 @@ below shows what is built.
   production belongs to deployment). The worker's admission ticker (1 s) and slot reaper (15 s, in
   bounded calls of at most 100 slots, up to 50 per event per pass) run on the same store. See
   [architecture/waiting-room](architecture/waiting-room.md).
+- Local stack ([operations/local-stack](operations/local-stack.md)):
+  `docker compose -f infra/local/compose.yaml up --build` starts the whole app locally (Postgres,
+  Redis, NATS, migrate, seed, worker, web on `127.0.0.1:${WEB_PORT:-3000}`), as its own Compose
+  project with no other host ports.
 - Deployment ([operations/](operations/deployment.md)): `.github/workflows/deploy.yml` runs after
   CI passes on `main`: `prisma migrate deploy` on the direct Neon URL, then the web app to Vercel
   (git deployments off in `apps/web/vercel.json`; `parseServerEnv` refuses a direct Neon URL, so

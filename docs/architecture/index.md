@@ -257,8 +257,25 @@ query). The event page of an admitted buyer is its client ([Live seat map](#web-
 
 Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client components).
 
-- **Pages:** `/events` lists events (venue, on-sale date, on-sale status) and links to
-  `/events/[eventId]`, which shows the event (venue, on-sale status, a "Prices per section" table),
+- **Layout and theme:** the root layout renders `SiteShell` (`components/site/site-shell.tsx`)
+  once around every page: a plain header that scrolls with the page (the TicketArena brand linking to `/`, an "Events" link and the
+  theme switch) and a footer; pages render only their own `<main>`. Dark mode is `next-themes`
+  with the `class` strategy (`components/theme/`): `dark` on `<html>` switches the `.dark` tokens
+  in `globals.css`. The theme switch is a "Theme" group of three toggle buttons (light, dark,
+  system); the default is system, and a choice is kept in the browser's `localStorage` (key
+  `theme`) and applied by next-themes' inline script before paint (`<html>` has
+  `suppressHydrationWarning` for that reason). No button shows as pressed until hydration, as the
+  server cannot know the choice. UI building blocks are hand-written shadcn/ui components in
+  `components/ui` (`Button`/`buttonVariants`, `Card`, `Badge`, `Table`; no Radix).
+- **Event card** (`components/events/event-card.tsx`): one `<article>` named by the event, with
+  the event name as the link to its page, the venue and the on-sale status (badge and on-sale
+  date). The home page and the events list both use it.
+- **Home page:** an intro, the "Featured events" section and the API status line. Featured
+  events are chosen on the client from `events.list` (no catalog field): events on sale now (on
+  the visitor's clock, most recently opened first), then upcoming ones by the next on-sale time,
+  at most three. The section links to "All events" and says "No events yet." when there are none.
+- **Pages:** `/events` lists every event as an event card (venue, on-sale date, on-sale status)
+  linking to `/events/[eventId]`, which shows the event (venue, on-sale status, a "Prices per section" table),
   the queue step and its seat map. `/admin/login` is a plain HTML form posting to
   `/api/admin/login` that shows the route's `error` (wrong password, the seconds to wait when
   rate-limited, or login unavailable); `/admin` (behind the proxy guard) shows the admin
@@ -354,12 +371,22 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   Query (`useTRPC().….queryOptions`) under `TRPCReactProvider`; no server data is copied into
   client stores. The on-sale badge compares `onSaleAt` with the visitor's clock and is only a
   hint. The catalog has no performance date, so the date shown is the on-sale time.
-- **Seat map** (`components/seat-map/seat-map.tsx`): one CSS grid area per section (a `fieldset`
-  named "Section X"), and inside it a grid of native `<button>`s placed by row and seat number.
-  Each button's `aria-label` is "Section, row, seat, price, status" and `aria-pressed` reflects
-  selection. Held, in-checkout and sold seats stay focusable with `aria-disabled`. Tab, Enter and
-  Space work as for any button; arrow keys move focus to the neighbouring seat in the section.
-  A `role="status"` line announces "n of 6 seats selected" and the limit.
+- **Seat map** (`components/seat-map/seat-map.tsx`): drawn as the venue on the theme tokens, so
+  light and dark need no extra rules. A stage marker sits above the sections; each section is a
+  rounded block (a `fieldset` named "Section X") holding its rows (each a `fieldset` named "Row A"),
+  and each row holds native `<button>`s drawn as seats and placed by seat number, so gaps stay
+  visible. Each button's `aria-label` is "Section, row, seat, price, status" and `aria-pressed`
+  reflects selection. Each seat carries `data-status` (`available`, `held`, `in-checkout`, `sold`)
+  and `data-selected`; the `.seat` rules in `app/globals.css` key colour, opacity and a slight
+  shrink of taken seats on them (held and in-checkout share a muted fill; sold is a dark fill
+  crossed by a diagonal stroke, so it never reads as a hold; a selected seat keeps its look on
+  hover), with a 250 ms CSS transition that is off under
+  `prefers-reduced-motion`. A seat keeps its element when the seat map stream changes its status,
+  so the change animates and focus stays put. Held, in-checkout and sold seats stay focusable with
+  `aria-disabled`. Tab, Enter and Space work as for any button; arrow keys move focus to the
+  neighbouring seat in the section. A `role="status"` line announces "n of 6 seats selected" and
+  the limit, next to a legend list ("Seat legend": available, selected, held, sold; "held" covers
+  in-checkout) whose swatches are static (`.seat-swatch`: no pointer, hover or transition).
 - **Seat selection** (`components/seat-map/seat-selection.tsx`): a Zustand store created per
   `SeatSelectionProvider` (keyed by event, so it never leaks across events or server requests);
   `toggleSeat` adds only `AVAILABLE` seats, at most `MAX_SELECTED_SEATS` (6), and always allows
@@ -370,7 +397,8 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
 - **Component tests** run in jsdom (`// @vitest-environment jsdom` per file) with Testing Library;
   the event, queue-and-hold and admin tests fake only `fetch` behind a real tRPC client (and the
   clock, with `vi.useFakeTimers({ shouldAdvanceTime: true })`, for the polls and the countdown).
-  jsdom has no `EventSource`, so pages under test poll unless a test puts a fake one there.
+  jsdom has no `EventSource`, so pages under test poll unless a test puts a fake one there;
+  `components/events/seat-map-live.test.tsx` drives the drawn seat map through such a fake.
 
 ## Worker
 

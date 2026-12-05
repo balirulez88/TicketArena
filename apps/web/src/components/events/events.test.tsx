@@ -144,6 +144,20 @@ describe("EventsList", () => {
     expect(second?.textContent).toContain("Upcoming");
     expect(second?.textContent).toContain("Apr 1, 2027");
   });
+
+  test("renders every event as an event card", async () => {
+    renderWithApi(<EventsList />);
+
+    await screen.findByRole("article", { name: "Arena Night" });
+    const cards = screen.getAllByRole("article");
+    expect(cards.map((card) => card.getAttribute("aria-label"))).toEqual([
+      "Arena Night",
+      "Summer Gala",
+    ]);
+    const [first, second] = screen.getAllByRole("listitem");
+    expect(first?.contains(cards[0] ?? null)).toBe(true);
+    expect(second?.contains(cards[1] ?? null)).toBe(true);
+  });
 });
 
 describe("EventPage", () => {

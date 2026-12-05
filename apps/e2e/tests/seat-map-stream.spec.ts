@@ -11,6 +11,19 @@ function seat(page: Page, status: string) {
   });
 }
 
+const SEAT_TRANSITION = "background-color, border-color, color, opacity, transform";
+
+/** Checks the transition the browser computed, so a lost CSS rule fails, not just the attribute. */
+async function expectSeatTransition(
+  page: Page,
+  status: string,
+  property: string,
+  duration: string,
+) {
+  await expect(seat(page, status)).toHaveCSS("transition-property", property);
+  await expect(seat(page, status)).toHaveCSS("transition-duration", duration);
+}
+
 async function openEventAndGetAdmitted(page: Page): Promise<void> {
   await page.goto("/events");
   await page.getByRole("link", { name: EVENT }).click();
@@ -67,6 +80,7 @@ test("a seat held in one browser shows as held in another over the live stream",
   await holder.page.getByRole("button", { name: "Hold 1 seat" }).click();
   await expect(holder.page.getByRole("heading", { name: "Your seats are held" })).toBeVisible();
   await expect(seat(watcher.page, "held")).toBeVisible();
+  await expectSeatTransition(watcher.page, "held", SEAT_TRANSITION, "0.25s");
 
   expect(forbidden, "seats.map requests or reloads of the second browser").toEqual([]);
   await capture(
@@ -74,4 +88,33 @@ test("a seat held in one browser shows as held in another over the live stream",
     "12-live-seat-held",
     "second buyer, no reload: Stalls B5 now shows as held by the first buyer",
   );
+
+  // The drawn map after the live change, in both themes: the held seat keys its look on data-status.
+  const root = watcher.page.locator("html");
+  await expect(seat(watcher.page, "held")).toHaveAttribute("data-status", "held");
+  await expect(watcher.page.getByRole("group", { name: "Section Stalls" })).toBeVisible();
+  await watcher.page.getByRole("button", { name: "Light theme" }).click();
+  await expect(root).not.toHaveClass(/\bdark\b/);
+  await capture(
+    watcher.page,
+    "15-seat-map-light",
+    "second buyer, light theme: the drawn seat map with Stalls B5 held over the live stream",
+  );
+  await watcher.page.getByRole("button", { name: "Dark theme" }).click();
+  await expect(root).toHaveClass(/\bdark\b/);
+  await expect(seat(watcher.page, "held")).toHaveAttribute("data-status", "held");
+  await capture(
+    watcher.page,
+    "16-seat-map-dark",
+    "second buyer, dark theme: the drawn seat map with Stalls B5 held over the live stream",
+  );
+
+  // With reduced motion the release over the stream changes the seat at once; without it, it glides.
+  await watcher.page.emulateMedia({ reducedMotion: "reduce" });
+  await holder.page.getByRole("button", { name: "Release seats" }).click();
+  await expect(seat(watcher.page, "available")).toBeVisible();
+  await expectSeatTransition(watcher.page, "available", "none", "0s");
+  await watcher.page.emulateMedia({ reducedMotion: "no-preference" });
+  await expectSeatTransition(watcher.page, "available", SEAT_TRANSITION, "0.25s");
+  expect(forbidden, "seats.map requests or reloads of the second browser").toEqual([]);
 });

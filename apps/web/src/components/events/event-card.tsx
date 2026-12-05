@@ -1,0 +1,35 @@
+import type { inferRouterOutputs } from "@trpc/server";
+import { MapPin } from "lucide-react";
+import Link from "next/link";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import type { AppRouter } from "@/server/routers/_app";
+import { OnSaleStatus } from "./on-sale-status";
+
+export type EventSummary = inferRouterOutputs<AppRouter>["events"]["list"][number];
+
+/**
+ * One event as the home page and the events list show it. The link's name is the event name
+ * alone, so links stay findable by name.
+ */
+export function EventCard({ event }: { readonly event: EventSummary }) {
+  return (
+    <article aria-label={event.name} className="h-full">
+      <Card className="h-full transition-shadow focus-within:shadow-md hover:shadow-md">
+        <CardHeader>
+          <CardTitle className="text-lg">
+            <Link href={`/events/${event.id}`} className="hover:underline">
+              {event.name}
+            </Link>
+          </CardTitle>
+          <CardDescription className="flex items-center gap-1">
+            <MapPin aria-hidden="true" className="size-4" />
+            {event.venueName}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="mt-auto">
+          <OnSaleStatus onSaleAt={event.onSaleAt} />
+        </CardContent>
+      </Card>
+    </article>
+  );
+}

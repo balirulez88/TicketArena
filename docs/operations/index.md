@@ -13,3 +13,5 @@ described in [workflow](../workflow/index.md#ci); this area covers production
 - [Load tests](load-tests.md): the k6 suite against the load-test Compose stack (`infra/load`), how
   each scenario is judged, and the recorded results per criterion (queue storm, hot seat,
   durability cost of NATS `sync_interval`).
+- [Local stack](local-stack.md): the whole application on one machine with one command
+  (`infra/local/compose.yaml`): what starts in which order, ports, configuration and resetting it.

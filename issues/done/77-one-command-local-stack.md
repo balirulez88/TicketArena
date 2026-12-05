@@ -18,7 +18,9 @@ Spec: docs/specs/new-look-and-local-stack.md
 
 **Shared:** docs/index.md, docs/operations/index.md
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-05 on devflow/run-202612051232 (run 202612051232)
 
 - [ ] The local Compose file defines postgres, redis and nats extended from the root `docker-compose.yml` without host ports, plus migrate, seed, worker and web built from the existing worker and web Dockerfiles
 - [ ] Startup order is enforced: migrate waits for a healthy Postgres, seed for a completed migrate, and worker and web for a completed migrate and seed and healthy Redis (and NATS for the worker); worker and web have health checks

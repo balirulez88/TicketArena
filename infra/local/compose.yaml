@@ -1,0 +1,141 @@
+# The one-command local stack (ticket 77, docs/operations/local-stack.md): the whole application
+# in containers, built from the images the deployment and the load tests already use.
+#
+#   docker compose -f infra/local/compose.yaml up --build     # then open http://127.0.0.1:3000
+#   docker compose -f infra/local/compose.yaml down --volumes # stop and forget the data
+#
+# A separate project (`ticketarena-local`) with its own volumes and only the web app published,
+# on 127.0.0.1, so it never touches the `pnpm infra:up` services, their data or their ports; the
+# infrastructure services extend docker-compose.yml so versions and health checks stay one
+# definition. Configuration, optional:
+#   WEB_PORT   host port of the web app (default 3000)
+#
+# Every secret below is a throwaway value for this disposable local stack; never use it anywhere
+# else.
+name: ticketarena-local
+
+x-database-env: &database-env
+  DATABASE_URL: postgresql://ticketarena:ticketarena@postgres:5432/ticketarena
+
+services:
+  postgres:
+    extends: { file: ../../docker-compose.yml, service: postgres }
+    ports: !reset []
+
+  redis:
+    extends: { file: ../../docker-compose.yml, service: redis }
+    ports: !reset []
+
+  # The same NATS config as the root stack (`sync_interval: always`), mounted as the load stack
+  # does: the root file's inline `configs` entry belongs to that project.
+  nats:
+    extends: { file: ../../docker-compose.yml, service: nats }
+    ports: !reset []
+    configs: !reset []
+    volumes: !override
+      - ../nats/nats.conf:/etc/nats/nats.conf:ro
+      - nats-data:/data
+
+  # Applies the migrations once, from the worker image (it carries the Prisma CLI).
+  migrate:
+    build: { context: ../.., dockerfile: infra/fly/worker/Dockerfile }
+    image: ticketarena-local/worker
+    environment: *database-env
+    working_dir: /app/packages/db
+    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Seeds the demo catalog once; the seeder is idempotent, so every `up` may run it again.
+  seed:
+    image: ticketarena-local/worker
+    environment: *database-env
+    entrypoint: ["node_modules/.bin/tsx", "src/seed-main.ts"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    image: ticketarena-local/worker
+    environment:
+      <<: *database-env
+      REDIS_URL: redis://redis:6379
+      NATS_URL: nats://nats:4222
+      PORT: "8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # `next start`: the production build, as on Vercel, not the dev server.
+  web:
+    build: { context: ../.., dockerfile: infra/load/web.Dockerfile }
+    image: ticketarena-local/web
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    environment:
+      <<: *database-env
+      DATABASE_DRIVER: pg
+      REDIS_URL: redis://redis:6379
+      # parseServerEnv allows plain http to the counters' REST endpoint only on localhost, so
+      # `web-counters` shares this container's network and listens on its port 80.
+      UPSTASH_REDIS_REST_URL: http://127.0.0.1:80
+      UPSTASH_REDIS_REST_TOKEN: local-stack-counters-token
+      SESSION_SECRET: local-stack-session-secret-0123456789abcdef
+      ADMISSION_SECRET: local-stack-admission-secret-0123456789abcdef
+      ADMIN_PASSWORD: local-stack-admin-password
+      WORKER_HEALTH_URL: http://worker:8080/health
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/trpc/health.check').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  # The booking counters' Upstash-compatible REST endpoint, in the web container's network
+  # namespace so the web app reaches it on localhost. Best effort: the shop works without it.
+  web-counters:
+    image: hiett/serverless-redis-http:0.0.10
+    network_mode: service:web
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: local-stack-counters-token
+      SRH_CONNECTION_STRING: redis://redis:6379
+    depends_on:
+      web:
+        condition: service_started
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  nats-data:

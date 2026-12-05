@@ -1,9 +1,3 @@
-# The image needs only its scripts and the NATS config; the repo itself is cloned at runtime
-# from the mount.
+# The root build context is used by no image: each Dockerfile under infra/ has its own ignore
+# file next to it. Deny everything, so a stray `docker build .` sends nothing from the checkout.
 *
-!scripts/sandbox-entrypoint.sh
-!scripts/sandbox-services.sh
-!scripts/ralph-bins.mjs
-!scripts/ralph-toolchain.mjs
-!scripts/ralph-driver.sh
-!infra/nats/nats.conf

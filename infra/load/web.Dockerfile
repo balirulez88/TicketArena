@@ -4,8 +4,8 @@
 # docs/operations/load-tests.md). Production runs the web app on Vercel (ADR 0013); this image
 # exists so k6 measures `next start`, not the dev server. Built from the repository root:
 #   docker build -f infra/load/web.Dockerfile .
-# BuildKit applies web.Dockerfile.dockerignore next to this file (the root .dockerignore belongs to
-# the frozen harness sandbox).
+# BuildKit applies web.Dockerfile.dockerignore next to this file (the root .dockerignore denies
+# everything).
 
 FROM node:24-bookworm-slim
 

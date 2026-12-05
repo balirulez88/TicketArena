@@ -1,4 +1,4 @@
-# Local and CI infrastructure: the same three services the Ralph sandbox runs natively.
+# Local and CI infrastructure: Postgres, Redis and NATS for the integration tests.
 # `pnpm infra:up` starts them and waits until every healthcheck passes.
 name: ticketarena
 

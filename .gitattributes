@@ -1,5 +1,5 @@
-# Normalize to LF everywhere. Biome enforces `lineEnding: lf`, and shell scripts
-# executed inside the Linux sandbox break on CRLF, so Windows checkouts must not convert.
+# Normalize to LF everywhere. Biome enforces `lineEnding: lf`, and shell scripts and files
+# copied into Linux containers break on CRLF, so Windows checkouts must not convert.
 * text=auto eol=lf
 *.sh text eol=lf
 *.png binary

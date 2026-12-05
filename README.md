@@ -85,8 +85,6 @@ docs/            hierarchical architecture docs (system map → areas → ADRs)
 issues/          local ticket tracker consumed by devflow
 tooling/         verification scripts (clean build profile)
 skills/          harness-v1 agent workflow skills (frozen)
-ralph-loop.sh    harness v1 (frozen)
-Dockerfile       harness-v1 agent sandbox (frozen)
 ```
 
 ## License

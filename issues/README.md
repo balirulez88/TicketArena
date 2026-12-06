@@ -22,6 +22,11 @@ devflow parses these files, so the format is strict:
     ticket at a time.
   - Two tickets may run at the same time when neither blocks the other, neither's `Owns` overlaps
     the other's `Owns` or `Shared`, and the reverse. Two `Shared` lists may overlap.
+- **Pull request (optional):** one `**PR:** <group>` line after `**Shared:**` (lowercase letters,
+  digits and hyphens, starting with a letter). With `parallel.groups` on in `.devflow/config.json`,
+  each group gets its own branch and pull request and closes on its own. Tickets that block each
+  other are always in one group, so give them the same name or none; without the line, connected
+  tickets form one group and every other ticket its own.
 
 | Status            | Meaning                                                                                            |
 | ----------------- | -------------------------------------------------------------------------------------------------- |

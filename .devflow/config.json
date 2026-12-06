@@ -22,11 +22,27 @@
     "maxTickets": 3,
     "repeatedFailures": 3
   },
+  "parallel": {
+    "tickets": 3,
+    "checks": 1,
+    "groups": true,
+    "exclusive": [
+      "pnpm-lock.yaml",
+      "packages/db/prisma/schema.prisma",
+      "packages/db/prisma/migrations/**"
+    ],
+    "copy": [
+      ".env.test"
+    ]
+  },
   "docs": "docs/index.md",
   "publish": {
     "repo": "balirulez88/TicketArena",
     "remote": "origin",
-    "checks": ["Quality gate", "Build and E2E"]
+    "checks": [
+      "Quality gate",
+      "Build and E2E"
+    ]
   },
   "protected": [
     ".github/workflows/**",

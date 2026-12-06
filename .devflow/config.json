@@ -31,18 +31,13 @@
       "packages/db/prisma/schema.prisma",
       "packages/db/prisma/migrations/**"
     ],
-    "copy": [
-      ".env.test"
-    ]
+    "copy": [".env.test"]
   },
   "docs": "docs/index.md",
   "publish": {
     "repo": "balirulez88/TicketArena",
     "remote": "origin",
-    "checks": [
-      "Quality gate",
-      "Build and E2E"
-    ]
+    "checks": ["Quality gate", "Build and E2E"]
   },
   "protected": [
     ".github/workflows/**",

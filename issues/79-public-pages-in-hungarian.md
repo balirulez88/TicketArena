@@ -9,7 +9,7 @@ Spec: docs/specs/languages-and-catalog-cache.md
 
 **Blocked by:** 78
 
-**Owns:** apps/web/messages, apps/web/src/app/[locale], apps/web/src/components/home, apps/web/src/components/events, apps/web/src/components/seat-map, apps/web/src/components/hold, apps/web/src/components/checkout, apps/web/src/components/queue, apps/web/src/components/site, apps/e2e/tests/home.spec.ts, docs/architecture/languages.md
+**Owns:** apps/web/messages, apps/web/src/app/[locale], apps/web/src/components/home, apps/web/src/components/events, apps/web/src/components/seat-map, apps/web/src/components/hold, apps/web/src/components/checkout, apps/web/src/components/queue, apps/web/src/components/site, apps/web/src/components/theme, apps/web/src/lib/format.ts, apps/web/src/lib/format.test.ts, apps/e2e/tests/home.spec.ts, docs/architecture/languages.md
 
 **Shared:** docs/index.md, docs/architecture/index.md, docs/glossary.md
 
@@ -22,4 +22,6 @@ Spec: docs/specs/languages-and-catalog-cache.md
 - [ ] Dates, times and prices on the public pages are formatted with the page's locale; a test pins one Hungarian and one English example of each
 - [ ] Under `/en` the pages' texts and formats are unchanged
 - [ ] An E2E spec opens the home page and an event page under `/hu` and finds Hungarian text on both
-- [ ] The languages docs page lists how to add a text and how to add a language
+
+**Documentation deliverable (reviewed, not test-verified):** the languages docs page describes how
+to add a text and how to add a language.

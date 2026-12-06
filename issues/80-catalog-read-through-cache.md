@@ -25,4 +25,7 @@ Spec: docs/specs/languages-and-catalog-cache.md
 - [ ] `events.get` of an unknown event still answers with the event-not-found error and stores nothing
 - [ ] The expiry is a validated server env value with a default; an invalid value fails at start with a message naming the variable
 - [ ] The cached answers pass the same output schemas as today (`eventListOutput`, `eventDetailOutput`), including after a round trip through Redis (dates come back as dates)
-- [ ] An ADR records read-through with an expiry and why there is no invalidation; a docs page describes the keys, the expiry and the outage behaviour
+
+**Documentation deliverable (reviewed, not test-verified):** an ADR records read-through with an
+expiry and why there is no invalidation, and a docs page describes the keys, the expiry and the
+outage behaviour.

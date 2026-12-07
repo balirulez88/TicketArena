@@ -1202,3 +1202,35 @@ Which paths are outside locale routing?
 Assumed: /api, /admin, /_next, /_vercel and paths whose last segment has a dot; /administrators is locale-routed; an unknown prefix /de/x redirects to /en/de/x which is 404
 
 Answer: (open)
+
+## 2026-12-07 21:03 ticket 79
+
+Does 'Ft' mean converting prices to forints?
+
+Assumed: No: amounts and currency stay as stored (seed uses EUR); only the locale changes (hu renders EUR as '99,00 EUR', a HUF amount as '... Ft', pinned by a test)
+
+Answer: (open)
+
+## 2026-12-07 21:03 ticket 79
+
+next-intl useFormatter or Intl with useLocale()?
+
+Assumed: Intl with the locale from useLocale(): useFormatter needs a configured time zone and would move /en times from the browser zone to the server zone
+
+Answer: (open)
+
+## 2026-12-07 21:03 ticket 79
+
+Informal or formal Hungarian?
+
+Assumed: Informal 'te', the usual tone of Hungarian ticket sites
+
+Answer: (open)
+
+## 2026-12-07 21:03 ticket 79
+
+Where does the test that fails on a missing hu/en key live?
+
+Assumed: apps/web/src/app/[locale]/translations.test.ts (src/i18n is outside Owns); it reads the raw message files, unlike messages.test.ts which sees the English fallback
+
+Answer: (open)

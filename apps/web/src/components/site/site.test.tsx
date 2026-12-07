@@ -71,39 +71,51 @@ describe("SiteShell", () => {
     }
   });
 
-  test("the header links keep a Hungarian page's locale, with English where hu has no text yet", () => {
+  test("on a Hungarian page the header and footer read in Hungarian and keep the locale", () => {
     const header = renderShell("hu", "/hu/events");
 
     expect(
-      within(header).getByRole("link", { name: "TicketArena home" }).getAttribute("href"),
+      within(header).getByRole("link", { name: "TicketArena kezdőlap" }).getAttribute("href"),
     ).toBe("/hu");
-    expect(within(header).getByRole("link", { name: "Events" }).getAttribute("href")).toBe(
+    const nav = within(header).getByRole("navigation", { name: "Főmenü" });
+    expect(within(nav).getByRole("link", { name: "Események" }).getAttribute("href")).toBe(
       "/hu/events",
+    );
+    const theme = within(header).getByRole("group", { name: "Téma" });
+    expect(
+      within(theme)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Világos téma", "Sötét téma", "Rendszer szerinti téma"]);
+    expect(screen.getByRole("contentinfo").textContent).toBe(
+      "TicketArena: igazságos jegyértékesítés digitális váróteremmel.",
     );
   });
 });
 
 describe("language switch", () => {
   test.each([
-    ["en", "/en", "Magyar", "/hu"],
+    ["en", "/en", "Language", "Magyar", "/hu"],
     [
       "en",
       "/en/events/00000000-0000-4000-8000-000000000001",
+      "Language",
       "Magyar",
       "/hu/events/00000000-0000-4000-8000-000000000001",
     ],
     [
       "hu",
       "/hu/orders/00000000-0000-4000-8000-000000000002",
+      "Nyelv",
       "English",
       "/en/orders/00000000-0000-4000-8000-000000000002",
     ],
   ] as const)(
-    "on a %s page at %s, %s opens the same page at %s",
-    (locale, pathname, name, target) => {
+    "on a %s page at %s, the %s switch's %s opens the same page at %s",
+    (locale, pathname, label, name, target) => {
       const header = renderShell(locale, pathname);
 
-      const languages = within(header).getByRole("navigation", { name: "Language" });
+      const languages = within(header).getByRole("navigation", { name: label });
       const link = within(languages).getByRole("link", { name });
       expect(link.getAttribute("href")).toBe(target);
       expect(link.getAttribute("hreflang")).toBe(target.split("/")[1]);

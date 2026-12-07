@@ -1,1 +1,135 @@
-{}
+{
+  "Metadata": {
+    "title": "TicketArena",
+    "description": "Jegyértékesítés nagy forgalom mellett is, igazságos digitális váróteremmel.",
+    "eventsTitle": "Események · TicketArena"
+  },
+  "Site": {
+    "brand": "TicketArena",
+    "homeLabel": "TicketArena kezdőlap",
+    "mainNav": "Főmenü",
+    "events": "Események",
+    "footer": "TicketArena: igazságos jegyértékesítés digitális váróteremmel."
+  },
+  "LanguageSwitch": {
+    "label": "Nyelv",
+    "en": "English",
+    "hu": "Magyar"
+  },
+  "Theme": {
+    "legend": "Téma",
+    "light": "Világos téma",
+    "dark": "Sötét téma",
+    "system": "Rendszer szerinti téma"
+  },
+  "Home": {
+    "title": "TicketArena",
+    "intro": "Igazságos jegyértékesítés nagy forgalom mellett is, digitális váróteremmel. Állj sorba, amikor elindul a jegyárusítás, és foglald le a helyeidet az élő ülésrenden.",
+    "featured": "Kiemelt események",
+    "allEvents": "Összes esemény"
+  },
+  "ApiStatus": {
+    "checking": "API ellenőrzése…",
+    "unreachable": "Az API nem érhető el",
+    "status": "API állapota: {status}"
+  },
+  "Events": {
+    "title": "Események",
+    "loading": "Események betöltése…",
+    "loadFailed": "Az eseményeket nem sikerült betölteni.",
+    "empty": "Még nincs esemény.",
+    "backToEvents": "← Összes esemény",
+    "onSaleNow": "Jegyek kaphatók",
+    "upcoming": "Hamarosan",
+    "onSaleAt": "Jegyárusítás kezdete: <time>{date}</time>"
+  },
+  "EventPage": {
+    "loading": "Esemény betöltése…",
+    "notFound": "Az esemény nem található.",
+    "loadFailed": "Az eseményt nem sikerült betölteni.",
+    "prices": "Árak szektoronként",
+    "section": "Szektor",
+    "price": "Ár",
+    "seatMap": "Ülésrend",
+    "seatsLoading": "Helyek betöltése…",
+    "seatsFailed": "A helyeket nem sikerült betölteni.",
+    "seatsStale": "Az ülésrendet nem sikerült frissíteni; a legutóbb ismert helyeket mutatja."
+  },
+  "Queue": {
+    "join": "Beállok a sorba",
+    "opensAt": "A sor nyitása: <time>{date}</time>. Akkor gyere vissza!",
+    "joinFailed": "Nem sikerült beállni a sorba. Próbáld újra.",
+    "roomLabel": "Váróterem",
+    "inQueue": "Sorban állsz",
+    "position": "Helyed a sorban: {position}. Várható várakozás: {eta}.",
+    "keepOpen": "Tartsd nyitva ezt az oldalt: amikor sorra kerülsz, továbbvisz a helyekhez.",
+    "admissionLabel": "Belépés",
+    "admitted": "Sorra kerültél. Válassz lent legfeljebb {max} helyet, és foglald le őket.",
+    "etaNow": "bármelyik pillanatban",
+    "etaSeconds": "kb. {count, plural, one {# másodperc} other {# másodperc}}",
+    "etaMinutes": "kb. {count, plural, one {# perc} other {# perc}}"
+  },
+  "SeatMap": {
+    "available": "szabad",
+    "held": "foglalt",
+    "inCheckout": "fizetés alatt",
+    "sold": "eladva",
+    "seatLabel": "Szektor: {section}, sor: {row}, szék: {number}, {price}, {status}",
+    "legendLabel": "Jelmagyarázat",
+    "legendAvailable": "Szabad",
+    "legendSelected": "Kiválasztva",
+    "legendHeld": "Foglalt",
+    "legendSold": "Eladva",
+    "selected": "{count} / {max} hely kiválasztva.",
+    "limitReached": "Legfeljebb {max} helyet választhatsz.",
+    "stage": "Színpad",
+    "section": "Szektor: {name}",
+    "row": "Sor: {row}"
+  },
+  "Hold": {
+    "hold": "{count, plural, one {# hely lefoglalása} other {# hely lefoglalása}}",
+    "seatName": "Szektor: {section}, sor: {row}, szék: {number}",
+    "seatGone": "egy hely, amely már nincs az ülésrenden",
+    "seatUnavailable": "Néhány helyedet épp most foglalták le: {seats}. Válassz más helyeket.",
+    "limitExceeded": "Erre az eseményre legfeljebb {max} helyed lehet, a már lefoglalt és megvásárolt helyeidet is beleszámítva.",
+    "bookingBusy": "A foglalási rendszer most túlterhelt. Próbáld újra egy kicsit később.",
+    "forbidden": "A belépésed már nem érvényes. Állj be újra a sorba.",
+    "notOnSale": "Erre az eseményre még nem indult el a jegyárusítás.",
+    "failed": "Nem sikerült lefoglalni a helyeidet. Próbáld újra.",
+    "yourHold": "Foglalásod",
+    "held": "Lefoglaltuk a helyeidet",
+    "timeLeft": "Hátralévő idő:",
+    "release": "Helyek felszabadítása",
+    "releaseFailed": "Nem sikerült felszabadítani a helyeket. Próbáld újra.",
+    "released": "A helyeket felszabadítottuk.",
+    "expired": "A foglalásod lejárt, a helyeit felszabadítottuk. Válassz újra helyeket.",
+    "checkoutExpired": "A foglalásod lejárt, mielőtt a rendelésed létrejött volna, ezért a helyeit felszabadítottuk. Válassz újra helyeket.",
+    "openOrder": "A rendelés állapotának megnyitása"
+  },
+  "Checkout": {
+    "label": "Pénztár",
+    "email": "E-mail-cím",
+    "phone": "Telefonszám (nem kötelező)",
+    "emailInvalid": "Adj meg egy érvényes e-mail-címet.",
+    "phoneInvalid": "Adj meg egy érvényes telefonszámot: {min}–{max} számjegy, az elején lehet +.",
+    "placeOrder": "Rendelés leadása",
+    "keyReused": "Ezt a rendelést már elküldték más adatokkal, ezért nem adtuk le újra. Ellenőrizd az adataidat, és add le újra a rendelést.",
+    "failed": "Nem sikerült leadni a rendelésedet. Próbáld újra.",
+    "unconfirmedAtDeadline": "A foglalási idő lejárt, miközben a rendelésedet leadtuk, és még nem tudtuk visszaigazolni. Add le újra a rendelést, hogy ellenőrizzük: kétszer nem rögzítjük."
+  },
+  "Order": {
+    "notFound": "A rendelés nem található.",
+    "loadFailed": "A rendelést nem sikerült betölteni.",
+    "loading": "Rendelés betöltése…",
+    "statusLabel": "Rendelés állapota",
+    "title": "Rendelésed",
+    "pending": "Fizetésre vár. A fizetésnek eddig kell megérkeznie: <time>{date}</time>. Ez az oldal magától frissül.",
+    "confirmed": "A rendelésedet visszaigazoltuk. A visszaigazoló e-mailt elküldtük ide: {email}.",
+    "cancelled": "A fizetés sikertelen volt, ezért a rendelést töröltük, a helyeit pedig felszabadítottuk.",
+    "expired": "A fizetési határidőig nem érkezett fizetés, ezért a rendelés lejárt, a helyeit pedig felszabadítottuk.",
+    "summary": "{count, plural, one {# jegy} other {# jegy}}, összesen {total}",
+    "refundsLabel": "Visszatérítések",
+    "refundConfirmed": "Ha a rendelésért többször is terhelés történt, a többletet automatikusan visszatérítjük. E-mailt küldünk, amikor a visszatérítés elindul, és amikor befejeződik.",
+    "refundEnded": "Ha a rendelésért terhelés történt, a teljes összeget automatikusan visszatérítjük. E-mailt küldünk, amikor a visszatérítés elindul, és amikor befejeződik."
+  }
+}

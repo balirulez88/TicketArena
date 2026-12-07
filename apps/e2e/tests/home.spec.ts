@@ -70,3 +70,31 @@ test("a path without a locale opens in English, and the language switch keeps th
   const admin = await page.request.get("/admin");
   expect(new URL(admin.url()).pathname).toBe("/admin/login");
 });
+
+// Read-only, like the home page test: it never asserts which events are listed.
+test("the home page and an event page read in Hungarian under /hu", async ({ buyer }) => {
+  const { page } = await buyer();
+  const root = page.locator("html");
+
+  await page.goto("/hu");
+  await expect(root).toHaveAttribute("lang", "hu");
+  const featured = page.getByRole("region", { name: "Kiemelt események" });
+  await expect(featured.getByRole("article").first()).toBeVisible();
+  await expect(page.getByRole("link", { name: "Összes esemény" })).toHaveAttribute(
+    "href",
+    "/hu/events",
+  );
+  await expect(
+    page.getByRole("navigation", { name: "Főmenü" }).getByRole("link", { name: "Események" }),
+  ).toBeVisible();
+  await expect(page.getByRole("contentinfo")).toContainText("igazságos jegyértékesítés");
+  await expect(featured.getByRole("article").first()).toContainText("Jegyárusítás kezdete:");
+  await capture(page, "18-home-hu", "home page in Hungarian, featured event cards");
+
+  await featured.getByRole("article").first().getByRole("link").click();
+  await expect(page).toHaveURL(/\/hu\/events\/[^/]+$/);
+  await expect(page.getByRole("table", { name: "Árak szektoronként" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Ülésrend" })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Jelmagyarázat" })).toContainText("Szabad");
+  await expect(page.getByRole("button", { name: "Beállok a sorba" })).toBeVisible();
+});

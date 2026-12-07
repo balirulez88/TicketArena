@@ -4,9 +4,12 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { createTRPCClient, httpLink } from "@trpc/client";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Locale } from "@/i18n/routing";
 import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
+import en from "../../../messages/en.json";
+import hu from "../../../messages/hu.json";
 import { EventPage } from "./event-page";
 
 const NOW = new Date("2027-03-01T12:00:00.000Z");
@@ -86,6 +89,21 @@ let seatsRefusal: TrpcFailure | null;
 /** While set, seats.map's answer, already decided, arrives only once it resolves. */
 let seatsDelay: Promise<void> | null;
 let calls: { procedure: string; input: unknown }[];
+/** The page's locale; English unless a test opens the Hungarian page. */
+let locale: Locale;
+
+/** The English texts with no Hungarian twin (the brand and language names have one). */
+const ENGLISH_ONLY = (() => {
+  const hungarian = new Set(Object.values(hu).flatMap((texts) => Object.values(texts)));
+  return Object.values(en)
+    .flatMap((texts) => Object.values(texts))
+    .filter((text) => !(text.includes("{") || hungarian.has(text)));
+})();
+
+function englishOnScreen(): string[] {
+  const shown = document.body.textContent ?? "";
+  return ENGLISH_ONLY.filter((text) => shown.includes(text));
+}
 
 function callsTo(procedure: string) {
   return calls.filter((call) => call.procedure === procedure);
@@ -180,7 +198,7 @@ function renderEventPage(
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   const { unmount } = render(
-    <TestIntlProvider>
+    <TestIntlProvider locale={locale}>
       <QueryClientProvider client={queryClient}>
         <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
           <EventPage eventId={EVENT_ID} />
@@ -291,6 +309,7 @@ beforeEach(() => {
   seatsRefusal = null;
   seatsDelay = null;
   calls = [];
+  locale = "en";
   // Time is the faked boundary; it still advances on its own so Testing Library can wait.
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.setSystemTime(NOW);
@@ -500,6 +519,121 @@ describe("Holding seats", () => {
     }
 
     expect(new Set(messages).size).toBe(4);
+  });
+});
+
+describe("The waiting room and the hold in Hungarian", () => {
+  const NBSP = " ";
+
+  async function admittedInHungarianWithBothSeatsSelected() {
+    locale = "hu";
+    statusAnswers = [ADMITTED];
+    renderEventPage();
+    await screen.findByRole("button", { name: /lefoglalása$/ });
+    for (const seat of [1, 2]) {
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: `Szektor: Floor, sor: A, szék: ${seat}, 99,00${NBSP}EUR, szabad`,
+        }),
+      );
+    }
+  }
+
+  test("the queue room shows the position and the wait in Hungarian, then the admission", async () => {
+    locale = "hu";
+    statusAnswers = [NOT_QUEUED, QUEUED_AT(3, 1), QUEUED_AT(3, 120), ADMITTED];
+    renderEventPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Beállok a sorba" }));
+
+    const room = await screen.findByRole("region", { name: "Váróterem" });
+    expect(await within(room).findByRole("status")).toHaveProperty(
+      "textContent",
+      "Helyed a sorban: 3. Várható várakozás: kb. 1 másodperc.",
+    );
+    expect(englishOnScreen()).toEqual([]);
+    await advance(3000);
+    expect(room.textContent).toContain("kb. 2 perc");
+
+    await advance(3000);
+    expect(screen.getByRole("status", { name: "Belépés" }).textContent).toBe(
+      "Sorra kerültél. Válassz lent legfeljebb 6 helyet, és foglald le őket.",
+    );
+    expect(englishOnScreen()).toEqual([]);
+  });
+
+  test("a queue that has not opened yet says when it opens, in Hungarian date order", async () => {
+    locale = "hu";
+    joinAnswer = { data: { status: "NOT_OPEN", queueOpensAt: new Date("2027-03-01T13:30:00Z") } };
+    renderEventPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Beállok a sorba" }));
+
+    const notice = await screen.findByText(/A sor nyitása/);
+    expect(notice.textContent).toMatch(/^A sor nyitása: 2027\. márc\. 1\. \d{1,2}:30\. Akkor/);
+  });
+
+  test("a failed join says so in Hungarian", async () => {
+    locale = "hu";
+    joinAnswer = { error: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500, message: "Down" } };
+    renderEventPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Beállok a sorba" }));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Nem sikerült beállni a sorba. Próbáld újra.",
+    );
+  });
+
+  test("the hold, its timer and the checkout read in Hungarian", async () => {
+    await admittedInHungarianWithBothSeatsSelected();
+    expect(screen.getByText("2 / 6 hely kiválasztva.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "2 hely lefoglalása" }));
+
+    const hold = await screen.findByRole("region", { name: "Foglalásod" });
+    expect(hold.textContent).toContain("Lefoglaltuk a helyeidet");
+    expect(hold.textContent).toContain("Szektor: Floor, sor: A, szék: 1");
+    expect(hold.textContent).toContain("Hátralévő idő: 10:00");
+    expect(within(hold).getByRole("form", { name: "Pénztár" })).toBeTruthy();
+    expect(within(hold).getByLabelText("E-mail-cím")).toBeTruthy();
+    expect(within(hold).getByRole("button", { name: "Rendelés leadása" })).toBeTruthy();
+    expect(englishOnScreen()).toEqual([]);
+
+    fireEvent.click(within(hold).getByRole("button", { name: "Helyek felszabadítása" }));
+    expect(await screen.findByText("A helyeket felszabadítottuk.")).toBeTruthy();
+  });
+
+  test("a hold refusal names the taken seats in Hungarian", async () => {
+    holdAnswer = {
+      error: {
+        code: "CONFLICT",
+        httpStatus: 409,
+        message: "Refused",
+        domainCode: "SEAT_UNAVAILABLE",
+        seatIds: [SEAT_A1],
+      },
+    };
+    await admittedInHungarianWithBothSeatsSelected();
+
+    fireEvent.click(screen.getByRole("button", { name: "2 hely lefoglalása" }));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Néhány helyedet épp most foglalták le: Szektor: Floor, sor: A, szék: 1. Válassz más helyeket.",
+    );
+  });
+
+  test("an expired hold says so in Hungarian", async () => {
+    holdAnswer = { data: heldHold(5_000) };
+    await admittedInHungarianWithBothSeatsSelected();
+    fireEvent.click(screen.getByRole("button", { name: "2 hely lefoglalása" }));
+    await screen.findByRole("timer");
+
+    await advance(5_000);
+
+    expect(screen.getByRole("alert").textContent).toBe(
+      "A foglalásod lejárt, a helyeit felszabadítottuk. Válassz újra helyeket.",
+    );
   });
 });
 

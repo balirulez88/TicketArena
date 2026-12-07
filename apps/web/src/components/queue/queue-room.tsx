@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { MAX_SELECTED_SEATS } from "@/components/seat-map/seat-selection";
 import { formatDateTime } from "@/lib/format";
 import { useTRPC } from "@/trpc/react";
@@ -56,6 +56,7 @@ function JoinQueue({ eventId }: { readonly eventId: string }) {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
   const t = useTranslations("Queue");
+  const locale = useLocale();
   const join = useMutation(
     trpc.queue.join.mutationOptions({
       onSuccess: async (result) => {
@@ -85,7 +86,7 @@ function JoinQueue({ eventId }: { readonly eventId: string }) {
       {queueOpensAt === null ? null : (
         <p role="status" className="text-muted-foreground text-sm">
           {t.rich("opensAt", {
-            date: formatDateTime(queueOpensAt),
+            date: formatDateTime(queueOpensAt, locale),
             time: (chunks) => <time dateTime={queueOpensAt.toISOString()}>{chunks}</time>,
           })}
         </p>

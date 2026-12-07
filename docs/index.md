@@ -60,8 +60,10 @@ below shows what is built.
   always, English the default; [ADR 0029](adr/0029-locale-prefixed-routes-with-next-intl.md)), and
   an unprefixed public path (`/`, `/events`, ...) redirects (307) to the same path under `/en`;
   `/admin` and `/api` stay outside the locale routing and in English. Texts come from
-  `apps/web/messages` (`en.json` complete; `hu.json` is empty until ticket 79, so `/hu` pages read
-  in English). One shared header and footer around every page, a language switch and a
+  `apps/web/messages` (`en.json` and `hu.json` both complete, Hungarian in the informal register),
+  so `/hu` pages read in Hungarian; dates, times and prices are formatted with the page's locale
+  (`lib/format.ts` `formatDateTime` / `formatPrice`; the amount and currency are unchanged, EUR
+  stays EUR). One shared header and footer around every page, a language switch and a
   light/dark/system theme switch (`next-themes`) in the header, a home page `/[locale]` with up to
   three featured events, and event cards shared by the home page and `/[locale]/events`.
   `/[locale]/events` and `/[locale]/events/[eventId]` (venue, on-sale status, prices per section, a seat map

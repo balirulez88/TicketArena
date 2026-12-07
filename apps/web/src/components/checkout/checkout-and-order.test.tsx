@@ -6,9 +6,12 @@ import type { ReactNode } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EventPage } from "@/components/events/event-page";
+import type { Locale } from "@/i18n/routing";
 import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
+import en from "../../../messages/en.json";
+import hu from "../../../messages/hu.json";
 import { OrderStatus } from "./order-status";
 
 const NOW = new Date("2027-03-01T12:00:00.000Z");
@@ -155,13 +158,26 @@ async function fakeApi(
   }
 }
 
-function renderWithApi(ui: ReactNode) {
+/** The English texts with no Hungarian twin (the brand and language names have one). */
+const ENGLISH_ONLY = (() => {
+  const hungarian = new Set(Object.values(hu).flatMap((texts) => Object.values(texts)));
+  return Object.values(en)
+    .flatMap((texts) => Object.values(texts))
+    .filter((text) => !(text.includes("{") || hungarian.has(text)));
+})();
+
+function englishOnScreen(): string[] {
+  const shown = document.body.textContent ?? "";
+  return ENGLISH_ONLY.filter((text) => shown.includes(text));
+}
+
+function renderWithApi(ui: ReactNode, locale: Locale = "en") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const trpcClient = createTRPCClient<AppRouter>({
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <TestIntlProvider>
+    <TestIntlProvider locale={locale}>
       <QueryClientProvider client={queryClient}>
         <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
           {ui}
@@ -574,6 +590,85 @@ describe("Checkout after a reload", () => {
         idempotencyKey: "aaaaaaaa-aaaa-4aaa-8aaa-000000000001",
       },
     ]);
+  });
+});
+
+describe("Checkout and order status in Hungarian", () => {
+  const NBSP = " ";
+
+  async function holdingOneSeatInHungarian() {
+    renderWithApi(<EventPage eventId={EVENT_ID} />, "hu");
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: `Szektor: Floor, sor: A, szék: 1, 99,00${NBSP}EUR, szabad`,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "1 hely lefoglalása" }));
+    return screen.findByRole("form", { name: "Pénztár" });
+  }
+
+  test("invalid contact details are named in Hungarian", async () => {
+    const form = await holdingOneSeatInHungarian();
+    fireEvent.change(within(form).getByLabelText("E-mail-cím"), { target: { value: "nope" } });
+    fireEvent.change(within(form).getByLabelText("Telefonszám (nem kötelező)"), {
+      target: { value: "12" },
+    });
+
+    fireEvent.click(within(form).getByRole("button", { name: "Rendelés leadása" }));
+
+    expect(form.textContent).toContain("Adj meg egy érvényes e-mail-címet.");
+    expect(form.textContent).toContain(
+      "Adj meg egy érvényes telefonszámot: 7–15 számjegy, az elején lehet +.",
+    );
+    expect(englishOnScreen()).toEqual([]);
+  });
+
+  test("a failed checkout says so in Hungarian", async () => {
+    placeOrderAnswers = [
+      { error: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500, message: "Down" } },
+    ];
+    const form = await holdingOneSeatInHungarian();
+    fireEvent.change(within(form).getByLabelText("E-mail-cím"), {
+      target: { value: "alice@example.com" },
+    });
+
+    fireEvent.click(within(form).getByRole("button", { name: "Rendelés leadása" }));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Nem sikerült leadni a rendelésedet. Próbáld újra.",
+    );
+  });
+
+  test("a pending order shows the total and the payment deadline in Hungarian formats", async () => {
+    renderWithApi(<OrderStatus orderId={ORDER_ID} />, "hu");
+
+    const status = await screen.findByRole("region", { name: "Rendelés állapota" });
+    expect((await within(status).findByRole("status")).textContent).toMatch(
+      /^Fizetésre vár\. A fizetésnek eddig kell megérkeznie: 2027\. márc\. 1\. \d{1,2}:05\./,
+    );
+    expect(status.textContent).toContain(`1 jegy, összesen 99,00${NBSP}EUR`);
+    expect(englishOnScreen()).toEqual([]);
+  });
+
+  test("a confirmed order shows its outcome and refund note in Hungarian", async () => {
+    getOrderAnswers = [{ data: order("CONFIRMED") }];
+    renderWithApi(<OrderStatus orderId={ORDER_ID} />, "hu");
+
+    const status = await screen.findByRole("region", { name: "Rendelés állapota" });
+    expect((await within(status).findByRole("status")).textContent).toContain(
+      "A rendelésedet visszaigazoltuk.",
+    );
+    expect(within(status).getByRole("note", { name: "Visszatérítések" })).toBeTruthy();
+    expect(englishOnScreen()).toEqual([]);
+  });
+
+  test("an unknown order says it was not found in Hungarian", async () => {
+    getOrderAnswers = [
+      { error: { code: "NOT_FOUND", httpStatus: 404, message: `Order ${ORDER_ID} not found` } },
+    ];
+    renderWithApi(<OrderStatus orderId={ORDER_ID} />, "hu");
+
+    expect((await screen.findByRole("alert")).textContent).toBe("A rendelés nem található.");
   });
 });
 

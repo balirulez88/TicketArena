@@ -1,8 +1,9 @@
 "use client";
 
 import type { inferRouterOutputs } from "@trpc/server";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { type KeyboardEvent, useRef } from "react";
+import type { Locale } from "@/i18n/routing";
 import { formatPrice } from "@/lib/format";
 import type { AppRouter } from "@/server/routers/_app";
 import { MAX_SELECTED_SEATS, useSeatSelection } from "./seat-selection";
@@ -44,12 +45,12 @@ function layoutSections(seats: readonly SeatMapSeat[]): SectionLayout[] {
   });
 }
 
-function seatLabel(seat: SeatMapSeat, t: SeatMapTranslator): string {
+function seatLabel(seat: SeatMapSeat, t: SeatMapTranslator, locale: Locale): string {
   return t("seatLabel", {
     section: seat.section,
     row: seat.row,
     number: seat.number,
-    price: formatPrice(seat.priceMinor, seat.currency),
+    price: formatPrice(seat.priceMinor, seat.currency, locale),
     status: t(STATUS_KEY[seat.status]),
   });
 }
@@ -145,6 +146,7 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
   const toggleSeat = useSeatSelection((state) => state.toggleSeat);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
   const t = useTranslations("SeatMap");
+  const locale = useLocale();
 
   function moveFocus(
     event: KeyboardEvent<HTMLButtonElement>,
@@ -216,7 +218,7 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
                               }
                             }}
                             type="button"
-                            aria-label={seatLabel(seat, t)}
+                            aria-label={seatLabel(seat, t, locale)}
                             aria-pressed={selected}
                             aria-disabled={seat.status !== "AVAILABLE" && !selected}
                             data-status={STATUS_ATTRIBUTE[seat.status]}

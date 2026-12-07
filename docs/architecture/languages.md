@@ -8,9 +8,10 @@ Code: `apps/web/src/i18n/` (locales, routing, request config, `Link`), `apps/web
 (the public pages), `apps/web/src/components/site/language-switch.tsx`.
 
 Built so far: the public pages under `/en/...` and `/hu/...`, the redirect of unprefixed paths to
-English, the language switch, and every text of the public pages in `messages/en.json`. Hungarian
-has no texts of its own yet (`messages/hu.json` is empty), so `/hu` pages read in English. Dates and
-prices are still formatted in English on every page.
+English, the language switch, and every text of the public pages in English (`messages/en.json`)
+and Hungarian (`messages/hu.json`): the header and footer, the home page, the events list, the event
+page with its seat map, waiting room, hold, checkout and order states, and their loading, empty and
+error messages. Dates, times and prices are formatted for the page's locale.
 
 ## Routing
 
@@ -50,11 +51,52 @@ page and records the segment's locale for the render (`setRequestLocale`).
   `LanguageSwitch`, `ApiStatus`, `Metadata`). Its shape types every `useTranslations` and
   `getTranslations` call (`i18n/global.d.ts`): a key missing from `en` fails typecheck.
 - `messages/<locale>.json` holds that locale's texts; `messagesFor` merges it over English, so a
-  key it lacks shows the English text instead of failing the page. It may not add keys English
+  key it lacks would show the English text instead of failing the page. It may not add keys English
   lacks (`i18n/messages.test.ts`).
+- `messages/hu.json` is complete: `app/[locale]/translations.test.ts` fails when a key is missing
+  from either file, when a text is left in English (only the brand and the language names read the
+  same in both), and when a translation drops or renames an ICU argument or tag.
 - Messages use ICU syntax: plurals (`{count, plural, one {# seat} other {# seats}}`), and rich
   text for markup inside a sentence (`<time>{date}</time>`, rendered with `t.rich`).
 - The admin pages are not translated and keep their texts in the components.
+
+## Dates, times and prices
+
+`formatDateTime(date, locale)` and `formatPrice(priceMinor, currency, locale)` (`lib/format.ts`)
+format with the page's locale, which a component reads with `useLocale()`. The amount and the
+currency are the event's own; only how they read changes:
+
+| Value            | `en`                    | `hu`                   |
+| ---------------- | ----------------------- | ---------------------- |
+| a date and time  | `Feb 1, 2027, 11:00 AM` | `2027. febr. 1. 11:00` |
+| 99.00 in EUR     | `€99.00`                | `99,00 EUR`            |
+| 1 250 000 in HUF | `HUF 1,250,000`         | `1 250 000 Ft`         |
+
+They call `Intl` directly rather than next-intl's `useFormatter`: the latter needs a configured time
+zone, and the pages show times in the visitor's own zone (the browser's), as before. The locale
+defaults to English, which the admin pages use.
+
+## How to add a text
+
+1. Add the key and its English text to `messages/en.json`, in the namespace of its area. The key
+   is then typed for `useTranslations` / `getTranslations`.
+2. Add the same key to every other message file (`messages/hu.json`) with its translation, keeping
+   the ICU arguments (`{count}`) and tags (`<time>`) of the English text.
+3. Render it with `t("key")` (or `t.rich` for markup) in the component; never write user-facing
+   text into a public component. A date, time or price goes through `lib/format.ts` with
+   `useLocale()`, never into the message as a preformatted English string.
+
+`app/[locale]/translations.test.ts` fails until step 2 is done.
+
+## How to add a language
+
+1. Add its code to `routing.locales` (`i18n/routing.ts`); the proxy then routes its prefix and the
+   language switch offers it.
+2. Create `messages/<code>.json` with every key of `en.json`, and add it to `translations` in
+   `i18n/messages.ts`.
+3. Add the language's own name under `LanguageSwitch` in every message file.
+4. Extend `app/[locale]/translations.test.ts` to check the new file as it checks `hu.json`, and
+   update the locale list in `i18n/messages.test.ts`.
 
 ## Links and the language switch
 

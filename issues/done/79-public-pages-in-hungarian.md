@@ -15,7 +15,9 @@ Spec: docs/specs/languages-and-catalog-cache.md
 
 **PR:** languages
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-07 on devflow/run-202612072009-languages (run 202612072009)
 
 - [ ] The `hu` message file has every key the `en` file has, and a test fails when a key is missing from either
 - [ ] The home, events, event and order pages under `/hu` show no English user-facing text, including the seat map's legend, the hold timer, the checkout and the waiting-room states and their error messages

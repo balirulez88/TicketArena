@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import { formatDateTime, formatPrice } from "@/lib/format";
 import type { AppRouter } from "@/server/routers/_app";
@@ -26,10 +26,11 @@ function isMissing(code: string | undefined): boolean {
 
 function Outcome({ order }: { readonly order: Order }) {
   const t = useTranslations("Order");
+  const locale = useLocale();
   switch (order.status) {
     case "PENDING_PAYMENT":
       return t.rich("pending", {
-        date: formatDateTime(order.paymentDeadline),
+        date: formatDateTime(order.paymentDeadline, locale),
         time: (chunks) => <time dateTime={order.paymentDeadline.toISOString()}>{chunks}</time>,
       });
     case "CONFIRMED":
@@ -72,6 +73,7 @@ export function OrderStatus({
 }) {
   const trpc = useTRPC();
   const t = useTranslations("Order");
+  const locale = useLocale();
   const query = useQuery(
     trpc.booking.getOrder.queryOptions(
       { orderId },
@@ -109,7 +111,10 @@ export function OrderStatus({
         <Outcome order={order} />
       </p>
       <p className="text-sm">
-        {t("summary", { count: tickets, total: formatPrice(order.totalMinor, order.currency) })}
+        {t("summary", {
+          count: tickets,
+          total: formatPrice(order.totalMinor, order.currency, locale),
+        })}
       </p>
       {refund === null ? null : (
         <p role="note" aria-label={t("refundsLabel")} className="text-muted-foreground text-sm">

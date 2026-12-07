@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { HoldControls } from "@/components/hold/hold-controls";
 import { QUEUE_POLL_MS, QueuePanel, useQueueStatus } from "@/components/queue/queue-room";
 import { SeatMap } from "@/components/seat-map/seat-map";
@@ -27,6 +27,7 @@ type EventDetail = inferRouterOutputs<AppRouter>["events"]["get"];
 
 function EventDetails({ event }: { readonly event: EventDetail }) {
   const t = useTranslations("EventPage");
+  const locale = useLocale();
   return (
     <Card>
       <CardHeader>
@@ -49,7 +50,7 @@ function EventDetails({ event }: { readonly event: EventDetail }) {
             {event.sections.map((section) => (
               <TableRow key={section.id}>
                 <TableCell>{section.name}</TableCell>
-                <TableCell>{formatPrice(section.priceMinor, section.currency)}</TableCell>
+                <TableCell>{formatPrice(section.priceMinor, section.currency, locale)}</TableCell>
               </TableRow>
             ))}
           </TableBody>

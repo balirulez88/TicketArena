@@ -260,8 +260,10 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
 - **Languages:** the public pages live under `app/[locale]/` and are served as `/en/...` and
   `/hu/...`; an unprefixed public path redirects (307) to the same path under `/en`, and `/admin`
   and `/api` stay outside the locale routing, in English. Their texts come from
-  `apps/web/messages` (`en.json` complete, other locales fall back to English), and links between
-  them use `Link` from `@/i18n/navigation`, which keeps the current locale. See
+  `apps/web/messages` (`en.json` and `hu.json` both complete, so `/hu` pages read in Hungarian),
+  dates, times and prices are formatted with the page's locale (`lib/format.ts`; the amount and
+  currency are the event's own, EUR stays EUR), and links between them use `Link` from
+  `@/i18n/navigation`, which keeps the current locale. See
   [languages](languages.md) and [ADR 0029](../adr/0029-locale-prefixed-routes-with-next-intl.md).
 
 - **Layout and theme:** the root layout renders `SiteShell` (`components/site/site-shell.tsx`)
@@ -474,5 +476,5 @@ exits, so its rows stay `PENDING` for the next start.
 ## Children
 
 - [Waiting room](waiting-room.md): queue keys, Lua scripts, ordering invariants, `queue.*` API.
-- [Languages](languages.md): locale-prefixed routes, the proxy's locale step, message files, the
-  language switch.
+- [Languages](languages.md): locale-prefixed routes, the proxy's locale step, message files,
+  locale formatting of dates and prices, the language switch.

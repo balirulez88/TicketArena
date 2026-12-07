@@ -1170,3 +1170,35 @@ When does the server close a connection?
 Assumed: At about 240 s, below Vercel's 300 s limit on every plan; the route opts in to supportsCancellation
 
 Answer: (open)
+
+## 2026-12-07 20:30 ticket 78
+
+Which next-intl version?
+
+Assumed: 4.4.0 pinned: later versions need @swc/core/@parcel/watcher build scripts that pnpm refuses without editing pnpm-workspace.yaml (not owned); cost is a typescript ^5 peer warning
+
+Answer: (open)
+
+## 2026-12-07 20:30 ticket 78
+
+next-intl middleware or own locale routing in the proxy?
+
+Assumed: Own small pure routeLocale in proxy.ts (next-intl middleware cannot load under vitest without editing vitest.config.ts); locale passed to the root layout in x-ticketarena-locale, client value dropped; no browser detection, no locale cookie
+
+Answer: (open)
+
+## 2026-12-07 20:30 ticket 78
+
+How does the shared root layout get <html lang> for admin and public pages?
+
+Assumed: From the proxy header; admin is English; the language switch is a full page load (<a>) and is hidden outside locale paths; all pages now render dynamically
+
+Answer: (open)
+
+## 2026-12-07 20:30 ticket 78
+
+Which paths are outside locale routing?
+
+Assumed: /api, /admin, /_next, /_vercel and paths whose last segment has a dot; /administrators is locale-routed; an unknown prefix /de/x redirects to /en/de/x which is 404
+
+Answer: (open)

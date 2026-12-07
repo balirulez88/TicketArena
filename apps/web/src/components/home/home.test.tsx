@@ -5,6 +5,7 @@ import { createTRPCClient, httpLink } from "@trpc/client";
 import { type ReactNode, useEffect } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider, useTRPC } from "@/trpc/react";
 import { FeaturedEvents } from "./featured-events";
@@ -50,12 +51,14 @@ function renderWithApi(
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        {before}
-        <FeaturedEvents />
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          {before}
+          <FeaturedEvents />
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
   );
   return queryClient;
 }
@@ -143,7 +146,7 @@ describe("FeaturedEvents", () => {
 
     const card = await screen.findByRole("article", { name: "Arena Night" });
     expect(within(card).getByRole("link", { name: "Arena Night" }).getAttribute("href")).toBe(
-      `/events/${arena?.id}`,
+      `/en/events/${arena?.id}`,
     );
     expect(card.textContent).toContain("Arena Night Hall");
     expect(card.textContent).toContain("On sale now");
@@ -240,7 +243,7 @@ describe("FeaturedEvents", () => {
     renderWithEvents([event("Arena Night", "2027-02-01T10:00:00.000Z")]);
 
     expect((await screen.findByRole("link", { name: "All events" })).getAttribute("href")).toBe(
-      "/events",
+      "/en/events",
     );
   });
 
@@ -249,6 +252,8 @@ describe("FeaturedEvents", () => {
 
     expect(await screen.findByText("No events yet.")).toBeTruthy();
     expect(screen.queryAllByRole("article")).toEqual([]);
-    expect(screen.getByRole("link", { name: "All events" }).getAttribute("href")).toBe("/events");
+    expect(screen.getByRole("link", { name: "All events" }).getAttribute("href")).toBe(
+      "/en/events",
+    );
   });
 });

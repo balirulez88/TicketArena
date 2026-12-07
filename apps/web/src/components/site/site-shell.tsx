@@ -1,9 +1,11 @@
 import { Ticket } from "lucide-react";
-import Link from "next/link";
+import { useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import { ThemeProvider } from "@/components/theme/theme-provider";
 import { ThemeSwitch } from "@/components/theme/theme-switch";
 import { buttonVariants } from "@/components/ui/button";
+import { Link } from "@/i18n/navigation";
+import { LanguageSwitch } from "./language-switch";
 
 /**
  * The frame every page shares, rendered once by the root layout: pages render only their own
@@ -22,34 +24,37 @@ export function SiteShell({ children }: { readonly children: ReactNode }) {
 }
 
 function SiteHeader() {
+  const t = useTranslations("Site");
   return (
     <header className="border-b bg-background">
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4">
         <Link
           href="/"
-          aria-label="TicketArena home"
+          aria-label={t("homeLabel")}
           className="flex items-center gap-2 font-semibold text-lg tracking-tight"
         >
           <Ticket aria-hidden="true" className="size-5" />
-          TicketArena
+          {t("brand")}
         </Link>
-        <nav aria-label="Main" className="flex items-center gap-2">
-          <Link href="/events" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-            Events
-          </Link>
+        <div className="flex items-center gap-2">
+          <nav aria-label={t("mainNav")} className="flex items-center gap-2">
+            <Link href="/events" className={buttonVariants({ variant: "ghost", size: "sm" })}>
+              {t("events")}
+            </Link>
+          </nav>
+          <LanguageSwitch />
           <ThemeSwitch />
-        </nav>
+        </div>
       </div>
     </header>
   );
 }
 
 function SiteFooter() {
+  const t = useTranslations("Site");
   return (
     <footer className="border-t">
-      <p className="mx-auto max-w-6xl px-4 py-6 text-muted-foreground text-sm">
-        TicketArena: fair ticket sales behind a digital waiting room.
-      </p>
+      <p className="mx-auto max-w-6xl px-4 py-6 text-muted-foreground text-sm">{t("footer")}</p>
     </footer>
   );
 }

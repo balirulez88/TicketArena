@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
+import { useTranslations } from "next-intl";
 import { HoldControls } from "@/components/hold/hold-controls";
 import { QUEUE_POLL_MS, QueuePanel, useQueueStatus } from "@/components/queue/queue-room";
 import { SeatMap } from "@/components/seat-map/seat-map";
@@ -25,6 +26,7 @@ import { useSeatMapStream } from "./use-seat-map-stream";
 type EventDetail = inferRouterOutputs<AppRouter>["events"]["get"];
 
 function EventDetails({ event }: { readonly event: EventDetail }) {
+  const t = useTranslations("EventPage");
   return (
     <Card>
       <CardHeader>
@@ -36,11 +38,11 @@ function EventDetails({ event }: { readonly event: EventDetail }) {
       <CardContent className="flex flex-col gap-4">
         <OnSaleStatus onSaleAt={event.onSaleAt} />
         <Table>
-          <TableCaption>Prices per section</TableCaption>
+          <TableCaption>{t("prices")}</TableCaption>
           <TableHeader>
             <TableRow>
-              <TableHead scope="col">Section</TableHead>
-              <TableHead scope="col">Price</TableHead>
+              <TableHead scope="col">{t("section")}</TableHead>
+              <TableHead scope="col">{t("price")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -74,6 +76,7 @@ function EventSeats({
 }) {
   const trpc = useTRPC();
   const live = useSeatMapStream(eventId, admitted);
+  const t = useTranslations("EventPage");
   const seatMap = useQuery(
     trpc.seats.map.queryOptions(
       { eventId },
@@ -89,12 +92,12 @@ function EventSeats({
   );
 
   if (seatMap.isPending) {
-    return <p className="text-muted-foreground">Loading seats…</p>;
+    return <p className="text-muted-foreground">{t("seatsLoading")}</p>;
   }
   if (seatMap.data === undefined) {
     return (
       <p role="alert" className="text-destructive">
-        Seats could not be loaded.
+        {t("seatsFailed")}
       </p>
     );
   }
@@ -102,7 +105,7 @@ function EventSeats({
     <>
       {seatMap.isError && !live ? (
         <p role="status" className="text-muted-foreground text-sm">
-          The seat map could not be refreshed; it shows the last known seats.
+          {t("seatsStale")}
         </p>
       ) : null}
       <SeatMap seats={seatMap.data.seats} />
@@ -114,12 +117,13 @@ function EventSeats({
 /** Joining the queue, the queue room, and the seat map with holding once admitted. */
 function BuyingFlow({ eventId }: { readonly eventId: string }) {
   const queue = useQueueStatus(eventId);
+  const t = useTranslations("EventPage");
   return (
     <>
       <QueuePanel eventId={eventId} queue={queue} />
       <section aria-labelledby="seat-map-heading" className="flex flex-col gap-4">
         <h2 id="seat-map-heading" className="font-semibold text-xl">
-          Seat map
+          {t("seatMap")}
         </h2>
         <EventSeats eventId={eventId} admitted={queue.phase === "ADMITTED"} />
       </section>
@@ -135,16 +139,17 @@ function isMissing(code: string | undefined): boolean {
 export function EventPage({ eventId }: { readonly eventId: string }) {
   const trpc = useTRPC();
   const event = useQuery(trpc.events.get.queryOptions({ eventId }));
+  const t = useTranslations("EventPage");
 
   if (event.isPending) {
-    return <p className="text-muted-foreground">Loading event…</p>;
+    return <p className="text-muted-foreground">{t("loading")}</p>;
   }
   // Only a first load without data replaces the page: a failed refetch keeps the event, and the
   // buying flow under it, on screen.
   if (event.data === undefined) {
     return (
       <p role="alert" className="text-destructive">
-        {isMissing(event.error?.data?.code) ? "Event not found." : "Event could not be loaded."}
+        {isMissing(event.error?.data?.code) ? t("notFound") : t("loadFailed")}
       </p>
     );
   }

@@ -2,6 +2,7 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test } from "vitest";
+import { TestIntlProvider } from "@/i18n/testing";
 import { SeatMap, type SeatMapSeat } from "./seat-map";
 import { SeatSelectionProvider } from "./seat-selection";
 
@@ -25,6 +26,7 @@ function renderSeatMap(seats: readonly SeatMapSeat[]) {
     <SeatSelectionProvider>
       <SeatMap seats={seats} />
     </SeatSelectionProvider>,
+    { wrapper: TestIntlProvider },
   );
 }
 
@@ -284,6 +286,7 @@ describe("SeatMap drawing", () => {
       <SeatSelectionProvider>
         <SeatMap seats={seats} />
       </SeatSelectionProvider>,
+      { wrapper: TestIntlProvider },
     );
     const button = seatButton("Section Floor, row A, seat 1, €45.00, available");
     button.focus();
@@ -309,6 +312,7 @@ describe("SeatMap selection on the drawn map", () => {
       <SeatSelectionProvider>
         <SeatMap seats={seats} />
       </SeatSelectionProvider>,
+      { wrapper: TestIntlProvider },
     );
     await user.click(seatButton("Section Floor, row A, seat 1, €45.00, available"));
 

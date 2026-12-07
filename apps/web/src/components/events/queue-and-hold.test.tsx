@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { createTRPCClient, httpLink } from "@trpc/client";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
 import { EventPage } from "./event-page";
@@ -179,11 +180,13 @@ function renderEventPage(
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   const { unmount } = render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        <EventPage eventId={EVENT_ID} />
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          <EventPage eventId={EVENT_ID} />
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
     { reactStrictMode },
   );
   return { queryClient, unmount };

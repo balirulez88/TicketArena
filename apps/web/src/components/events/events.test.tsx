@@ -5,6 +5,8 @@ import { createTRPCClient, httpLink } from "@trpc/client";
 import type { ReactNode } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Locale } from "@/i18n/routing";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
 import { EventPage } from "./event-page";
@@ -103,17 +105,19 @@ function notFound(message: string): Response {
   return Response.json({ error: superjson.serialize(error) }, { status: 404 });
 }
 
-function renderWithApi(ui: ReactNode) {
+function renderWithApi(ui: ReactNode, locale: Locale = "en") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const trpcClient = createTRPCClient<AppRouter>({
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        {ui}
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider locale={locale}>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          {ui}
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
   );
 }
 
@@ -132,9 +136,9 @@ describe("EventsList", () => {
     renderWithApi(<EventsList />);
 
     const arena = await screen.findByRole("link", { name: "Arena Night" });
-    expect(arena.getAttribute("href")).toBe(`/events/${ON_SALE_EVENT}`);
+    expect(arena.getAttribute("href")).toBe(`/en/events/${ON_SALE_EVENT}`);
     expect(screen.getByRole("link", { name: "Summer Gala" }).getAttribute("href")).toBe(
-      `/events/${UPCOMING_EVENT}`,
+      `/en/events/${UPCOMING_EVENT}`,
     );
 
     const [first, second] = screen.getAllByRole("listitem");
@@ -143,6 +147,13 @@ describe("EventsList", () => {
     expect(second?.textContent).toContain("Opera House");
     expect(second?.textContent).toContain("Upcoming");
     expect(second?.textContent).toContain("Apr 1, 2027");
+  });
+
+  test("on a Hungarian page an event card links to the event's Hungarian page", async () => {
+    renderWithApi(<EventsList />, "hu");
+
+    const arena = await screen.findByRole("link", { name: "Arena Night" });
+    expect(arena.getAttribute("href")).toBe(`/hu/events/${ON_SALE_EVENT}`);
   });
 
   test("renders every event as an event card", async () => {

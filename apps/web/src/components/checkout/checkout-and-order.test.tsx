@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EventPage } from "@/components/events/event-page";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
 import { OrderStatus } from "./order-status";
@@ -160,11 +161,13 @@ function renderWithApi(ui: ReactNode) {
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        {ui}
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          {ui}
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
   );
 }
 
@@ -586,7 +589,7 @@ describe("Order status", () => {
       within(status)
         .getByRole("link", { name: /order status page/i })
         .getAttribute("href"),
-    ).toBe(`/orders/${ORDER_ID}`);
+    ).toBe(`/en/orders/${ORDER_ID}`);
   });
 
   test("polls getOrder every 2 s until a final state, then stops", async () => {

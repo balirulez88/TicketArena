@@ -26,7 +26,7 @@ function seat(page: Page, row: string, number: number, status?: string) {
 }
 
 async function openEvent(page: Page): Promise<void> {
-  await page.goto("/events");
+  await page.goto("/en/events");
   await page.getByRole("link", { name: EVENT }).click();
   await expect(page.getByRole("heading", { name: EVENT })).toBeVisible();
 }
@@ -49,7 +49,7 @@ test("two buyers queue, one buys a seat the other then sees taken", async ({ buy
   const a = await buyer();
   const b = await buyer();
 
-  await a.page.goto("/events");
+  await a.page.goto("/en/events");
   await expect(a.page.getByRole("link", { name: EVENT })).toBeVisible();
   await capture(a.page, "01-events", "event list, both events listed");
 

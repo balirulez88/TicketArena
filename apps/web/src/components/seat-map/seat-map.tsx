@@ -1,6 +1,7 @@
 "use client";
 
 import type { inferRouterOutputs } from "@trpc/server";
+import { useTranslations } from "next-intl";
 import { type KeyboardEvent, useRef } from "react";
 import { formatPrice } from "@/lib/format";
 import type { AppRouter } from "@/server/routers/_app";
@@ -9,12 +10,14 @@ import { MAX_SELECTED_SEATS, useSeatSelection } from "./seat-selection";
 export type SeatMapSeat = inferRouterOutputs<AppRouter>["seats"]["map"]["seats"][number];
 export type SeatStatus = SeatMapSeat["status"];
 
-const STATUS_LABEL: Record<SeatStatus, string> = {
+const STATUS_KEY = {
   AVAILABLE: "available",
   HELD: "held",
-  IN_CHECKOUT: "in checkout",
+  IN_CHECKOUT: "inCheckout",
   SOLD: "sold",
-};
+} as const satisfies Record<SeatStatus, string>;
+
+type SeatMapTranslator = ReturnType<typeof useTranslations<"SeatMap">>;
 
 type SectionLayout = {
   readonly name: string;
@@ -41,9 +44,14 @@ function layoutSections(seats: readonly SeatMapSeat[]): SectionLayout[] {
   });
 }
 
-function seatLabel(seat: SeatMapSeat): string {
-  const price = formatPrice(seat.priceMinor, seat.currency);
-  return `Section ${seat.section}, row ${seat.row}, seat ${seat.number}, ${price}, ${STATUS_LABEL[seat.status]}`;
+function seatLabel(seat: SeatMapSeat, t: SeatMapTranslator): string {
+  return t("seatLabel", {
+    section: seat.section,
+    row: seat.row,
+    number: seat.number,
+    price: formatPrice(seat.priceMinor, seat.currency),
+    status: t(STATUS_KEY[seat.status]),
+  });
 }
 
 function nearestByNumber(row: readonly SeatMapSeat[], number: number): SeatMapSeat | undefined {
@@ -95,16 +103,17 @@ const STATUS_ATTRIBUTE: Record<SeatStatus, string> = {
 
 /** "Held" also stands for in-checkout seats: both are drawn alike, only sold seats look final. */
 const LEGEND = [
-  { label: "Available", status: "available", selected: false },
-  { label: "Selected", status: "available", selected: true },
-  { label: "Held", status: "held", selected: false },
-  { label: "Sold", status: "sold", selected: false },
+  { label: "legendAvailable", status: "available", selected: false },
+  { label: "legendSelected", status: "available", selected: true },
+  { label: "legendHeld", status: "held", selected: false },
+  { label: "legendSold", status: "sold", selected: false },
 ] as const;
 
 function SeatLegend() {
+  const t = useTranslations("SeatMap");
   return (
     <ul
-      aria-label="Seat legend"
+      aria-label={t("legendLabel")}
       className="flex flex-wrap items-center gap-4 text-muted-foreground text-sm"
     >
       {LEGEND.map((entry) => (
@@ -115,7 +124,7 @@ function SeatLegend() {
             data-status={entry.status}
             data-selected={entry.selected}
           />
-          {entry.label}
+          {t(entry.label)}
         </li>
       ))}
     </ul>
@@ -135,6 +144,7 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
   const limitReached = useSeatSelection((state) => state.limitReached);
   const toggleSeat = useSeatSelection((state) => state.toggleSeat);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
+  const t = useTranslations("SeatMap");
 
   function moveFocus(
     event: KeyboardEvent<HTMLButtonElement>,
@@ -156,8 +166,8 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p role="status" className="text-muted-foreground text-sm">
-          {selectedSeatIds.length} of {MAX_SELECTED_SEATS} seats selected.
-          {limitReached && ` You can select up to ${MAX_SELECTED_SEATS} seats.`}
+          {t("selected", { count: selectedSeatIds.length, max: MAX_SELECTED_SEATS })}
+          {limitReached && ` ${t("limitReached", { max: MAX_SELECTED_SEATS })}`}
         </p>
         <SeatLegend />
       </div>
@@ -166,7 +176,7 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
           aria-hidden="true"
           className="w-full max-w-md rounded-b-[2rem] bg-primary/85 py-2 text-center font-semibold text-primary-foreground text-xs uppercase tracking-[0.3em]"
         >
-          Stage
+          {t("stage")}
         </div>
         <div className="flex w-full flex-wrap items-start justify-center gap-6">
           {sections.map((section) => (
@@ -174,13 +184,13 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
               key={section.name}
               className="flex min-w-0 max-w-full flex-col gap-1.5 overflow-x-auto rounded-xl border bg-card px-4 pt-1 pb-4 text-card-foreground shadow-sm"
             >
-              <legend className="px-2 font-medium">Section {section.name}</legend>
+              <legend className="px-2 font-medium">{t("section", { name: section.name })}</legend>
               {section.rows.map((row, rowIndex) => {
                 const rowName = row[0]?.row ?? "";
                 return (
                   <fieldset
                     key={rowName}
-                    aria-label={`Row ${rowName}`}
+                    aria-label={t("row", { row: rowName })}
                     className="flex items-center gap-2"
                   >
                     <span
@@ -206,7 +216,7 @@ export function SeatMap({ seats }: { readonly seats: readonly SeatMapSeat[] }) {
                               }
                             }}
                             type="button"
-                            aria-label={seatLabel(seat)}
+                            aria-label={seatLabel(seat, t)}
                             aria-pressed={selected}
                             aria-disabled={seat.status !== "AVAILABLE" && !selected}
                             data-status={STATUS_ATTRIBUTE[seat.status]}

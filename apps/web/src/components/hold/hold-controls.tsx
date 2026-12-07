@@ -2,13 +2,14 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
-import Link from "next/link";
+import { useTranslations } from "next-intl";
 import { useCallback, useEffect, useState } from "react";
 import { checkoutFailure } from "@/components/checkout/checkout-failure";
 import { CheckoutForm } from "@/components/checkout/checkout-form";
 import { OrderStatus } from "@/components/checkout/order-status";
 import type { SeatMapSeat } from "@/components/seat-map/seat-map";
 import { MAX_SELECTED_SEATS, useSeatSelection } from "@/components/seat-map/seat-selection";
+import { Link } from "@/i18n/navigation";
 import type { AppRouter } from "@/server/routers/_app";
 import { useTRPC } from "@/trpc/react";
 import { type HoldFailure, holdFailure } from "./hold-failure";
@@ -21,29 +22,35 @@ type Notice = "RELEASED" | "EXPIRED" | "CHECKOUT_EXPIRED";
 const buttonClass =
   "w-fit rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-50";
 
-function seatName(seatId: string, seats: readonly SeatMapSeat[]): string {
+type HoldTranslator = ReturnType<typeof useTranslations<"Hold">>;
+
+function seatName(seatId: string, seats: readonly SeatMapSeat[], t: HoldTranslator): string {
   const seat = seats.find((candidate) => candidate.id === seatId);
   return seat === undefined
-    ? "a seat no longer on the map"
-    : `Section ${seat.section}, row ${seat.row}, seat ${seat.number}`;
+    ? t("seatGone")
+    : t("seatName", { section: seat.section, row: seat.row, number: seat.number });
 }
 
-function failureMessage(failure: HoldFailure, seats: readonly SeatMapSeat[]): string {
+function failureMessage(
+  failure: HoldFailure,
+  seats: readonly SeatMapSeat[],
+  t: HoldTranslator,
+): string {
   switch (failure.kind) {
     case "SEAT_UNAVAILABLE":
-      return `Some of your seats were just taken: ${failure.seatIds
-        .map((seatId) => seatName(seatId, seats))
-        .join("; ")}. Please choose other seats.`;
+      return t("seatUnavailable", {
+        seats: failure.seatIds.map((seatId) => seatName(seatId, seats, t)).join("; "),
+      });
     case "LIMIT_EXCEEDED":
-      return `You can have at most ${MAX_SELECTED_SEATS} seats for this event, counting seats you already hold or bought.`;
+      return t("limitExceeded", { max: MAX_SELECTED_SEATS });
     case "BOOKING_BUSY":
-      return "Booking is busy right now. Please try again in a moment.";
+      return t("bookingBusy");
     case "FORBIDDEN":
-      return "Your admission is no longer valid. Please join the queue again.";
+      return t("forbidden");
     case "NOT_ON_SALE":
-      return "Tickets for this event are not on sale yet.";
+      return t("notOnSale");
     case "OTHER":
-      return "Your seats could not be held. Please try again.";
+      return t("failed");
   }
 }
 
@@ -84,6 +91,7 @@ function ActiveHold({
   readonly onCheckoutExpired: () => void;
 }) {
   const trpc = useTRPC();
+  const t = useTranslations("Hold");
   const release = useMutation(
     trpc.booking.releaseHold.mutationOptions({
       onSuccess: onReleased,
@@ -108,15 +116,15 @@ function ActiveHold({
   }, [remainingMs, checkoutUnresolved, onExpired]);
 
   return (
-    <section aria-label="Your hold" className="flex flex-col gap-3 rounded-xl border p-4">
-      <h2 className="font-semibold text-xl">Your seats are held</h2>
+    <section aria-label={t("yourHold")} className="flex flex-col gap-3 rounded-xl border p-4">
+      <h2 className="font-semibold text-xl">{t("held")}</h2>
       <ul className="text-sm">
         {hold.seatIds.map((seatId) => (
-          <li key={seatId}>{seatName(seatId, seats)}</li>
+          <li key={seatId}>{seatName(seatId, seats, t)}</li>
         ))}
       </ul>
       <p>
-        Time left:{" "}
+        {t("timeLeft")}{" "}
         <span role="timer" className="font-mono">
           {formatRemaining(remainingMs)}
         </span>
@@ -127,11 +135,11 @@ function ActiveHold({
         disabled={release.isPending}
         onClick={() => release.mutate({ holdId: hold.id })}
       >
-        Release seats
+        {t("release")}
       </button>
       {release.isError ? (
         <p role="alert" className="text-destructive text-sm">
-          The seats could not be released. Please try again.
+          {t("releaseFailed")}
         </p>
       ) : null}
       <CheckoutForm
@@ -167,6 +175,7 @@ export function HoldControls({
   readonly admitted: boolean;
 }) {
   const trpc = useTRPC();
+  const t = useTranslations("Hold");
   const queryClient = useQueryClient();
   const selectedSeatIds = useSeatSelection((state) => state.selectedSeatIds);
   const clearSelection = useSeatSelection((state) => state.clear);
@@ -251,7 +260,7 @@ export function HoldControls({
     return (
       <OrderStatus orderId={orderId}>
         <Link href={`/orders/${orderId}`} className="text-sm underline">
-          Open the order status page
+          {t("openOrder")}
         </Link>
       </OrderStatus>
     );
@@ -282,28 +291,27 @@ export function HoldControls({
             hold.mutate({ eventId, seatIds: [...selectedSeatIds] });
           }}
         >
-          Hold {count} {count === 1 ? "seat" : "seats"}
+          {t("hold", { count })}
         </button>
       ) : null}
       {hold.isError ? (
         <p role="alert" className="text-destructive text-sm">
-          {failureMessage(holdFailure(hold.error), seats)}
+          {failureMessage(holdFailure(hold.error), seats, t)}
         </p>
       ) : null}
       {notice === "RELEASED" ? (
         <p role="status" className="text-muted-foreground text-sm">
-          Seats released.
+          {t("released")}
         </p>
       ) : null}
       {notice === "EXPIRED" ? (
         <p role="alert" className="text-destructive text-sm">
-          Your hold expired and its seats were released. Please choose seats again.
+          {t("expired")}
         </p>
       ) : null}
       {notice === "CHECKOUT_EXPIRED" ? (
         <p role="alert" className="text-destructive text-sm">
-          Your hold expired before your order was placed, and its seats were released. Please choose
-          seats again.
+          {t("checkoutExpired")}
         </p>
       ) : null}
     </div>

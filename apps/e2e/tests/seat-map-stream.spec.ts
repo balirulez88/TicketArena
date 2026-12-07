@@ -25,7 +25,7 @@ async function expectSeatTransition(
 }
 
 async function openEventAndGetAdmitted(page: Page): Promise<void> {
-  await page.goto("/events");
+  await page.goto("/en/events");
   await page.getByRole("link", { name: EVENT }).click();
   await page.getByRole("button", { name: "Join the queue" }).click();
   await expect(page.getByRole("status", { name: "Admission" })).toBeVisible({

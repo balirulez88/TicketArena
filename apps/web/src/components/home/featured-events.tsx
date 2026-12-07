@@ -2,10 +2,11 @@
 
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
-import Link from "next/link";
+import { useTranslations } from "next-intl";
 import { useEffect, useReducer } from "react";
 import { EventCard, type EventSummary } from "@/components/events/event-card";
 import { buttonVariants } from "@/components/ui/button";
+import { Link } from "@/i18n/navigation";
 import { useTRPC } from "@/trpc/react";
 
 const FEATURED_COUNT = 3;
@@ -56,15 +57,16 @@ function useClockWithWakeUp(events: readonly EventSummary[] | undefined): number
 export function FeaturedEvents() {
   const trpc = useTRPC();
   const events = useQuery(trpc.events.list.queryOptions());
+  const t = useTranslations("Home");
 
   return (
     <section aria-labelledby="featured-events" className="flex flex-col gap-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <h2 id="featured-events" className="font-semibold text-2xl tracking-tight">
-          Featured events
+          {t("featured")}
         </h2>
         <Link href="/events" className={buttonVariants({ variant: "outline", size: "sm" })}>
-          All events
+          {t("allEvents")}
           <ArrowRight aria-hidden="true" />
         </Link>
       </div>
@@ -75,19 +77,20 @@ export function FeaturedEvents() {
 
 function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary[], unknown> }) {
   const now = useClockWithWakeUp(events.data);
+  const t = useTranslations("Events");
   if (events.isPending) {
-    return <p className="text-muted-foreground">Loading events…</p>;
+    return <p className="text-muted-foreground">{t("loading")}</p>;
   }
   if (events.isError) {
     return (
       <p role="alert" className="text-destructive">
-        Events could not be loaded.
+        {t("loadFailed")}
       </p>
     );
   }
   const featured = pickFeatured(events.data, now);
   if (featured.length === 0) {
-    return <p className="text-muted-foreground">No events yet.</p>;
+    return <p className="text-muted-foreground">{t("empty")}</p>;
   }
   return (
     <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">

@@ -1202,3 +1202,11 @@ Are Redis errors other than RedisUnavailableError skipped too?
 Assumed: Yes: any cache error is skipped and logged once per request; after a failed read no write is tried
 
 Answer: (open)
+
+## 2026-12-07 20:29 ticket 80
+
+What does 'an invalid CATALOG_CACHE_TTL_MS fails at start' mean when no startup hook runs parseServerEnv and a catalog request must never fail because of the cache?
+
+Assumed: parseServerEnv/parseCatalogCacheEnv throw naming the variable; the running app logs the variable once at first use and serves the catalog from Postgres with the cache off
+
+Answer: (open)

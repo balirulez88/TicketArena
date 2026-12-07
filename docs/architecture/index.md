@@ -202,7 +202,8 @@ created on first call from `DATABASE_URL` and `DATABASE_DRIVER` (`neon`, the def
 Postgres; `parseDatabaseEnv` validates only these two and refuses a direct `*.neon.tech` host:
 the web app must use the `-pooler` endpoint). A missing
 event is a `NOT_FOUND` tRPC error. Integration tests run against real Postgres. See
-[database](../database/index.md).
+[database](../database/index.md). `events.list` and `events.get` read through the
+[catalog cache](catalog-cache.md) in Redis first and fall back to Postgres when it fails.
 
 ### Catalog rate limit
 
@@ -467,3 +468,5 @@ exits, so its rows stay `PENDING` for the next start.
 ## Children
 
 - [Waiting room](waiting-room.md): queue keys, Lua scripts, ordering invariants, `queue.*` API.
+- [Catalog cache](catalog-cache.md): read-through Redis cache of `events.list` / `events.get`,
+  keys, expiry, outage behaviour.

@@ -17,7 +17,9 @@ Spec: docs/specs/languages-and-catalog-cache.md
 
 **PR:** catalog-cache
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-07 on devflow/run-202612072009-catalog-cache (run 202612072009)
 
 - [ ] A second `events.list` within the expiry is answered without a database query, and the same holds for `events.get` of one event; a test counts the database calls
 - [ ] After the expiry the next call reads Postgres again and returns the changed catalog (time is injected in the test, not waited for)

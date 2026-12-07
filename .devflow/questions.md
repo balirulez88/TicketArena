@@ -1170,3 +1170,35 @@ When does the server close a connection?
 Assumed: At about 240 s, below Vercel's 300 s limit on every plan; the route opts in to supportsCancellation
 
 Answer: (open)
+
+## 2026-12-07 20:22 ticket 80
+
+Must router tests that build the tRPC context by hand provide the catalog cache?
+
+Assumed: No: TRPCContext.catalogCache is optional; without it events.ts reads Postgres directly; createContextServices always provides it
+
+Answer: (open)
+
+## 2026-12-07 20:22 ticket 80
+
+Name, unit and default of the expiry?
+
+Assumed: CATALOG_CACHE_TTL_MS, milliseconds, default 30000; keys catalog:events and catalog:event:<eventId> in the waiting-room Redis on a separate lazy connection
+
+Answer: (open)
+
+## 2026-12-07 20:22 ticket 80
+
+Is the cache on when REDIS_URL is not set?
+
+Assumed: No: the cache is off and nothing is logged (build without settings, existing log-line tests)
+
+Answer: (open)
+
+## 2026-12-07 20:22 ticket 80
+
+Are Redis errors other than RedisUnavailableError skipped too?
+
+Assumed: Yes: any cache error is skipped and logged once per request; after a failed read no write is tried
+
+Answer: (open)

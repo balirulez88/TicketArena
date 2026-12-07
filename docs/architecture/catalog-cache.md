@@ -43,8 +43,10 @@ schema (written before a schema change) is a miss and is overwritten. An unknown
 
 ## Expiry
 
-`CATALOG_CACHE_TTL_MS`, a positive integer in ms, default 30,000; validated by `parseServerEnv` and
-`parseCatalogCacheEnv`, whose message names the variable. There is no invalidation: a re-seed or the
+`CATALOG_CACHE_TTL_MS`, a positive integer in ms, default 30,000; validated by `parseServerEnv`,
+`parseCatalogCacheEnv` and `parseCatalogCacheExpiryEnv`, whose message names the variable. An
+invalid value stops the app: `register` in `apps/web/src/instrumentation.ts` checks it when the
+server starts, and `createCatalogCache` when the cache is built. There is no invalidation: a re-seed or the
 load-test fixture shows up after at most one expiry (ADR 0030).
 
 ## Outage behaviour
@@ -60,8 +62,9 @@ A catalog request never fails because of the cache.
   `catalog cache skipped: Redis refused the command`.
 - **No `REDIS_URL`:** the cache is off and nothing is logged (a build or test context without
   Redis is not misconfigured for an optimisation).
-- **`REDIS_URL` or `CATALOG_CACHE_TTL_MS` set but invalid:** logged once, at the first catalog
-  request, naming the variable; the cache stays off for the process.
+- **`REDIS_URL` or a Redis timeout set but invalid:** logged once, at the first catalog request,
+  naming the variable; the cache stays off for the process. (An invalid `CATALOG_CACHE_TTL_MS` is a
+  configuration error and stops the app at start; see Expiry.)
 
 The Redis-outage behaviour of the other procedures is unchanged (see
 [waiting room](waiting-room.md)).

@@ -1209,4 +1209,4 @@ What does 'an invalid CATALOG_CACHE_TTL_MS fails at start' mean when no startup 
 
 Assumed: parseServerEnv/parseCatalogCacheEnv throw naming the variable; the running app logs the variable once at first use and serves the catalog from Postgres with the cache off
 
-Answer: (open)
+Answer: superseded in review (balazsn88 on PR #39): an invalid value stops the app; instrumentation.ts register() checks it at server start and createCatalogCache when the cache is built

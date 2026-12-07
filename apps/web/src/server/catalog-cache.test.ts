@@ -66,13 +66,21 @@ function cacheOver(env: Record<string, string>, logger: Logger, prefix: string) 
 }
 
 describe("createCatalogCache", () => {
-  test("an invalid CATALOG_CACHE_TTL_MS turns the cache off: loads every time and logs the variable once", async () => {
+  test("an invalid CATALOG_CACHE_TTL_MS fails building the cache, naming the variable", () => {
+    const { logger } = recordingLogger();
+
+    expect(() =>
+      cacheOver(
+        { REDIS_URL: redis.url, CATALOG_CACHE_TTL_MS: "-5" },
+        logger,
+        `${redis.prefix}${randomUUID()}:`,
+      ),
+    ).toThrow(/CATALOG_CACHE_TTL_MS/);
+  });
+
+  test("an invalid REDIS_URL turns the cache off: loads every time and logs the variable once", async () => {
     const { logger, lines } = recordingLogger();
-    const cache = cacheOver(
-      { REDIS_URL: redis.url, CATALOG_CACHE_TTL_MS: "-5" },
-      logger,
-      `${redis.prefix}${randomUUID()}:`,
-    );
+    const cache = cacheOver({ REDIS_URL: "not a url" }, logger, `${redis.prefix}${randomUUID()}:`);
     const source = counting(LIST);
 
     expect(await cache.eventList(source.load)).toEqual(LIST);
@@ -81,7 +89,7 @@ describe("createCatalogCache", () => {
     expect(source.calls()).toBe(2);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ level: "error" });
-    expect(JSON.stringify(lines[0])).toContain("CATALOG_CACHE_TTL_MS");
+    expect(JSON.stringify(lines[0])).toContain("REDIS_URL");
   });
 
   test("without REDIS_URL the cache is off: loads every time and logs nothing", async () => {

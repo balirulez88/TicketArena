@@ -124,6 +124,8 @@ const catalogCacheEnvSchema = serverEnvSchema.pick({
   CATALOG_CACHE_TTL_MS: true,
 });
 
+const catalogCacheExpiryEnvSchema = serverEnvSchema.pick({ CATALOG_CACHE_TTL_MS: true });
+
 const workerHealthEnvSchema = z.object({
   WORKER_HEALTH_URL: serverEnvSchema.shape.WORKER_HEALTH_URL.unwrap(),
 });
@@ -212,8 +214,19 @@ export function parseQueueEnv(
 }
 
 /**
+ * Validates only the catalog cache's expiry. It has a default and holds no secret, so it is checked
+ * when the server starts (`instrumentation.ts`) and when the cache is built: an invalid value stops
+ * the app naming the variable, instead of quietly turning the cache off.
+ */
+export function parseCatalogCacheExpiryEnv(
+  source: EnvSource,
+): Pick<ServerEnv, "CATALOG_CACHE_TTL_MS"> {
+  return parseEnv(catalogCacheExpiryEnvSchema, source, "catalog cache");
+}
+
+/**
  * Validates the catalog cache's Redis connection and expiry, resolved lazily by the cache so a
- * missing or invalid value only turns the cache off, never fails a catalog request.
+ * missing or invalid Redis setting only turns the cache off, never fails a catalog request.
  */
 export function parseCatalogCacheEnv(
   source: EnvSource,

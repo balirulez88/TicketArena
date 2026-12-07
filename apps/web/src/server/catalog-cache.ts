@@ -2,7 +2,7 @@ import type { Logger } from "@ticketarena/contracts";
 import { RedisUnavailableError } from "@ticketarena/waiting-room";
 import superjson from "superjson";
 import { z } from "zod";
-import { parseCatalogCacheEnv } from "./env";
+import { parseCatalogCacheEnv, parseCatalogCacheExpiryEnv } from "./env";
 import { createBoundedRedis } from "./redis-client";
 import { eventDetailOutput, eventListOutput } from "./routers/catalog-schemas";
 
@@ -41,7 +41,10 @@ export function createCatalogCache({
   prefix = "",
   now = Date.now,
 }: CatalogCacheConfig): CatalogCache {
-  const resolveStore = lazyStore(readEnv, logger);
+  // Checked now, not on first use: an invalid expiry is a configuration error that stops the app
+  // (as at server start), unlike a Redis outage, which the catalog survives on Postgres.
+  const { CATALOG_CACHE_TTL_MS: ttlMs } = parseCatalogCacheExpiryEnv(readEnv());
+  const resolveStore = lazyStore(readEnv, logger, ttlMs);
 
   const skip = (key: string, error: unknown) => {
     const reason = error instanceof Error ? error.message : String(error);
@@ -132,24 +135,29 @@ function decode<S extends z.ZodType>(
 /**
  * Validates the configuration and builds the bounded client on first use. Without `REDIS_URL` the
  * cache is off and nothing is logged: it is an optimisation, and an app without Redis (a build, a
- * test context) is not misconfigured for it. A value that is set but invalid is logged once and
- * turns the cache off for the process too. Either way the catalog is read from Postgres, as before
+ * test context) is not misconfigured for it. A Redis setting that is set but invalid is logged once
+ * and turns the cache off for the process too (the expiry was already validated). Either way the catalog is read from Postgres, as before
  * the cache, and no request fails because of it.
  */
 function lazyStore(
   readEnv: CatalogCacheConfig["readEnv"],
   logger: Logger,
+  ttlMs: number,
 ): () => Store | undefined {
   let resolved: { readonly store: Store | undefined } | undefined;
   return () => {
     if (resolved === undefined) {
-      resolved = { store: buildStore(readEnv, logger) };
+      resolved = { store: buildStore(readEnv, logger, ttlMs) };
     }
     return resolved.store;
   };
 }
 
-function buildStore(readEnv: CatalogCacheConfig["readEnv"], logger: Logger): Store | undefined {
+function buildStore(
+  readEnv: CatalogCacheConfig["readEnv"],
+  logger: Logger,
+  ttlMs: number,
+): Store | undefined {
   const source = readEnv();
   const { REDIS_URL } = source;
   if (REDIS_URL === undefined) {
@@ -177,6 +185,6 @@ function buildStore(readEnv: CatalogCacheConfig["readEnv"], logger: Logger): Sto
     get: (key) => redis.run((client) => client.get(key)),
     set: (key, value, ttlMs) =>
       redis.run((client) => client.set(key, value, { expiration: { type: "PX", value: ttlMs } })),
-    ttlMs: env.CATALOG_CACHE_TTL_MS,
+    ttlMs,
   };
 }

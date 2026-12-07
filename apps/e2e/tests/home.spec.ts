@@ -49,10 +49,18 @@ test("a path without a locale opens in English, and the language switch keeps th
   await page.getByRole("article").first().getByRole("link").click();
   await expect(page).toHaveURL(/\/en\/events\/[^/]+$/);
   const event = new URL(page.url()).pathname.replace(/^\/en/, "");
+  const heading = page.getByRole("heading", { level: 1 });
+  await expect(heading).not.toHaveText("");
+  const name = (await heading.textContent()) ?? "";
 
   await page.getByRole("navigation", { name: "Language" }).getByRole("link").click();
   await expect(page).toHaveURL(new RegExp(`/hu${event}$`));
   await expect(root).toHaveAttribute("lang", "hu");
+  // The event loads after the page shell: wait for its content so the screenshot shows it.
+  await expect(heading).toHaveText(name);
+  await expect(page.getByRole("table", { name: "Árak szektoronként" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Ülésrend" })).toBeVisible();
+  await expect(page.getByRole("list", { name: "Jelmagyarázat" })).toContainText("Szabad");
   await capture(page, "17-event-hu", "the same event page opened in Hungarian by the switch");
 
   await page.getByRole("banner").getByRole("link").first().click();

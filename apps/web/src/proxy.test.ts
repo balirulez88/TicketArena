@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { renderLocale } from "./i18n/locale-routing";
 import { proxy } from "./proxy";
 import { issueAdminCookieValue } from "./server/identity/admin-session";
 import { issueSessionCookieValue } from "./server/identity/identity";
@@ -74,6 +75,22 @@ describe("proxy session issuing", () => {
 function downstreamRequest(original: NextRequest, response: Response): Request {
   const cookie = response.headers.get("x-middleware-request-cookie");
   return new Request(original.url, { headers: cookie ? { cookie } : {} });
+}
+
+/**
+ * The headers the page renders with, as Next.js forwards them after the proxy: the overridden set
+ * when the proxy sent one, otherwise the browser's own.
+ */
+function downstreamHeaders(original: NextRequest, response: Response): Headers {
+  const overridden = response.headers.get("x-middleware-override-headers");
+  if (overridden === null) {
+    return new Headers(original.headers);
+  }
+  const headers = new Headers();
+  for (const name of overridden.split(",").filter(Boolean)) {
+    headers.set(name, response.headers.get(`x-middleware-request-${name}`) ?? "");
+  }
+  return headers;
 }
 
 describe("proxy and tRPC context agree on the first-visit session", () => {
@@ -271,6 +288,33 @@ describe("proxy locale routing", () => {
     expect(admin.headers.get("x-middleware-override-headers")).not.toContain(
       "x-ticketarena-locale",
     );
+  });
+
+  test.each([
+    ["/admin/login", "en"],
+    ["/en/events", "en"],
+    ["/hu/events", "hu"],
+  ])(
+    "next-intl's own locale header sent by the client does not reach the render of %s",
+    async (path, locale) => {
+      const session = await issueSessionCookieValue("s".repeat(32));
+      const spoofed = locale === "hu" ? "en" : "hu";
+      const original = new NextRequest(`https://ticketarena.example${path}`, {
+        headers: { "X-NEXT-INTL-LOCALE": spoofed, cookie: `${SESSION_COOKIE}=${session}` },
+      });
+      const response = await proxy(original);
+      const downstream = downstreamHeaders(original, response);
+
+      expect(response.cookies.get(SESSION_COOKIE)).toBeUndefined();
+      expect(downstream.has("x-next-intl-locale")).toBe(false);
+      expect(renderLocale(downstream)).toBe(locale);
+    },
+  );
+
+  test("the render takes its locale from the proxy's header alone, and English without one", () => {
+    expect(renderLocale(new Headers({ "x-ticketarena-locale": "hu" }))).toBe("hu");
+    expect(renderLocale(new Headers({ "x-next-intl-locale": "hu" }))).toBe("en");
+    expect(renderLocale(new Headers({ "x-ticketarena-locale": "de" }))).toBe("en");
   });
 
   test("an admin with a valid cookie reaches /admin without a locale prefix", async () => {

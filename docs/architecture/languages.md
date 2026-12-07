@@ -34,13 +34,14 @@ pure function of the URL.
 2. **Guest session:** a missing or invalid `ta_session` is replaced by a new one, forwarded on the
    downstream request and set on the response (a redirect included, so the browser keeps it).
 3. **Locale routing:** `routeLocale` either redirects, or sends the request on. For a public page
-   it sets the request header `x-ticketarena-locale` to the page's locale; a value the client sent
-   is always dropped.
+   it sets the request header `x-ticketarena-locale` to the page's locale. A value the client sent
+   in it, or in next-intl's own `X-NEXT-INTL-LOCALE`, is always dropped, on every path.
 
 The root layout (`app/layout.tsx`) is shared by the public and the admin pages and has no locale
 segment, so it reads the locale through next-intl's `getLocale()`: `i18n/request.ts` takes the
-`[locale]` segment's locale or the proxy's header, and English when there is neither (the admin
-pages). The layout sets `<html lang>` from it and passes the locale's messages to
+proxy's header alone (`renderLocale`), and English without it (the admin pages). It does not read
+next-intl's `requestLocale`: outside the `[locale]` segment that falls back to a header the client
+can send. The layout sets `<html lang>` from it and passes the locale's messages to
 `NextIntlClientProvider`. `app/[locale]/layout.tsx` answers an unknown locale with the not-found
 page and records the segment's locale for the render (`setRequestLocale`).
 

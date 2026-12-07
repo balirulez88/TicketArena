@@ -6,6 +6,22 @@ import { isLocale, type Locale, routing } from "./routing";
  */
 export const LOCALE_HEADER = "x-ticketarena-locale";
 
+/**
+ * next-intl's own request header. Without `setRequestLocale` the library falls back to it, and a
+ * client can send it, so the proxy drops it like the header above and the render never reads it.
+ */
+export const NEXT_INTL_LOCALE_HEADER = "x-next-intl-locale";
+
+/**
+ * The locale of one server render: the one the proxy named for a public page, or else English. It
+ * is not taken from next-intl's `requestLocale`, which outside the `[locale]` segment (the admin
+ * pages) falls back to a header the client controls.
+ */
+export function renderLocale(headers: Headers): Locale {
+  const named = headers.get(LOCALE_HEADER) ?? undefined;
+  return isLocale(named) ? named : routing.defaultLocale;
+}
+
 export type LocaleRoute =
   | { readonly kind: "outside" }
   | { readonly kind: "page"; readonly locale: Locale }

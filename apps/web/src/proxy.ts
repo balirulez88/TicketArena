@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { LOCALE_HEADER, routeLocale } from "./i18n/locale-routing";
+import { LOCALE_HEADER, NEXT_INTL_LOCALE_HEADER, routeLocale } from "./i18n/locale-routing";
 import { parseSessionEnv } from "./server/env";
 import { ADMIN_COOKIE, verifyAdminCookieValue } from "./server/identity/admin-session";
 import {
@@ -66,6 +66,8 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   return response;
 }
 
+const LOCALE_HEADERS = [LOCALE_HEADER, NEXT_INTL_LOCALE_HEADER];
+
 /** Sends the request on, under its locale for a public page, or redirects it under one. */
 function routed(request: NextRequest, issued: string | null): NextResponse {
   const route = routeLocale(request.nextUrl);
@@ -76,11 +78,15 @@ function routed(request: NextRequest, issued: string | null): NextResponse {
   // ephemeral session the browser never receives.
   const headers =
     issued === null ? new Headers(request.headers) : withSessionCookie(request.headers, issued);
-  // Only the proxy names the locale: a value sent by the client is dropped, never trusted.
-  headers.delete(LOCALE_HEADER);
+  // Only the proxy names the locale: a value sent by the client, in our header or in next-intl's,
+  // is dropped, never trusted.
+  const clientNamedLocale = LOCALE_HEADERS.some((name) => request.headers.has(name));
+  for (const name of LOCALE_HEADERS) {
+    headers.delete(name);
+  }
   if (route.kind === "page") {
     headers.set(LOCALE_HEADER, route.locale);
-  } else if (issued === null && !request.headers.has(LOCALE_HEADER)) {
+  } else if (issued === null && !clientNamedLocale) {
     return NextResponse.next();
   }
   return NextResponse.next({ request: { headers } });

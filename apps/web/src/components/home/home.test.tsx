@@ -5,6 +5,8 @@ import { createTRPCClient, httpLink } from "@trpc/client";
 import { type ReactNode, useEffect } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Locale } from "@/i18n/routing";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider, useTRPC } from "@/trpc/react";
 import { FeaturedEvents } from "./featured-events";
@@ -13,6 +15,8 @@ const NOW = new Date("2027-03-01T12:00:00.000Z");
 
 let sequence = 0;
 let listCalls = 0;
+/** The page's locale; English unless a test opens the Hungarian home page. */
+let locale: Locale = "en";
 function event(name: string, onSaleAt: string) {
   sequence += 1;
   const at = new Date(onSaleAt);
@@ -50,12 +54,14 @@ function renderWithApi(
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        {before}
-        <FeaturedEvents />
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider locale={locale}>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          {before}
+          <FeaturedEvents />
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
   );
   return queryClient;
 }
@@ -99,6 +105,7 @@ async function onSaleNow(name: string): Promise<boolean> {
 
 beforeEach(() => {
   listCalls = 0;
+  locale = "en";
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
 });
@@ -143,7 +150,7 @@ describe("FeaturedEvents", () => {
 
     const card = await screen.findByRole("article", { name: "Arena Night" });
     expect(within(card).getByRole("link", { name: "Arena Night" }).getAttribute("href")).toBe(
-      `/events/${arena?.id}`,
+      `/en/events/${arena?.id}`,
     );
     expect(card.textContent).toContain("Arena Night Hall");
     expect(card.textContent).toContain("On sale now");
@@ -240,7 +247,7 @@ describe("FeaturedEvents", () => {
     renderWithEvents([event("Arena Night", "2027-02-01T10:00:00.000Z")]);
 
     expect((await screen.findByRole("link", { name: "All events" })).getAttribute("href")).toBe(
-      "/events",
+      "/en/events",
     );
   });
 
@@ -249,6 +256,48 @@ describe("FeaturedEvents", () => {
 
     expect(await screen.findByText("No events yet.")).toBeTruthy();
     expect(screen.queryAllByRole("article")).toEqual([]);
-    expect(screen.getByRole("link", { name: "All events" }).getAttribute("href")).toBe("/events");
+    expect(screen.getByRole("link", { name: "All events" }).getAttribute("href")).toBe(
+      "/en/events",
+    );
+  });
+});
+
+describe("FeaturedEvents in Hungarian", () => {
+  beforeEach(() => {
+    locale = "hu";
+  });
+
+  test("the featured events read in Hungarian, with Hungarian dates", async () => {
+    renderWithEvents([
+      event("Arena Night", "2027-02-01T10:00:00.000Z"),
+      event("Summer Gala", "2027-04-01T10:00:00.000Z"),
+    ]);
+
+    const region = await screen.findByRole("region", { name: "Kiemelt események" });
+    const arena = await within(region).findByRole("article", { name: "Arena Night" });
+    expect(arena.textContent).toContain("Jegyek kaphatók");
+    expect(arena.textContent).toContain("Jegyárusítás kezdete: 2027. febr. 1.");
+    const gala = within(region).getByRole("article", { name: "Summer Gala" });
+    expect(gala.textContent).toContain("Hamarosan");
+    expect(gala.textContent).toContain("Jegyárusítás kezdete: 2027. ápr. 1.");
+    expect(screen.getByRole("link", { name: "Összes esemény" }).getAttribute("href")).toBe(
+      "/hu/events",
+    );
+  });
+
+  test("with no events it says so in Hungarian", async () => {
+    renderWithEvents([]);
+
+    expect(await screen.findByText("Még nincs esemény.")).toBeTruthy();
+  });
+
+  test("a catalog that cannot be loaded says so in Hungarian", async () => {
+    renderWithApi(async () => {
+      throw new Error("network down");
+    });
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Az eseményeket nem sikerült betölteni.",
+    );
   });
 });

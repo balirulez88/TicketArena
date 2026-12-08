@@ -50,7 +50,7 @@ New modules are added when a slice needs them, not speculatively.
 
 ## Request path today
 
-`Browser → proxy.ts (guards /admin, ensures ta_session) → TRPCReactProvider (httpBatchLink, superjson) → /api/trpc/[trpc] → createTRPCContext (resolves Principal and isAdmin, attaches `db`) → appRouter → procedure(ctx)`
+`Browser → proxy.ts (guards /admin, ensures ta_session, routes the locale of public pages) → TRPCReactProvider (httpBatchLink, superjson) → /api/trpc/[trpc] → createTRPCContext (resolves Principal and isAdmin, attaches `db`) → appRouter → procedure(ctx)`
 
 ## Identity
 
@@ -258,9 +258,18 @@ query). The event page of an admitted buyer is its client ([Live seat map](#web-
 
 Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client components).
 
+- **Languages:** the public pages live under `app/[locale]/` and are served as `/en/...` and
+  `/hu/...`; an unprefixed public path redirects (307) to the same path under `/en`, and `/admin`
+  and `/api` stay outside the locale routing, in English. Their texts come from
+  `apps/web/messages` (`en.json` and `hu.json` both complete, so `/hu` pages read in Hungarian),
+  dates, times and prices are formatted with the page's locale (`lib/format.ts`; the amount and
+  currency are the event's own, EUR stays EUR), and links between them use `Link` from
+  `@/i18n/navigation`, which keeps the current locale. See
+  [languages](languages.md) and [ADR 0029](../adr/0029-locale-prefixed-routes-with-next-intl.md).
+
 - **Layout and theme:** the root layout renders `SiteShell` (`components/site/site-shell.tsx`)
-  once around every page: a plain header that scrolls with the page (the TicketArena brand linking to `/`, an "Events" link and the
-  theme switch) and a footer; pages render only their own `<main>`. Dark mode is `next-themes`
+  once around every page: a plain header that scrolls with the page (the TicketArena brand linking to the home page, an
+  "Events" link, the language switch and the theme switch) and a footer; pages render only their own `<main>`. Dark mode is `next-themes`
   with the `class` strategy (`components/theme/`): `dark` on `<html>` switches the `.dark` tokens
   in `globals.css`. The theme switch is a "Theme" group of three toggle buttons (light, dark,
   system); the default is system, and a choice is kept in the browser's `localStorage` (key
@@ -275,15 +284,15 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   events are chosen on the client from `events.list` (no catalog field): events on sale now (on
   the visitor's clock, most recently opened first), then upcoming ones by the next on-sale time,
   at most three. The section links to "All events" and says "No events yet." when there are none.
-- **Pages:** `/events` lists every event as an event card (venue, on-sale date, on-sale status)
-  linking to `/events/[eventId]`, which shows the event (venue, on-sale status, a "Prices per section" table),
+- **Pages:** `/[locale]/events` lists every event as an event card (venue, on-sale date, on-sale
+  status) linking to `/[locale]/events/[eventId]`, which shows the event (venue, on-sale status, a "Prices per section" table),
   the queue step and its seat map. `/admin/login` is a plain HTML form posting to
   `/api/admin/login` that shows the route's `error` (wrong password, the seconds to wait when
   rate-limited, or login unavailable); `/admin` (behind the proxy guard) shows the admin
   dashboard and a "Log out" form posting to `/api/admin/logout`.
-  `/orders/[orderId]` shows one order's status (owner only; another buyer's or a malformed id
+  `/[locale]/orders/[orderId]` shows one order's status (owner only; another buyer's or a malformed id
   reads "Order not found."). Checkout is not its own route: it is the live hold on the event page.
-- **Queue room** (`components/queue/queue-room.tsx`): a step on `/events/[eventId]`, not its own
+- **Queue room** (`components/queue/queue-room.tsx`): a step on `/[locale]/events/[eventId]`, not its own
   route. `useQueueStatus` reads `queue.status` on load and polls it every 3 s (`QUEUE_POLL_MS`,
   also in a background tab) while the session is `QUEUED` or `ADMITTED`; a visitor who has not
   joined is not polled. "Join the queue" calls `queue.join`: `NOT_OPEN` shows when the queue
@@ -338,7 +347,7 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   failures included, asks to try again.
 - **Order status** (`components/checkout/order-status.tsx`): once `placeOrder` succeeds the hold
   is dropped and an "Order status" region takes its place on the event page, with a link to
-  `/orders/[orderId]`, which renders the same component. It polls `booking.getOrder` every 2 s
+  `/[locale]/orders/[orderId]`, which renders the same component. It polls `booking.getOrder` every 2 s
   (`ORDER_POLL_MS`) while the order is `PENDING_PAYMENT` and stops at a final state (`CONFIRMED`,
   `CANCELLED`, `EXPIRED`) or a `NOT_FOUND`. It shows the outcome (pending with the payment
   deadline; confirmed with the contact email; cancelled because the payment failed; expired
@@ -470,3 +479,5 @@ exits, so its rows stay `PENDING` for the next start.
 - [Waiting room](waiting-room.md): queue keys, Lua scripts, ordering invariants, `queue.*` API.
 - [Catalog cache](catalog-cache.md): read-through Redis cache of `events.list` / `events.get`,
   keys, expiry, outage behaviour.
+- [Languages](languages.md): locale-prefixed routes, the proxy's locale step, message files,
+  locale formatting of dates and prices, the language switch.

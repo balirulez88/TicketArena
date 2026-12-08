@@ -5,8 +5,12 @@ import { createTRPCClient, httpLink } from "@trpc/client";
 import type { ReactNode } from "react";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Locale } from "@/i18n/routing";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
+import en from "../../../messages/en.json";
+import hu from "../../../messages/hu.json";
 import { EventPage } from "./event-page";
 import { EventsList } from "./events-list";
 
@@ -103,17 +107,34 @@ function notFound(message: string): Response {
   return Response.json({ error: superjson.serialize(error) }, { status: 404 });
 }
 
-function renderWithApi(ui: ReactNode) {
+const NBSP = " ";
+
+/** The English texts with no Hungarian twin (the brand and language names have one). */
+const ENGLISH_ONLY = (() => {
+  const hungarian = new Set(Object.values(hu).flatMap((texts) => Object.values(texts)));
+  return Object.values(en)
+    .flatMap((texts) => Object.values(texts))
+    .filter((text) => !(text.includes("{") || hungarian.has(text)));
+})();
+
+function englishOnScreen(): string[] {
+  const shown = document.body.textContent ?? "";
+  return ENGLISH_ONLY.filter((text) => shown.includes(text));
+}
+
+function renderWithApi(ui: ReactNode, locale: Locale = "en") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const trpcClient = createTRPCClient<AppRouter>({
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        {ui}
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider locale={locale}>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          {ui}
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
   );
 }
 
@@ -132,9 +153,9 @@ describe("EventsList", () => {
     renderWithApi(<EventsList />);
 
     const arena = await screen.findByRole("link", { name: "Arena Night" });
-    expect(arena.getAttribute("href")).toBe(`/events/${ON_SALE_EVENT}`);
+    expect(arena.getAttribute("href")).toBe(`/en/events/${ON_SALE_EVENT}`);
     expect(screen.getByRole("link", { name: "Summer Gala" }).getAttribute("href")).toBe(
-      `/events/${UPCOMING_EVENT}`,
+      `/en/events/${UPCOMING_EVENT}`,
     );
 
     const [first, second] = screen.getAllByRole("listitem");
@@ -143,6 +164,34 @@ describe("EventsList", () => {
     expect(second?.textContent).toContain("Opera House");
     expect(second?.textContent).toContain("Upcoming");
     expect(second?.textContent).toContain("Apr 1, 2027");
+  });
+
+  test("on a Hungarian page an event card links to the event's Hungarian page", async () => {
+    renderWithApi(<EventsList />, "hu");
+
+    const arena = await screen.findByRole("link", { name: "Arena Night" });
+    expect(arena.getAttribute("href")).toBe(`/hu/events/${ON_SALE_EVENT}`);
+  });
+
+  test("on a Hungarian page the list reads in Hungarian, with Hungarian dates", async () => {
+    renderWithApi(<EventsList />, "hu");
+
+    await screen.findByRole("link", { name: "Arena Night" });
+    const [first, second] = screen.getAllByRole("listitem");
+    expect(first?.textContent).toContain("Jegyek kaphatók");
+    expect(second?.textContent).toContain("Hamarosan");
+    expect(second?.textContent).toContain("Jegyárusítás kezdete: 2027. ápr. 1.");
+    expect(englishOnScreen()).toEqual([]);
+  });
+
+  test("on a Hungarian page an empty catalog says so in Hungarian", async () => {
+    const listed = events.splice(0);
+    try {
+      renderWithApi(<EventsList />, "hu");
+      expect(await screen.findByText("Még nincs esemény.")).toBeTruthy();
+    } finally {
+      events.push(...listed);
+    }
   });
 
   test("renders every event as an event card", async () => {
@@ -181,6 +230,31 @@ describe("EventPage", () => {
     expect(
       screen.getByRole("button", { name: "Section Balcony, row A, seat 1, €45.50, sold" }),
     ).toBeTruthy();
+  });
+
+  test("on a Hungarian page the event, its prices and its seat map read in Hungarian", async () => {
+    renderWithApi(<EventPage eventId={ON_SALE_EVENT} />, "hu");
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Arena Night" })).toBeTruthy();
+    const prices = screen.getByRole("table", { name: "Árak szektoronként" });
+    expect(prices.textContent).toContain(`99,00${NBSP}EUR`);
+    expect(prices.textContent).toContain(`45,50${NBSP}EUR`);
+    expect(
+      await screen.findByRole("button", {
+        name: `Szektor: Floor, sor: A, szék: 1, 99,00${NBSP}EUR, szabad`,
+      }),
+    ).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Jelmagyarázat" }).textContent).toBe(
+      "SzabadKiválasztvaFoglaltEladva",
+    );
+    expect(screen.getByRole("button", { name: "Beállok a sorba" })).toBeTruthy();
+    expect(englishOnScreen()).toEqual([]);
+  });
+
+  test("on a Hungarian page an unknown event says it was not found in Hungarian", async () => {
+    renderWithApi(<EventPage eventId="00000000-0000-4000-8000-000000000000" />, "hu");
+
+    expect((await screen.findByRole("alert")).textContent).toBe("Az esemény nem található.");
   });
 
   test("an unknown event says it was not found", async () => {

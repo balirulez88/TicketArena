@@ -45,7 +45,7 @@ below shows what is built.
 | Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6; local stack | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (from before devflow)                     | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A             | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 20 accepted                                             | [adr/](adr/index.md)                   |
+| Decisions (ADRs)    | 21 accepted                                             | [adr/](adr/index.md)                   |
 | Feature specs       | MVP ready                                               | [specs/](specs/index.md)               |
 | Domain vocabulary   | seeded                                                  | [glossary.md](glossary.md)             |
 
@@ -56,9 +56,17 @@ below shows what is built.
 - `apps/web`: Next.js App Router with an end-to-end tRPC tracer (`health.check`), validated
   server env (`parseServerEnv`), shadcn/ui tokens on Tailwind v4. The database client is built on
   a procedure's first `ctx.db()` call, so requests that do not use it never need `DATABASE_URL`.
-- Web UI: one shared header and footer around every page, a light/dark/system theme switch
-  (`next-themes`), a home page `/` with up to three featured events, and event cards shared by the
-  home page and `/events`. `/events` and `/events/[eventId]` (venue, on-sale status, prices per section, a seat map
+- Web UI: the public pages are served under `/en/...` and `/hu/...` (next-intl, `localePrefix`
+  always, English the default; [ADR 0029](adr/0029-locale-prefixed-routes-with-next-intl.md)), and
+  an unprefixed public path (`/`, `/events`, ...) redirects (307) to the same path under `/en`;
+  `/admin` and `/api` stay outside the locale routing and in English. Texts come from
+  `apps/web/messages` (`en.json` and `hu.json` both complete, Hungarian in the informal register),
+  so `/hu` pages read in Hungarian; dates, times and prices are formatted with the page's locale
+  (`lib/format.ts` `formatDateTime` / `formatPrice`; the amount and currency are unchanged, EUR
+  stays EUR). One shared header and footer around every page, a language switch and a
+  light/dark/system theme switch (`next-themes`) in the header, a home page `/[locale]` with up to
+  three featured events, and event cards shared by the home page and `/[locale]/events`.
+  `/[locale]/events` and `/[locale]/events/[eventId]` (venue, on-sale status, prices per section, a seat map
   drawn as the venue (section blocks with rows of seat-shaped native buttons with accessible names,
   CSS transitions on `data-status` that are off under reduced motion); up to 6 seats selectable in a Zustand store, server
   data via TanStack Query). The event page is also the queue room (join, position and ETA,
@@ -69,8 +77,9 @@ below shows what is built.
   not work. The live hold carries the checkout form (zod
   validated email and optional phone; one `idempotencyKey` per checkout attempt, reused on
   retries; distinct `HOLD_EXPIRED` and `IDEMPOTENCY_KEY_REUSED` messages), and a placed order is
-  followed on the event page and at `/orders/[orderId]`, polling `booking.getOrder` every 2 s until
-  it is final. See [architecture/](architecture/index.md#web-ui).
+  followed on the event page and at `/[locale]/orders/[orderId]`, polling `booking.getOrder` every 2 s until
+  it is final. See [architecture/](architecture/index.md#web-ui) and
+  [architecture/languages](architecture/languages.md).
 - Load tests ([operations/load-tests](operations/load-tests.md)): k6 (`grafana/k6:2.4.0`) against
   the whole system under Docker Compose (`infra/load/compose.yaml`, its own project, no host ports;
   `infra/load/run.sh <scenario>`), outside the gate. The worker's `loadtest` command creates a run's

@@ -1,15 +1,16 @@
 "use client";
 
 import { type LucideIcon, Monitor, Moon, Sun } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { useTheme } from "next-themes";
 import { useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-const CHOICES: readonly { theme: string; label: string; Icon: LucideIcon }[] = [
-  { theme: "light", label: "Light theme", Icon: Sun },
-  { theme: "dark", label: "Dark theme", Icon: Moon },
-  { theme: "system", label: "System theme", Icon: Monitor },
+const CHOICES: readonly { theme: "light" | "dark" | "system"; Icon: LucideIcon }[] = [
+  { theme: "light", Icon: Sun },
+  { theme: "dark", Icon: Moon },
+  { theme: "system", Icon: Monitor },
 ];
 
 const subscribeNever = () => () => undefined;
@@ -29,11 +30,13 @@ function useIsClient(): boolean {
 export function ThemeSwitch() {
   const { theme, setTheme } = useTheme();
   const isClient = useIsClient();
+  const t = useTranslations("Theme");
 
   return (
     <fieldset className="m-0 flex min-w-0 items-center gap-0.5 rounded-md border p-0.5">
-      <legend className="sr-only">Theme</legend>
-      {CHOICES.map(({ theme: choice, label, Icon }) => {
+      <legend className="sr-only">{t("legend")}</legend>
+      {CHOICES.map(({ theme: choice, Icon }) => {
+        const label = t(choice);
         const pressed = isClient && theme === choice;
         return (
           <Button

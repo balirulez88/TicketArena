@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { createTRPCClient, httpLink } from "@trpc/client";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
 import { EventPage } from "./event-page";
@@ -142,11 +143,13 @@ async function admittedWithLiveSeats() {
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
   render(
-    <QueryClientProvider client={queryClient}>
-      <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-        <EventPage eventId={EVENT_ID} />
-      </TRPCProvider>
-    </QueryClientProvider>,
+    <TestIntlProvider>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          <EventPage eventId={EVENT_ID} />
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
   );
   // The hold controls show once queue.status, seats.map and booking.activeHold have answered.
   await screen.findByRole("button", { name: /^Hold/ });

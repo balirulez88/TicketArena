@@ -1,3 +1,4 @@
+import { useLocale, useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import { formatDateTime } from "@/lib/format";
 
@@ -7,13 +8,18 @@ import { formatDateTime } from "@/lib/format";
  */
 export function OnSaleStatus({ onSaleAt }: { readonly onSaleAt: Date }) {
   const onSale = onSaleAt.getTime() <= Date.now();
+  const t = useTranslations("Events");
+  const locale = useLocale();
   return (
     <span className="flex flex-wrap items-center gap-2 text-muted-foreground text-sm">
       <Badge variant={onSale ? "default" : "secondary"}>
-        {onSale ? "On sale now" : "Upcoming"}
+        {onSale ? t("onSaleNow") : t("upcoming")}
       </Badge>
       <span>
-        On sale <time dateTime={onSaleAt.toISOString()}>{formatDateTime(onSaleAt)}</time>
+        {t.rich("onSaleAt", {
+          date: formatDateTime(onSaleAt, locale),
+          time: (chunks) => <time dateTime={onSaleAt.toISOString()}>{chunks}</time>,
+        })}
       </span>
     </span>
   );

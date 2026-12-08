@@ -16,7 +16,7 @@ A három döntés, amely számít:
 
 1. **A cache sosem buktat kérést.** Redis-hiba, lassú (korlátos) parancs vagy elutasított parancs (rossz jelszó) esetén `readThrough` a Postgres válaszát adja, és egyszer logol. Hiba után nincs írási kísérlet, így egy hiba egy logsor. Az ismeretlen esemény hibája a `load`-ban dobódik, ezért semmi nem kerül a cache-be.
 2. **A lejárat a bejegyzésben utazik.** Az `{ expiresAt, value }` borítékot `superjson` szerializálja (a dátumok dátumok maradnak), és a friss/lejárt döntést az injektált `now()` hozza, nem a Redis órája. Így a teszt nem vár, hanem előreállítja az órát. Más alakú vagy sérült bejegyzés találatlanságnak számít, és felülíródik; hibás válasz sosem kerül tárolásra (a séma `safeParse`-a őrzi).
-3. **A cache hiánya nem hiba.** `REDIS_URL` nélkül a cache csendben ki van kapcsolva. Érvénytelen `CATALOG_CACHE_TTL_MS` esetén a `parseCatalogCacheEnv` dob, de a futó app egyszer logol, és a processzre kikapcsolja a cache-t (lusta `buildStore`). A TTL alapértéke 30 s a `parseServerEnv`-ben.
+3. **A cache hiánya nem hiba, a hibás lejárat igen.** `REDIS_URL` nélkül a cache csendben ki van kapcsolva; érvénytelen Redis-beállításnál (`REDIS_URL`, timeoutok) egyszer logol, és a processzre kikapcsolja a cache-t (lusta `buildStore`). Az érvénytelen `CATALOG_CACHE_TTL_MS` viszont konfigurációs hiba, nem üzemzavar: a Next.js `register()` (`apps/web/src/instrumentation.ts`) a szerver indulásakor, a `createCatalogCache` a cache létrehozásakor ellenőrzi (`parseCatalogCacheExpiryEnv`), és az app a változót megnevező hibával leáll. A TTL alapértéke 30 s, és nem titok, ezért beállítások nélkül a build és az indulás is működik.
 
 Ami sosem kerül ide: ülés-, hold-, rendelés- és várószoba-állapot. Az ülés állapotát a Postgres dönti el (ADR 0005).
 
@@ -45,13 +45,14 @@ Ami sosem kerül ide: ülés-, hold-, rendelés- és várószoba-állapot. Az ü
 - **Ismeretlen esemény cache-be kerül:** `NOT_FOUND` és „nem tárol” teszt; a `load` hibája továbbdobódik.
 - **Dátumok stringként jönnek vissza:** a „round trip” teszt az output sémán átengedi a cache-elt választ.
 - **Elavult alakú bejegyzés:** „entry of another shape is a miss” teszt.
-- **Rossz TTL vagy hiányzó Redis:** külön tesztek (egyszeri log, illetve nincs log); az `env.test.ts` az alapértéket és az olvasást fedi.
+- **Rossz TTL:** az `instrumentation.test.ts` szerint a `register()` a -5, 0, 1.5 és „soon” értékre a változó nevével dob, alapértékkel és érvényes értékkel elindul; a `catalog-cache.test.ts` szerint a cache létrehozása is dob. Az `env.test.ts` az alapértéket és az olvasást fedi.
+- **Rossz vagy hiányzó Redis-beállítás:** hibás `REDIS_URL` esetén egyszeri log és Postgres-olvasás, hiányzó `REDIS_URL` esetén nincs log (külön tesztek).
 
 ## Ismert kompromisszumok (nem védett)
 
 - **Nincs stampede-védelem:** ha a kulcs lejár, az egyidejű kérések mind a Postgrest olvassák, mielőtt valamelyik visszaírna. Egy kulcsonkénti lock vagy single-flight megoldaná; itt a katalógus olvasása olcsó, és 30 s-onként egyszer fordul elő.
 - **Nincs back-off lógó Redisre:** minden kérés kivárja a korlátos timeoutot, mielőtt a Postgresre esik (ADR 0030 következmények). A katalógus lassabb, nem áll. Egy circuit breaker ezt levágná, de állapotot és hangolást hozna.
-- **Érvénytelen TTL csendes degradáció:** az app nem áll le, hanem Postgresből olvas és egyszer logol. Fail fast indításkor szigorúbb lenne, de egy cache-konfig hiba miatt nem érdemes a katalógust leállítani. (A `parseCatalogCacheEnv` maga dob.)
+- **Érvénytelen TTL leállítja az appot:** egy cache-beállítás hibája miatt az egész app nem indul el, pedig a katalógus a cache nélkül is működne. A ticket és a projekt szabálya (fail fast a határon) ezt választja: a hibás konfiguráció induláskor kiderül, nem csendes lassulásként élesben. A Redis működési hibái ettől függetlenül Postgres-fallbackkal futnak tovább.
 
 ## Interjúkérdések
 

@@ -1,7 +1,36 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Locale } from "@/i18n/routing";
+import { TestIntlProvider } from "@/i18n/testing";
 import { SiteShell } from "./site-shell";
+
+// The address bar is the browser's: the router hook reading it is the faked boundary.
+const location = vi.hoisted(() => ({ pathname: "/en" as string | null }));
+vi.mock("next/navigation", () => ({ usePathname: () => location.pathname }));
+
+function renderShell(locale: Locale, pathname: string | null) {
+  location.pathname = pathname;
+  render(
+    <TestIntlProvider locale={locale}>
+      <SiteShell>
+        <main>Page content</main>
+      </SiteShell>
+    </TestIntlProvider>,
+  );
+  return screen.getByRole("banner");
+}
+
+beforeEach(() => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: false,
+    media: query,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  }));
+});
 
 afterEach(() => {
   cleanup();
@@ -11,26 +40,13 @@ afterEach(() => {
 
 describe("SiteShell", () => {
   test("wraps the page in the shared header and footer", () => {
-    vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: false,
-      media: query,
-      addListener: () => undefined,
-      removeListener: () => undefined,
-      addEventListener: () => undefined,
-      removeEventListener: () => undefined,
-    }));
-    render(
-      <SiteShell>
-        <main>Page content</main>
-      </SiteShell>,
-    );
+    const header = renderShell("en", "/en");
 
-    const header = screen.getByRole("banner");
     expect(
       within(header).getByRole("link", { name: "TicketArena home" }).getAttribute("href"),
-    ).toBe("/");
+    ).toBe("/en");
     expect(within(header).getByRole("link", { name: "Events" }).getAttribute("href")).toBe(
-      "/events",
+      "/en/events",
     );
     expect(within(header).getByRole("group", { name: "Theme" })).toBeTruthy();
     // A sticky header is drawn mid-page over the content in full-page captures.
@@ -53,5 +69,63 @@ describe("SiteShell", () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
       );
     }
+  });
+
+  test("on a Hungarian page the header and footer read in Hungarian and keep the locale", () => {
+    const header = renderShell("hu", "/hu/events");
+
+    expect(
+      within(header).getByRole("link", { name: "TicketArena kezdőlap" }).getAttribute("href"),
+    ).toBe("/hu");
+    const nav = within(header).getByRole("navigation", { name: "Főmenü" });
+    expect(within(nav).getByRole("link", { name: "Események" }).getAttribute("href")).toBe(
+      "/hu/events",
+    );
+    const theme = within(header).getByRole("group", { name: "Téma" });
+    expect(
+      within(theme)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["Világos téma", "Sötét téma", "Rendszer szerinti téma"]);
+    expect(screen.getByRole("contentinfo").textContent).toBe(
+      "TicketArena: igazságos jegyértékesítés digitális váróteremmel.",
+    );
+  });
+});
+
+describe("language switch", () => {
+  test.each([
+    ["en", "/en", "Language", "Magyar", "/hu"],
+    [
+      "en",
+      "/en/events/00000000-0000-4000-8000-000000000001",
+      "Language",
+      "Magyar",
+      "/hu/events/00000000-0000-4000-8000-000000000001",
+    ],
+    [
+      "hu",
+      "/hu/orders/00000000-0000-4000-8000-000000000002",
+      "Nyelv",
+      "English",
+      "/en/orders/00000000-0000-4000-8000-000000000002",
+    ],
+  ] as const)(
+    "on a %s page at %s, the %s switch's %s opens the same page at %s",
+    (locale, pathname, label, name, target) => {
+      const header = renderShell(locale, pathname);
+
+      const languages = within(header).getByRole("navigation", { name: label });
+      const link = within(languages).getByRole("link", { name });
+      expect(link.getAttribute("href")).toBe(target);
+      expect(link.getAttribute("hreflang")).toBe(target.split("/")[1]);
+    },
+  );
+
+  test("a page outside the locale routing (the admin pages) shows no switch", () => {
+    const header = renderShell("en", "/admin");
+
+    expect(within(header).queryByRole("navigation", { name: "Language" })).toBeNull();
+    expect(within(header).getByRole("link", { name: "Events" })).toBeTruthy();
   });
 });

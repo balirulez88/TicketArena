@@ -1,7 +1,7 @@
 import type { inferRouterOutputs } from "@trpc/server";
 import { MapPin } from "lucide-react";
-import Link from "next/link";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Link } from "@/i18n/navigation";
 import type { AppRouter } from "@/server/routers/_app";
 import { OnSaleStatus } from "./on-sale-status";
 

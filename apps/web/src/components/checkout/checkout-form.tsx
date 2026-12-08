@@ -2,6 +2,7 @@
 
 import { useMutation } from "@tanstack/react-query";
 import type { inferRouterInputs } from "@trpc/server";
+import { useTranslations } from "next-intl";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";
 import type { AppRouter } from "@/server/routers/_app";
@@ -26,25 +27,21 @@ function isPhone(value: string): boolean {
 
 /**
  * The checkout form's input as typed. An empty phone means "no phone", so it is left out of the
- * contact rather than sent as an empty string the API would refuse.
+ * contact rather than sent as an empty string the API would refuse. Each field fails in one way
+ * only, so the form tells which field failed and words the message in the page's language.
  */
 export const checkoutFormSchema = z.object({
-  email: z
-    .string()
-    .trim()
-    .pipe(z.email({ error: "Enter a valid email address." })),
+  email: z.string().trim().pipe(z.email()),
   phone: z
     .string()
     .trim()
-    .refine((value) => value === "" || isPhone(value), {
-      error: `Enter a valid phone number: ${MIN_PHONE_DIGITS} to ${MAX_PHONE_DIGITS} digits, optionally starting with +.`,
-    })
+    .refine((value) => value === "" || isPhone(value))
     .transform((value) => (value === "" ? undefined : value)),
 });
 
 type Contact = z.output<typeof checkoutFormSchema>;
 type PlaceOrderInput = inferRouterInputs<AppRouter>["booking"]["placeOrder"];
-type FieldErrors = { readonly email?: string; readonly phone?: string };
+type FieldErrors = { readonly email: boolean; readonly phone: boolean };
 
 /** One checkout attempt: the contact it was submitted with and the idempotency key it owns. */
 interface Attempt {
@@ -55,11 +52,10 @@ interface Attempt {
 
 function fieldErrors(error: z.ZodError<z.output<typeof checkoutFormSchema>>): FieldErrors {
   const flat = z.flattenError(error).fieldErrors;
-  return {
-    ...(flat.email?.[0] === undefined ? {} : { email: flat.email[0] }),
-    ...(flat.phone?.[0] === undefined ? {} : { phone: flat.phone[0] }),
-  };
+  return { email: flat.email !== undefined, phone: flat.phone !== undefined };
 }
+
+const NO_ERRORS: FieldErrors = { email: false, phone: false };
 
 const inputClass = "rounded-md border px-3 py-2 aria-invalid:border-destructive";
 
@@ -94,10 +90,11 @@ export function CheckoutForm({
   readonly onUnresolvedChange: (unresolved: boolean) => void;
 }) {
   const trpc = useTRPC();
+  const t = useTranslations("Checkout");
   const ids = useId();
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
-  const [errors, setErrors] = useState<FieldErrors>({});
+  const [errors, setErrors] = useState<FieldErrors>(NO_ERRORS);
   const attempt = useRef<Attempt | null>(null);
   const lastRequest = useRef<PlaceOrderInput | null>(null);
   const replayedAtDeadline = useRef(false);
@@ -139,7 +136,7 @@ export function CheckoutForm({
       setErrors(fieldErrors(parsed.error));
       return;
     }
-    setErrors({});
+    setErrors(NO_ERRORS);
     const contact = parsed.data;
     const { idempotencyKey } = attemptFor(contact);
     const request: PlaceOrderInput = {
@@ -173,10 +170,10 @@ export function CheckoutForm({
   }, [holdExpired, failure, replay]);
 
   return (
-    <form aria-label="Checkout" noValidate className="flex flex-col gap-3" onSubmit={onSubmit}>
-      <h3 className="font-semibold text-lg">Checkout</h3>
+    <form aria-label={t("label")} noValidate className="flex flex-col gap-3" onSubmit={onSubmit}>
+      <h3 className="font-semibold text-lg">{t("label")}</h3>
       <div className="flex flex-col gap-1">
-        <label htmlFor={emailId}>Email</label>
+        <label htmlFor={emailId}>{t("email")}</label>
         <input
           id={emailId}
           type="email"
@@ -184,17 +181,17 @@ export function CheckoutForm({
           className={inputClass}
           value={email}
           onChange={(event) => setEmail(event.target.value)}
-          aria-invalid={errors.email === undefined ? undefined : true}
-          aria-describedby={errors.email === undefined ? undefined : `${emailId}-error`}
+          aria-invalid={errors.email ? true : undefined}
+          aria-describedby={errors.email ? `${emailId}-error` : undefined}
         />
-        {errors.email === undefined ? null : (
+        {errors.email ? (
           <p id={`${emailId}-error`} className="text-destructive text-sm">
-            {errors.email}
+            {t("emailInvalid")}
           </p>
-        )}
+        ) : null}
       </div>
       <div className="flex flex-col gap-1">
-        <label htmlFor={phoneId}>Phone (optional)</label>
+        <label htmlFor={phoneId}>{t("phone")}</label>
         <input
           id={phoneId}
           type="tel"
@@ -202,37 +199,35 @@ export function CheckoutForm({
           className={inputClass}
           value={phone}
           onChange={(event) => setPhone(event.target.value)}
-          aria-invalid={errors.phone === undefined ? undefined : true}
-          aria-describedby={errors.phone === undefined ? undefined : `${phoneId}-error`}
+          aria-invalid={errors.phone ? true : undefined}
+          aria-describedby={errors.phone ? `${phoneId}-error` : undefined}
         />
-        {errors.phone === undefined ? null : (
+        {errors.phone ? (
           <p id={`${phoneId}-error`} className="text-destructive text-sm">
-            {errors.phone}
+            {t("phoneInvalid", { min: MIN_PHONE_DIGITS, max: MAX_PHONE_DIGITS })}
           </p>
-        )}
+        ) : null}
       </div>
       <button
         type="submit"
         className="w-fit rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-50"
         disabled={placeOrder.isPending}
       >
-        Place order
+        {t("placeOrder")}
       </button>
       {failure === "IDEMPOTENCY_KEY_REUSED" ? (
         <p role="alert" className="text-destructive text-sm">
-          This checkout was already submitted with different details, so it was not placed again.
-          Check your details and place the order again.
+          {t("keyReused")}
         </p>
       ) : null}
       {failure === "OTHER" && !holdExpired ? (
         <p role="alert" className="text-destructive text-sm">
-          Your order could not be placed. Please try again.
+          {t("failed")}
         </p>
       ) : null}
       {failure === "OTHER" && holdExpired ? (
         <p role="alert" className="text-destructive text-sm">
-          Your hold time ran out while your order was being placed, and we could not confirm it yet.
-          Place the order again to check: it will not be placed twice.
+          {t("unconfirmedAtDeadline")}
         </p>
       ) : null}
     </form>

@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
+import { useLocale, useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import { formatDateTime, formatPrice } from "@/lib/format";
 import type { AppRouter } from "@/server/routers/_app";
@@ -24,30 +25,20 @@ function isMissing(code: string | undefined): boolean {
 }
 
 function Outcome({ order }: { readonly order: Order }) {
+  const t = useTranslations("Order");
+  const locale = useLocale();
   switch (order.status) {
     case "PENDING_PAYMENT":
-      return (
-        <>
-          Waiting for payment. It must arrive by{" "}
-          <time dateTime={order.paymentDeadline.toISOString()}>
-            {formatDateTime(order.paymentDeadline)}
-          </time>
-          ; this page updates on its own.
-        </>
-      );
+      return t.rich("pending", {
+        date: formatDateTime(order.paymentDeadline, locale),
+        time: (chunks) => <time dateTime={order.paymentDeadline.toISOString()}>{chunks}</time>,
+      });
     case "CONFIRMED":
-      return (
-        <>Your order is confirmed. A confirmation email is on its way to {order.contact.email}.</>
-      );
+      return t("confirmed", { email: order.contact.email });
     case "CANCELLED":
-      return <>Your payment failed, so the order was cancelled and its seats were released.</>;
+      return t("cancelled");
     case "EXPIRED":
-      return (
-        <>
-          No payment arrived before the payment deadline, so the order expired and its seats were
-          released.
-        </>
-      );
+      return t("expired");
   }
 }
 
@@ -57,15 +48,15 @@ function Outcome({ order }: { readonly order: Order }) {
  * applied to an order is refunded automatically, with an email when the refund starts and when it
  * completes) rather than the progress of a particular refund.
  */
-function refundNote(status: OrderState): string | null {
+function refundNote(status: OrderState): "refundConfirmed" | "refundEnded" | null {
   switch (status) {
     case "PENDING_PAYMENT":
       return null;
     case "CONFIRMED":
-      return "If you were charged more than once for this order, the extra charge is refunded automatically. We email you when the refund starts and when it completes.";
+      return "refundConfirmed";
     case "CANCELLED":
     case "EXPIRED":
-      return "If you were charged for this order, the payment is refunded in full automatically. We email you when the refund starts and when it completes.";
+      return "refundEnded";
   }
 }
 
@@ -81,6 +72,8 @@ export function OrderStatus({
   readonly children?: ReactNode;
 }) {
   const trpc = useTRPC();
+  const t = useTranslations("Order");
+  const locale = useLocale();
   const query = useQuery(
     trpc.booking.getOrder.queryOptions(
       { orderId },
@@ -102,28 +95,30 @@ export function OrderStatus({
     if (query.isError) {
       return (
         <p role="alert" className="text-destructive">
-          {isMissing(query.error.data?.code) ? "Order not found." : "Order could not be loaded."}
+          {isMissing(query.error.data?.code) ? t("notFound") : t("loadFailed")}
         </p>
       );
     }
-    return <p className="text-muted-foreground">Loading order…</p>;
+    return <p className="text-muted-foreground">{t("loading")}</p>;
   }
 
   const tickets = order.lines.length;
   const refund = refundNote(order.status);
   return (
-    <section aria-label="Order status" className="flex flex-col gap-3 rounded-xl border p-4">
-      <h2 className="font-semibold text-xl">Your order</h2>
+    <section aria-label={t("statusLabel")} className="flex flex-col gap-3 rounded-xl border p-4">
+      <h2 className="font-semibold text-xl">{t("title")}</h2>
       <p role="status">
         <Outcome order={order} />
       </p>
       <p className="text-sm">
-        {tickets} {tickets === 1 ? "ticket" : "tickets"}, total{" "}
-        {formatPrice(order.totalMinor, order.currency)}
+        {t("summary", {
+          count: tickets,
+          total: formatPrice(order.totalMinor, order.currency, locale),
+        })}
       </p>
       {refund === null ? null : (
-        <p role="note" aria-label="Refunds" className="text-muted-foreground text-sm">
-          {refund}
+        <p role="note" aria-label={t("refundsLabel")} className="text-muted-foreground text-sm">
+          {t(refund)}
         </p>
       )}
       {children}

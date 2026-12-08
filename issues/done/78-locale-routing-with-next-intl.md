@@ -20,7 +20,9 @@ Spec: docs/specs/languages-and-catalog-cache.md
 
 **PR:** languages
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-07 on devflow/run-202612072009-languages (run 202612072009)
 
 - [ ] `/en/...` and `/hu/...` serve the home, events, event and order pages; `/`, `/events`, `/events/<id>` and `/orders/<id>` redirect to the `/en` path, keeping the rest of the path and the query
 - [ ] An unknown locale prefix answers with the not-found page, not an error

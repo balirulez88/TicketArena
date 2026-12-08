@@ -2,6 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { TestIntlProvider } from "@/i18n/testing";
 import { ThemeProvider } from "./theme-provider";
 import { ThemeSwitch } from "./theme-switch";
 
@@ -21,9 +22,11 @@ function systemPrefers(scheme: "light" | "dark") {
 
 function renderSwitch() {
   return render(
-    <ThemeProvider>
-      <ThemeSwitch />
-    </ThemeProvider>,
+    <TestIntlProvider>
+      <ThemeProvider>
+        <ThemeSwitch />
+      </ThemeProvider>
+    </TestIntlProvider>,
   );
 }
 

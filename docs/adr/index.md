@@ -36,3 +36,4 @@ number sequentially, and never rewrite an accepted decision; supersede it with a
 | [0027](0027-live-seat-map-over-server-sent-events.md)           | Live seat map over server-sent events                           | Accepted                                  |
 | [0028](0028-devflow-replaces-harness-v1.md)                     | devflow replaces harness v1, whose code leaves `main`           | Accepted                                  |
 | [0029](0029-locale-prefixed-routes-with-next-intl.md)           | Locale-prefixed public routes with next-intl                    | Accepted                                  |
+| [0030](0030-catalog-read-through-cache.md)                      | Catalog read-through cache with an expiry, no invalidation      | Accepted                                  |

@@ -17,6 +17,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { z } from "zod";
 import { type AdmissionTokens, admissionSetCookie, createAdmissionTokens } from "./admission-token";
+import { type CatalogCache, createCatalogCache } from "./catalog-cache";
 import {
   type CatalogLimit,
   CatalogRateLimitedError,
@@ -74,6 +75,12 @@ export interface TRPCContext {
   readonly metricsReset: () => BookingMetricsReset;
   /** Limits the destructive admin actions globally; resolved lazily like `metrics`. */
   readonly rateLimiter: () => RateLimiter;
+  /**
+   * The read-through cache of `events.list` and `events.get` (ADR 0030); never fails a request.
+   * Optional so a context built by hand (most router tests) reads the catalog from Postgres
+   * directly; `createContextServices` always provides it.
+   */
+  readonly catalogCache?: CatalogCache | undefined;
   /** Counts one catalog query of this request's client; never rejects. Used by `catalogProcedure`. */
   readonly catalogLimit: () => Promise<RateLimitDecision>;
   /**
@@ -200,6 +207,7 @@ export type ContextServices = Pick<
   | "rateLimiter"
   | "workerHealth"
   | "queueStore"
+  | "catalogCache"
 > & {
   /** The context binds it to the request's headers. */
   readonly catalogLimit: CatalogLimit;
@@ -227,6 +235,7 @@ export function createContextServices({
     catalogLimit: createCatalogLimit({ readEnv, logger }),
     workerHealth: createLazyWorkerHealth({ readEnv, logger }),
     queueStore: createLazyQueueStore({ readEnv, logger, prefix: queuePrefix }),
+    catalogCache: createCatalogCache({ readEnv, logger }),
   };
 }
 

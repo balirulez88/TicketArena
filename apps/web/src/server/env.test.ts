@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   parseAdminEnv,
   parseAdmissionEnv,
+  parseCatalogCacheEnv,
   parseDatabaseEnv,
   parseMetricsEnv,
   parseQueueEnv,
@@ -265,5 +266,40 @@ describe("parseWorkerHealthEnv", () => {
     expect(() => parseServerEnv({ ...validEnv, WORKER_HEALTH_URL: "not a url" })).toThrow(
       /WORKER_HEALTH_URL/,
     );
+  });
+});
+
+describe("parseCatalogCacheEnv", () => {
+  const url = { REDIS_URL: "redis://localhost:6379" };
+
+  test("defaults CATALOG_CACHE_TTL_MS to 30 seconds, here and for the server as a whole", () => {
+    expect(parseCatalogCacheEnv({ ...url, SESSION_SECRET: "x" })).toEqual({
+      ...url,
+      REDIS_CONNECT_TIMEOUT_MS: 2000,
+      REDIS_COMMAND_TIMEOUT_MS: 1000,
+      CATALOG_CACHE_TTL_MS: 30_000,
+    });
+    expect(parseServerEnv(validEnv).CATALOG_CACHE_TTL_MS).toBe(30_000);
+  });
+
+  test("reads CATALOG_CACHE_TTL_MS", () => {
+    expect(
+      parseCatalogCacheEnv({ ...url, CATALOG_CACHE_TTL_MS: "5000" }).CATALOG_CACHE_TTL_MS,
+    ).toBe(5000);
+  });
+
+  test("names CATALOG_CACHE_TTL_MS when it is not a positive integer", () => {
+    for (const invalid of ["0", "-1", "1.5", "soon"]) {
+      expect(() => parseCatalogCacheEnv({ ...url, CATALOG_CACHE_TTL_MS: invalid })).toThrow(
+        /CATALOG_CACHE_TTL_MS/,
+      );
+      expect(() => parseServerEnv({ ...validEnv, CATALOG_CACHE_TTL_MS: invalid })).toThrow(
+        /CATALOG_CACHE_TTL_MS/,
+      );
+    }
+  });
+
+  test("names REDIS_URL when it is missing", () => {
+    expect(() => parseCatalogCacheEnv({})).toThrow(/REDIS_URL/);
   });
 });

@@ -45,7 +45,7 @@ below shows what is built.
 | Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6; local stack | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (from before devflow)                     | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A             | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 20 accepted                                             | [adr/](adr/index.md)                   |
+| Decisions (ADRs)    | 21 accepted                                             | [adr/](adr/index.md)                   |
 | Feature specs       | MVP ready                                               | [specs/](specs/index.md)               |
 | Domain vocabulary   | seeded                                                  | [glossary.md](glossary.md)             |
 
@@ -130,6 +130,13 @@ below shows what is built.
   production belongs to deployment). The worker's admission ticker (1 s) and slot reaper (15 s, in
   bounded calls of at most 100 slots, up to 50 per event per pass) run on the same store. See
   [architecture/waiting-room](architecture/waiting-room.md).
+- Catalog cache ([architecture/catalog-cache](architecture/catalog-cache.md),
+  [ADR 0030](adr/0030-catalog-read-through-cache.md)): `events.list` and `events.get` read through
+  Redis, so a fresh stored answer needs no database query; it expires after `CATALOG_CACHE_TTL_MS`
+  (default 30 s) and nothing invalidates it, so a re-seed shows up after at most one expiry. Seat
+  state, holds, orders and the waiting room are never cached. The cache never fails a catalog
+  request: when Redis is unavailable, slow or refuses the command, the procedure answers from
+  Postgres and logs the skip.
 - Local stack ([operations/local-stack](operations/local-stack.md)):
   `docker compose -f infra/local/compose.yaml up --build` starts the whole app locally (Postgres,
   Redis, NATS, migrate, seed, worker, web on `127.0.0.1:${WEB_PORT:-3000}`), as its own Compose

@@ -1,17 +1,30 @@
+import { randomUUID } from "node:crypto";
 import { DEFAULT_BOOKING_TIMEOUTS } from "@ticketarena/booking";
 import { NOW, testClients, withClient } from "@ticketarena/booking/testing";
-import { silentLogger } from "@ticketarena/contracts";
+import { type Logger, silentLogger } from "@ticketarena/contracts";
 import { seedCatalog } from "@ticketarena/db/seed";
-import { setupTestDatabase } from "@ticketarena/test-infra";
+import {
+  loadTestEnv,
+  type RedisStandInMode,
+  setupRedisStandIn,
+  setupTestDatabase,
+} from "@ticketarena/test-infra";
 import { TRPCError } from "@trpc/server";
-import { beforeAll, describe, expect, test } from "vitest";
+import { createClient } from "redis";
+import { beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { type CatalogCache, createCatalogCache } from "../catalog-cache";
+import type { TRPCContext } from "../trpc";
 import { createCaller } from "./_app";
+import { eventDetailOutput, eventListOutput } from "./catalog-schemas";
 
 // Runs in declaration order and shuffled (vitest.config.ts): no test may rely on another's writes.
 const database = setupTestDatabase();
 const { db } = testClients(database);
+// The cache tests reach the real test Redis through a stand-in they can stop or hang (ticket 80).
+const standIn = setupRedisStandIn();
+const { redisUrl } = loadTestEnv();
 
-function caller() {
+function caller(overrides: Partial<Pick<TRPCContext, "db" | "logger" | "catalogCache">> = {}) {
   return createCaller({
     now: () => NOW,
     principal: { kind: "guest", sessionId: "0123456789abcdef0123456789abcdef" },
@@ -39,6 +52,7 @@ function caller() {
       issue: () => Promise.reject(new Error("admission is not used here")),
       read: () => Promise.reject(new Error("admission is not used here")),
     },
+    ...overrides,
   });
 }
 
@@ -154,6 +168,224 @@ describe("seats.map", () => {
   test("an unknown event id is NOT_FOUND", async () => {
     await expect(caller().seats.map({ eventId: UNKNOWN_ID })).rejects.toMatchObject({
       code: "NOT_FOUND",
+    });
+  });
+});
+
+const CACHE_TTL_MS = 60_000;
+// Roomy enough for a loaded machine: a spurious timeout would turn a cache hit into a query.
+const REDIS_TIMEOUT_MS = 2000;
+
+interface Cached {
+  /** Calls the procedures made to the database client; a cache hit makes none. */
+  readonly dbCalls: () => number;
+  /** Moves the cache's clock; the expiry is never waited for. */
+  readonly advance: (ms: number) => void;
+  readonly skipLogs: () => readonly string[];
+  readonly keys: () => Promise<string[]>;
+  readonly call: () => ReturnType<typeof caller>;
+}
+
+/** A caller over a fresh cache with its own key namespace and clock, counting database calls. */
+function cachedCaller(): Cached {
+  let clock = NOW.getTime();
+  let dbCalls = 0;
+  const warnings: string[] = [];
+  const logger: Logger = {
+    info: () => undefined,
+    warn: (_fields, message) => {
+      warnings.push(message ?? "");
+    },
+    error: () => undefined,
+    child: () => logger,
+  };
+  const prefix = `${standIn.prefix}${randomUUID()}:`;
+  const catalogCache: CatalogCache = createCatalogCache({
+    readEnv: () => ({
+      REDIS_URL: standIn.url,
+      REDIS_CONNECT_TIMEOUT_MS: String(REDIS_TIMEOUT_MS),
+      REDIS_COMMAND_TIMEOUT_MS: String(REDIS_TIMEOUT_MS),
+      CATALOG_CACHE_TTL_MS: String(CACHE_TTL_MS),
+    }),
+    logger,
+    prefix,
+    now: () => clock,
+  });
+  const counted = () => {
+    dbCalls += 1;
+    return db();
+  };
+  return {
+    dbCalls: () => dbCalls,
+    advance: (ms) => {
+      clock += ms;
+    },
+    skipLogs: () => warnings.filter((message) => message.includes("catalog cache skipped")),
+    keys: () => keysUnder(prefix),
+    call: () => caller({ db: counted, logger, catalogCache }),
+  };
+}
+
+/** The keys under `prefix` in the real test Redis, read directly rather than through the cache. */
+async function keysUnder(prefix: string): Promise<string[]> {
+  const client = createClient({ url: redisUrl });
+  await client.connect();
+  try {
+    return await client.keys(`${prefix}*`);
+  } finally {
+    client.destroy();
+  }
+}
+
+async function firstEventId(): Promise<string> {
+  return (await db().event.findFirstOrThrow({ orderBy: { name: "asc" } })).id;
+}
+
+/** Renames the event for the duration of `work`, so the test sees whether Postgres was read. */
+async function renamed<T>(eventId: string, work: (name: string) => Promise<T>): Promise<T> {
+  const original = await db().event.findUniqueOrThrow({ where: { id: eventId } });
+  const name = `${original.name} (renamed ${randomUUID()})`;
+  await db().event.update({ where: { id: eventId }, data: { name } });
+  try {
+    return await work(name);
+  } finally {
+    await db().event.update({ where: { id: eventId }, data: { name: original.name } });
+  }
+}
+
+beforeEach(async () => {
+  await standIn.setMode("forward");
+});
+
+describe("the catalog read-through cache", () => {
+  test("a second events.list within the expiry is answered without a database query", async () => {
+    const cache = cachedCaller();
+
+    const first = await cache.call().events.list();
+    cache.advance(CACHE_TTL_MS - 1);
+    const second = await cache.call().events.list();
+
+    expect(cache.dbCalls()).toBe(1);
+    expect(second).toEqual(first);
+  });
+
+  test("a second events.get of one event within the expiry is answered without a database query", async () => {
+    const cache = cachedCaller();
+    const eventId = await firstEventId();
+
+    const first = await cache.call().events.get({ eventId });
+    const second = await cache.call().events.get({ eventId });
+
+    expect(cache.dbCalls()).toBe(1);
+    expect(second).toEqual(first);
+  });
+
+  test("events.get caches each event under its own key", async () => {
+    const cache = cachedCaller();
+    const events = await caller().events.list();
+    const [a, b] = events;
+    if (a === undefined || b === undefined) {
+      throw new Error("the seed has fewer than two events");
+    }
+
+    expect((await cache.call().events.get({ eventId: a.id })).id).toBe(a.id);
+    expect((await cache.call().events.get({ eventId: b.id })).id).toBe(b.id);
+
+    expect(cache.dbCalls()).toBe(2);
+  });
+
+  test("after the expiry events.list reads Postgres again and returns the changed catalog", async () => {
+    const cache = cachedCaller();
+    const eventId = await firstEventId();
+    await cache.call().events.list();
+
+    await renamed(eventId, async (name) => {
+      const stale = await cache.call().events.list();
+      expect(stale.find((event) => event.id === eventId)?.name).not.toBe(name);
+
+      cache.advance(CACHE_TTL_MS);
+      const fresh = await cache.call().events.list();
+      expect(fresh.find((event) => event.id === eventId)?.name).toBe(name);
+    });
+    expect(cache.dbCalls()).toBe(2);
+  });
+
+  test("after the expiry events.get reads Postgres again and returns the changed event", async () => {
+    const cache = cachedCaller();
+    const eventId = await firstEventId();
+    await cache.call().events.get({ eventId });
+
+    await renamed(eventId, async (name) => {
+      expect((await cache.call().events.get({ eventId })).name).not.toBe(name);
+
+      cache.advance(CACHE_TTL_MS);
+      expect((await cache.call().events.get({ eventId })).name).toBe(name);
+    });
+    expect(cache.dbCalls()).toBe(2);
+  });
+
+  test("events.get of an unknown event is NOT_FOUND and stores nothing", async () => {
+    const cache = cachedCaller();
+    await cache.call().events.list();
+    const stored = await cache.keys();
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(cache.call().events.get({ eventId: UNKNOWN_ID })).rejects.toMatchObject({
+        code: "NOT_FOUND",
+        message: expect.stringContaining(UNKNOWN_ID),
+      });
+    }
+
+    expect(cache.dbCalls()).toBe(3);
+    expect(await cache.keys()).toEqual(stored);
+  });
+
+  test("cached answers pass the output schemas after a round trip through Redis, dates as dates", async () => {
+    const cache = cachedCaller();
+    const eventId = await firstEventId();
+    const list = await cache.call().events.list();
+    const detail = await cache.call().events.get({ eventId });
+
+    const cachedList = await cache.call().events.list();
+    const cachedDetail = await cache.call().events.get({ eventId });
+
+    expect(cache.dbCalls()).toBe(2);
+    expect(eventListOutput.parse(cachedList)).toEqual(list);
+    expect(eventDetailOutput.parse(cachedDetail)).toEqual(detail);
+    expect(cachedList[0]?.onSaleAt).toBeInstanceOf(Date);
+    expect(cachedDetail.queueOpensAt).toBeInstanceOf(Date);
+    expect(cachedDetail.queueClosesAt).toBeInstanceOf(Date);
+  });
+
+  const OUTAGES: readonly RedisStandInMode[] = ["closed", "silent"];
+
+  describe.each(OUTAGES)("with Redis %s", (outage) => {
+    test("both procedures return the database answer and log one skip per request", async () => {
+      const cache = cachedCaller();
+      const eventId = await firstEventId();
+      const expectedList = await caller().events.list();
+      const expectedDetail = await caller().events.get({ eventId });
+      await standIn.setMode(outage);
+
+      expect(await cache.call().events.list()).toEqual(expectedList);
+      expect(await cache.call().events.get({ eventId })).toEqual(expectedDetail);
+
+      expect(cache.dbCalls()).toBe(2);
+      expect(cache.skipLogs()).toHaveLength(2);
+    });
+
+    test("a cached answer is not needed: Postgres answers until Redis is back", async () => {
+      const cache = cachedCaller();
+      await cache.call().events.list();
+      await standIn.setMode(outage);
+
+      await cache.call().events.list();
+      await standIn.setMode("forward");
+      await cache.call().events.list();
+
+      // The outage call read Postgres; the call after it found the answer stored before it.
+      expect(cache.dbCalls()).toBe(2);
+      expect(cache.skipLogs()).toHaveLength(1);
     });
   });
 });

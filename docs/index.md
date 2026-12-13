@@ -39,13 +39,13 @@ below shows what is built.
 | Area                | Status                                                  | Map                                    |
 | ------------------- | ------------------------------------------------------- | -------------------------------------- |
 | Monorepo & modules  | scaffolded                                              | [architecture/](architecture/index.md) |
-| Database & Prisma   | catalog, holds, orders, payment, notification           | [database/](database/index.md)         |
+| Database & Prisma   | catalog, holds, orders, payment, notification, identity | [database/](database/index.md)         |
 | Async messaging     | relay, consumer runner, recovery runbook                | [messaging/](messaging/index.md)       |
 | Agent workflow & CI | operational                                             | [workflow/](workflow/index.md)         |
 | Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6; local stack | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (from before devflow)                     | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A             | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 22 accepted                                             | [adr/](adr/index.md)                   |
+| Decisions (ADRs)    | 23 accepted                                             | [adr/](adr/index.md)                   |
 | Feature specs       | MVP ready                                               | [specs/](specs/index.md)               |
 | Domain vocabulary   | seeded                                                  | [glossary.md](glossary.md)             |
 
@@ -119,9 +119,16 @@ below shows what is built.
   correlation id) and `admin.stuckRefunds` / `admin.retryRefund` list open refund obligations with
   their age and retry one in manual review. See
   [architecture/](architecture/index.md#admin-api).
-- Guest identity: `proxy.ts` issues a signed `ta_session` cookie; `IdentityService` resolves a
-  `Principal` onto the tRPC context (`session.whoami`). See
-  [architecture/](architecture/index.md#identity).
+- Identity: `proxy.ts` issues a signed `ta_session` cookie, the device identity; `IdentityService`
+  resolves a `Principal` onto the tRPC context (`session.whoami`). Accounts
+  ([ADR 0032](adr/0032-own-database-sessions-and-argon2id.md)): a visitor registers with email and
+  password (12 to 128 characters, argon2id) and is signed in at once, unconfirmed; a user signs in
+  (on several devices) and signs out. A sign-in issues a fresh `ta_auth` cookie (a random token
+  whose SHA-256 is a row of `identity.user_sessions`, 30-day absolute expiry) and revokes the
+  session the browser presented; `ta_session` alone authenticates nothing. A taken email is
+  refused as `EMAIL_TAKEN`, a failed sign-in is `INVALID_CREDENTIALS` either way. Pages
+  `/[locale]/sign-in` and `/[locale]/register`; the header shows sign-in / register or the user
+  with sign-out. See [architecture/](architecture/index.md#identity).
 - `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues with a city and IANA time zone, sections, rows, events with a UTC `startsAt` and a category, per-event seats, over three cities and four categories; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
   `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it, and the seat map stream sends an event's seat map as it changes ([ADR 0027](adr/0027-live-seat-map-over-server-sent-events.md)). The `holds` table backs
   `booking.holdSeats` / `booking.getHold` / `booking.activeHold` / `booking.releaseHold` (`packages/booking`), which write
@@ -154,7 +161,7 @@ below shows what is built.
   always`); neither Fly app is public, the worker reaches NATS over the private network. A target
   whose secrets are missing is skipped, not failed; the one-time setup is a runbook. Nothing is
   deployed yet.
-- Structured logging: each app injects a `pino` logger; booking, the relay and the consumer runner log with a child logger bound to `correlationId`/`causationId` (plus `holdId`, `orderId`, `paymentId`), and both app loggers redact buyer email and phone from every line, serialized errors included. See [architecture/](architecture/index.md#logging-and-ids).
+- Structured logging: each app injects a `pino` logger; booking, the relay and the consumer runner log with a child logger bound to `correlationId`/`causationId` (plus `holdId`, `orderId`, `paymentId`), and both app loggers redact buyer email and phone, and credentials (passwords, tokens, hashes), from every line, serialized errors included. See [architecture/](architecture/index.md#logging-and-ids).
 - Quality gate: Biome (warnings fail), strict `tsc`, Vitest, plus a clean secret-free build and a Playwright E2E suite, enforced by devflow runs and CI ([workflow/](workflow/index.md)).
 - Executor: devflow only. The one used before it left `main` with [ADR 0028](adr/0028-devflow-replaces-harness-v1.md); its [record](workflow/harness-v1.md) stays.
 
@@ -166,16 +173,16 @@ A buyer can hold up to 6 seats per event in one all-or-nothing action (the limit
 The `/grill-me` session settled every former open decision; see the
 [MVP spec](specs/ticketarena-mvp.md) and [ADRs 0004–0013](adr/index.md):
 
-| Former open decision        | Settled by                                                                                                                                                        |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Broker                      | NATS JetStream behind `MessageBus` ([0004](adr/0004-nats-jetstream-message-bus.md))                                                                               |
-| Outbox relay hosting        | Polling relay in one worker app on Fly.io ([0013](adr/0013-deployment-topology.md))                                                                               |
-| Admission order and rate    | Random pre-queue, then FIFO; one-second window + `maxActive` ([0008](adr/0008-waiting-room-admission.md), [0026](adr/0026-strict-one-second-admission-window.md)) |
-| Queue position delivery     | Client polling every 3s ([0008](adr/0008-waiting-room-admission.md))                                                                                              |
-| Seat holds, oversell        | Postgres rows, ordered `FOR UPDATE`, buyer advisory lock ([0005](adr/0005-postgres-seat-state-row-locks.md))                                                      |
-| Payments, idempotency       | Simulated provider, saga + ledger, three layers ([0006](adr/0006-booking-saga-payment-ledger.md), [0007](adr/0007-three-layer-idempotency.md))                    |
-| Identity                    | Anonymous sessions behind `IdentityService` ([0012](adr/0012-identity-service-seam.md))                                                                           |
-| Deployment and load testing | Vercel, Neon, Upstash, Fly.io; k6 locally ([0013](adr/0013-deployment-topology.md))                                                                               |
+| Former open decision        | Settled by                                                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Broker                      | NATS JetStream behind `MessageBus` ([0004](adr/0004-nats-jetstream-message-bus.md))                                                                                                   |
+| Outbox relay hosting        | Polling relay in one worker app on Fly.io ([0013](adr/0013-deployment-topology.md))                                                                                                   |
+| Admission order and rate    | Random pre-queue, then FIFO; one-second window + `maxActive` ([0008](adr/0008-waiting-room-admission.md), [0026](adr/0026-strict-one-second-admission-window.md))                     |
+| Queue position delivery     | Client polling every 3s ([0008](adr/0008-waiting-room-admission.md))                                                                                                                  |
+| Seat holds, oversell        | Postgres rows, ordered `FOR UPDATE`, buyer advisory lock ([0005](adr/0005-postgres-seat-state-row-locks.md))                                                                          |
+| Payments, idempotency       | Simulated provider, saga + ledger, three layers ([0006](adr/0006-booking-saga-payment-ledger.md), [0007](adr/0007-three-layer-idempotency.md))                                        |
+| Identity                    | Anonymous sessions behind `IdentityService` ([0012](adr/0012-identity-service-seam.md)); accounts with own database sessions ([0032](adr/0032-own-database-sessions-and-argon2id.md)) |
+| Deployment and load testing | Vercel, Neon, Upstash, Fly.io; k6 locally ([0013](adr/0013-deployment-topology.md))                                                                                                   |
 
 ## Open decisions
 

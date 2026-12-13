@@ -14,6 +14,7 @@ import { createClient } from "redis";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Principal } from "../identity/identity";
 import { createAdminRateLimiter } from "../rate-limiter";
+import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import type { TRPCContext } from "../trpc";
 import { createUpstashMetricsClient } from "../upstash-metrics";
@@ -69,6 +70,7 @@ function caller(overrides: Partial<TRPCContext> = {}) {
     rateLimiter: () => createAdminRateLimiter(upstashClient, limiterPrefix),
     queueStore: async () => queueStore(),
     random: { next: () => 0 },
+    authCookie: noAuthCookie,
     admissionTokens: browser.admissionTokens(principal.sessionId, now()),
     ...overrides,
   });

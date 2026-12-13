@@ -4,7 +4,7 @@ import { renderLocale } from "./i18n/locale-routing";
 import { proxy } from "./proxy";
 import { issueAdminCookieValue } from "./server/identity/admin-session";
 import { issueSessionCookieValue } from "./server/identity/identity";
-import { createTRPCContext } from "./server/trpc";
+import { type ContextRequest, createTRPCContext } from "./server/trpc";
 
 const SESSION_COOKIE = "ta_session";
 const SEVEN_DAYS_IN_SECONDS = 7 * 24 * 60 * 60;
@@ -93,13 +93,19 @@ function downstreamHeaders(original: NextRequest, response: Response): Headers {
   return headers;
 }
 
+/** The principal the tRPC context resolves for a request, as a procedure that needs it would. */
+async function identify(request: ContextRequest) {
+  const context = await createTRPCContext(request);
+  return "principal" in context ? context.principal : context.identify();
+}
+
 describe("proxy and tRPC context agree on the first-visit session", () => {
   test("a cookie-less request resolves, downstream, to the session id of the issued cookie", async () => {
     const original = new NextRequest(PAGE);
     const response = await proxy(original);
     const issued = response.cookies.get(SESSION_COOKIE)?.value;
 
-    const { principal } = await createTRPCContext({
+    const principal = await identify({
       req: downstreamRequest(original, response),
       resHeaders: new Headers(),
     });
@@ -116,7 +122,7 @@ describe("proxy and tRPC context agree on the first-visit session", () => {
     const response = await proxy(original);
     const issued = response.cookies.get(SESSION_COOKIE)?.value;
 
-    const { principal } = await createTRPCContext({
+    const principal = await identify({
       req: downstreamRequest(original, response),
       resHeaders: new Headers(),
     });
@@ -244,7 +250,7 @@ describe("proxy locale routing", () => {
     const response = await proxy(original);
     const issued = response.cookies.get(SESSION_COOKIE)?.value;
 
-    const { principal } = await createTRPCContext({
+    const principal = await identify({
       req: downstreamRequest(original, response),
       resHeaders: new Headers(),
     });

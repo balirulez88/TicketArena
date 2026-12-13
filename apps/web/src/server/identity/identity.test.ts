@@ -7,7 +7,14 @@ const cookiesWith = (value?: string) => ({
 });
 
 describe("IdentityService.resolve", () => {
-  const identity = createIdentityService({ sessionSecret: secret });
+  // No ta_auth cookie in these tests: a guest is resolved without touching the database.
+  const identity = createIdentityService({
+    sessionSecret: secret,
+    db: () => {
+      throw new Error("a guest never needs the database");
+    },
+    now: () => new Date(),
+  });
 
   test("resolves a validly signed cookie to the guest session it carries", async () => {
     const value = await issueSessionCookieValue(secret);
@@ -50,6 +57,14 @@ describe("buyerKey", () => {
   });
 
   test("is the user id for a user", () => {
-    expect(buyerKey({ kind: "user", sessionId: "abc", userId: "u1" })).toBe("u1");
+    expect(
+      buyerKey({
+        kind: "user",
+        sessionId: "abc",
+        userId: "u1",
+        email: "u1@example.com",
+        emailVerified: true,
+      }),
+    ).toBe("u1");
   });
 });

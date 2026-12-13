@@ -19,6 +19,7 @@ import { createClient } from "redis";
 import superjson from "superjson";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Principal } from "../identity/identity";
+import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import { rejectionOf, WIRE_URL, wireFetch } from "../testing/wire-client";
 import type { TRPCContext } from "../trpc";
@@ -66,6 +67,7 @@ function contextFor(principal: Principal, now: Date = NOW): TRPCContext {
     },
     queueStore,
     random: { next: () => 0 },
+    authCookie: noAuthCookie,
     admissionTokens: admissionTokensFor(principal, now),
   };
 }
@@ -438,6 +440,34 @@ describe("booking refusals on the wire carry their domain code", () => {
   const contact = { email: "alice@example.com" };
   const refusal = (call: Promise<unknown>) => rejectionOf<AppRouter>(call);
 
+  test("a replayed placeOrder of another buyer on the same device is refused, never answered with the order", async () => {
+    // A signs in on alice's device, holds a seat and places an order.
+    const signedIn: Principal = {
+      kind: "user",
+      sessionId: alice.sessionId,
+      userId: randomUUID(),
+      email: "a@example.com",
+      emailVerified: true,
+    };
+    const { eventId, seatIds } = await freeSeats(db(), 1);
+    const hold = await caller(signedIn).booking.holdSeats({ eventId, seatIds: [seatIds[0] ?? ""] });
+    const body = { holdId: hold.id, contact, idempotencyKey: randomUUID() };
+    const order = await caller(signedIn).booking.placeOrder(body);
+
+    // A signs out (the device is a guest again), then B signs in on the same device.
+    const otherUser: Principal = { ...signedIn, userId: randomUUID(), email: "b@example.com" };
+    for (const principal of [alice, otherUser]) {
+      const error = await refusal(wire(principal).booking.placeOrder.mutate(body));
+
+      expect(error.data?.code).toBe("CONFLICT");
+      expect(error.message).toContain("IDEMPOTENCY_KEY_REUSED");
+      expect(JSON.stringify(error.data)).not.toContain(order.id);
+    }
+
+    // The rightful buyer keeps the idempotent replay.
+    expect((await wire(signedIn).booking.placeOrder.mutate(body)).id).toBe(order.id);
+  });
+
   test("SEAT_UNAVAILABLE carries the taken seat ids", async () => {
     const { eventId, seatIds } = await freeSeats(db(), 2);
     const [taken = "", free = ""] = seatIds;
@@ -594,6 +624,7 @@ describe("booking.holdSeats saturation", () => {
           },
           queueStore,
           random: { next: () => 0 },
+          authCookie: noAuthCookie,
           admissionTokens: admissionTokensFor(alice, NOW),
         }).booking.holdSeats({ eventId, seatIds: [seatId] }),
       ).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS", message: /BOOKING_BUSY/ });

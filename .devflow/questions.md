@@ -1410,3 +1410,99 @@ Search indexes?
 Assumed: None added; the catalog is small and seeded
 
 Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Does the identity schema get its own outbox now?
+
+Assumed: No, only users and user_sessions; ticket 85's first identity event brings the outbox
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Where does identity code live?
+
+Assumed: apps/web/src/server/identity/, not a new package
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Domain codes?
+
+Assumed: EMAIL_TAKEN (CONFLICT); INVALID_CREDENTIALS (UNAUTHORIZED)
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Token format?
+
+Assumed: 32 random bytes base64url; DB stores hex SHA-256; cookie Max-Age 30 days
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Sign-in validation?
+
+Assumed: Length bounds only (email <=254, password 1-128); other mismatches INVALID_CREDENTIALS; unknown email verified against a dummy hash
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+argon2 parameters?
+
+Assumed: argon2id 19 MiB, 2 passes, 1 lane
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Does a failed sign-in revoke the current session?
+
+Assumed: No
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Sign-out without a session?
+
+Assumed: No-op that still clears the cookie
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Redaction scope?
+
+Assumed: Values of keys matching password/token/secret/hash redacted; $argon2 strings masked
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+What proves file tracing contains the argon2 binary?
+
+Assumed: A config test: outputFileTracingIncludes glob for the trpc route, serverExternalPackages and the pinned lockfile entry; no real build inspected (Linux binary absent on Windows)
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Pages and after-success behaviour?
+
+Assumed: /[locale]/sign-in and /[locale]/register; on success refresh queries and go home; header shows email and Sign out
+
+Answer: (open)
+
+## 2026-12-13 13:29 ticket 83
+
+Database down with a ta_auth cookie?
+
+Assumed: The request fails rather than becoming a guest; guest requests never touch the DB
+
+Answer: (open)

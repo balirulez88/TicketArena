@@ -1,6 +1,7 @@
 // Domain models arrive slice by slice under TDD. `public` is booking; `payment` is the mock
 // Payment service, which owns its own outbox and processed_messages (ADR 0009); `notification` is the
-// mock Notification service, same rule.
+// mock Notification service, same rule; `identity` holds accounts and their sign-in sessions, read
+// only by the web app's identity module (ADR 0009, ADR 0032).
 
 generator client {
   provider = "prisma-client"
@@ -9,7 +10,7 @@ generator client {
 
 datasource db {
   provider = "postgresql"
-  schemas  = ["public", "payment", "notification"]
+  schemas  = ["public", "payment", "notification", "identity"]
 }
 
 enum OutboxStatus {
@@ -575,4 +576,37 @@ model Notification {
   @@unique([dedupeKey, channel])
   @@map("notifications")
   @@schema("notification")
+}
+
+/// An account. `email` is stored normalized (trimmed, lower-cased), so the unique index refuses the
+/// same address in any case or spacing. Only the argon2id hash of the password is kept (ADR 0032).
+model User {
+  id              String        @id @db.Uuid
+  email           String        @unique
+  passwordHash    String
+  /// Null until the user confirms the address.
+  emailVerifiedAt DateTime?     @db.Timestamptz(3)
+  createdAt       DateTime      @db.Timestamptz(3)
+  sessions        UserSession[]
+
+  @@map("users")
+  @@schema("identity")
+}
+
+/// A sign-in on one browser. The `ta_auth` cookie carries a random token; only its SHA-256 is
+/// stored, so a leaked table authenticates nothing. A session is live while `revokedAt` is null
+/// and `expiresAt` (30 days after sign-in, never extended) lies ahead.
+model UserSession {
+  id        String    @id @db.Uuid
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Hex SHA-256 of the cookie's token.
+  tokenHash String    @unique
+  createdAt DateTime  @db.Timestamptz(3)
+  expiresAt DateTime  @db.Timestamptz(3)
+  revokedAt DateTime? @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("user_sessions")
+  @@schema("identity")
 }

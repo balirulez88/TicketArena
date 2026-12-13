@@ -1,15 +1,24 @@
+import type { PrismaClient } from "@ticketarena/db";
 import { signHex, toHex, verifyHex } from "./hmac";
+import { AUTH_COOKIE, findLiveSession } from "./user-sessions";
 
 export const SESSION_COOKIE = "ta_session";
 export const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /**
- * A guest has no `userId` until phase-2 authentication. The booking core only ever sees a
- * Principal, never cookies, so adding users does not touch booking procedures (ADR 0012).
+ * `sessionId` is always the device identity (`ta_session`), for a user too: the waiting room and
+ * admission key on the device. A `user` is resolved only from a live `ta_auth` session (ADR 0032).
+ * The booking core only ever sees a Principal, never cookies (ADR 0012).
  */
 export type Principal =
   | { readonly kind: "guest"; readonly sessionId: string }
-  | { readonly kind: "user"; readonly sessionId: string; readonly userId: string };
+  | {
+      readonly kind: "user";
+      readonly sessionId: string;
+      readonly userId: string;
+      readonly email: string;
+      readonly emailVerified: boolean;
+    };
 
 export interface CookieReader {
   get(name: string): { readonly value: string } | undefined;
@@ -48,7 +57,14 @@ export async function verifySessionCookieValue(
   return (await verifyHex(secret, sessionId, signatureHex ?? "")) ? sessionId : undefined;
 }
 
-export function createIdentityService(config: { readonly sessionSecret: string }): IdentityService {
+export interface IdentityConfig {
+  readonly sessionSecret: string;
+  /** Called only when the request carries a `ta_auth` cookie, so guests never need a database. */
+  readonly db: () => PrismaClient;
+  readonly now: () => Date;
+}
+
+export function createIdentityService(config: IdentityConfig): IdentityService {
   return {
     async resolve(cookies) {
       const value = cookies.get(SESSION_COOKIE)?.value;
@@ -57,7 +73,20 @@ export function createIdentityService(config: { readonly sessionSecret: string }
         : undefined;
       // A guest never fails to resolve. Without a trusted cookie the id is ephemeral; the proxy
       // persists a fresh one on the response.
-      return { kind: "guest", sessionId: verified ?? newSessionId() };
+      const sessionId = verified ?? newSessionId();
+      // `ta_session` never authenticates on its own: only a live session behind `ta_auth` does.
+      const token = cookies.get(AUTH_COOKIE)?.value;
+      const session = token ? await findLiveSession(config.db(), token, config.now()) : undefined;
+      if (session === undefined) {
+        return { kind: "guest", sessionId };
+      }
+      return {
+        kind: "user",
+        sessionId,
+        userId: session.userId,
+        email: session.email,
+        emailVerified: session.emailVerified,
+      };
     },
   };
 }

@@ -17,6 +17,7 @@ import {
 } from "@ticketarena/booking";
 import type { TRPCError } from "@trpc/server";
 import { CatalogRateLimitedError } from "./catalog-rate-limit";
+import { EmailTakenError, InvalidCredentialsError } from "./identity/accounts";
 
 /**
  * The domain errors the routers map to a `TRPCError` (always as its `cause`). An explicit list on
@@ -39,6 +40,8 @@ const DOMAIN_ERRORS = [
   NotDemoEventError,
   RefundObligationNotFoundError,
   RefundNotInManualReviewError,
+  EmailTakenError,
+  InvalidCredentialsError,
 ] as const;
 
 type DomainError = InstanceType<(typeof DOMAIN_ERRORS)[number]>;

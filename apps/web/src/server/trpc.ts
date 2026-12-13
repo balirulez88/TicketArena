@@ -27,6 +27,12 @@ import { domainErrorData } from "./domain-error-data";
 import { parseAdmissionEnv, parseDatabaseEnv, parseSessionEnv } from "./env";
 import { ADMIN_COOKIE, verifyAdminCookieValue } from "./identity/admin-session";
 import { type CookieReader, createIdentityService, type Principal } from "./identity/identity";
+import {
+  AUTH_COOKIE,
+  type AuthCookie,
+  authClearCookie,
+  authSetCookie,
+} from "./identity/user-sessions";
 import { createWebLogger, logProcedureError } from "./logger";
 import { createLazyQueueStore } from "./queue-store";
 import type { RateLimitDecision, RateLimiter } from "./rate-limiter";
@@ -100,6 +106,8 @@ export interface TRPCContext {
    * the request; `ADMISSION_SECRET` is read on first use, so other procedures never need it.
    */
   readonly admissionTokens: AdmissionTokens;
+  /** The request's `ta_auth` cookie, read and replaced only by the account procedures. */
+  readonly authCookie: AuthCookie;
 }
 
 export interface BookingComposition {
@@ -261,7 +269,7 @@ export interface ContextRequest {
 export function createTRPCContextFactory(
   booking: LazyBookingRuntime,
   services: ContextServices = sharedServices,
-): (request: ContextRequest) => Promise<TRPCContext> {
+): (request: ContextRequest) => Promise<RequestContext> {
   return (request) => buildContext(request, booking, services);
 }
 
@@ -271,20 +279,26 @@ async function buildContext(
   { req, resHeaders }: ContextRequest,
   booking: LazyBookingRuntime,
   services: ContextServices,
-): Promise<TRPCContext> {
+): Promise<RequestContext> {
   const { SESSION_SECRET } = parseSessionEnv(process.env);
-  const identity = createIdentityService({ sessionSecret: SESSION_SECRET });
+  const now = () => new Date();
+  const identity = createIdentityService({ sessionSecret: SESSION_SECRET, db: booking.db, now });
   const cookies = cookieReader(req.headers.get("cookie"));
-  const principal = await identity.resolve(cookies);
+  // Looked up once, and only when a procedure needs it: `ta_auth` costs a database read, which a
+  // catalog query the limit refuses must not (docs/specs/catalog-rate-limit.md).
+  let principal: Promise<Principal> | undefined;
+  const identify = () => {
+    principal ??= identity.resolve(cookies);
+    return principal;
+  };
   const isAdmin = await verifyAdminCookieValue(
     SESSION_SECRET,
     cookies.get(ADMIN_COOKIE)?.value,
     new Date(),
   );
-  const now = () => new Date();
   return {
     now,
-    principal,
+    identify,
     isAdmin,
     db: booking.db,
     bookingTimeouts: booking.timeouts,
@@ -297,6 +311,11 @@ async function buildContext(
       setCookie: (cookie) => resHeaders.append("set-cookie", admissionSetCookie(cookie)),
       now,
     }),
+    authCookie: {
+      presented: cookies.get(AUTH_COOKIE)?.value,
+      issue: (session) => resHeaders.append("set-cookie", authSetCookie(session)),
+      clear: () => resHeaders.append("set-cookie", authClearCookie()),
+    },
   };
 }
 
@@ -318,7 +337,15 @@ function cookieReader(header: string | null): CookieReader {
   };
 }
 
-const t = initTRPC.context<TRPCContext>().create({
+/**
+ * The context a request starts with. A real request carries `identify`, so the principal is
+ * resolved by the procedures that use it, after any check that may refuse the call first; tests
+ * that drive the routers through `createCaller` may give the principal itself.
+ */
+export type RequestContext = Omit<TRPCContext, "principal"> &
+  ({ readonly principal: Principal } | { readonly identify: () => Promise<Principal> });
+
+const t = initTRPC.context<RequestContext>().create({
   // superjson keeps Date/Map/BigInt intact across the wire (booking timestamps, prices).
   transformer: superjson,
   /**
@@ -343,7 +370,17 @@ const t = initTRPC.context<TRPCContext>().create({
 
 export const createTRPCRouter = t.router;
 export const createCallerFactory = t.createCallerFactory;
-export const publicProcedure = t.procedure;
+/** The request's principal: given, or resolved (once per request) from its cookies. */
+export function principalOf(ctx: RequestContext): Promise<Principal> {
+  return "principal" in ctx ? Promise.resolve(ctx.principal) : ctx.identify();
+}
+
+/** Adds the request's principal to the context; every procedure but the catalog's and the admin's. */
+const withPrincipal = t.middleware(async ({ ctx, next }) =>
+  next({ ctx: { principal: await principalOf(ctx) } }),
+);
+
+export const publicProcedure = t.procedure.use(withPrincipal);
 
 /**
  * The public catalog and seat-map queries, limited together per client address. The limit comes
@@ -379,7 +416,7 @@ export const adminProcedure = t.procedure.use(({ ctx, next }) => {
  * 30 minutes), while no new admission can be issued; seat correctness is unaffected because seat
  * state lives in Postgres (ADR 0005; ADR 0008 amendment, ticket 63).
  */
-export const admittedProcedure = t.procedure
+export const admittedProcedure = publicProcedure
   .input(z.object({ eventId: z.uuid() }))
   .use(async ({ ctx, input, next }) => {
     const claims = await ctx.admissionTokens.read(input.eventId);

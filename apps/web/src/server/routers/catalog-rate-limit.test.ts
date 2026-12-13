@@ -204,9 +204,15 @@ describe("the catalog limit", () => {
       },
     };
 
-    await rejectionOf<AppRouter>(
-      serverInstance({ limit: 0, runtime })(ALICE).seats.map.query({ eventId }),
-    );
+    // Also with an auth cookie of the right shape that no session has: resolving it would be a
+    // database lookup an already refused client could force on every request.
+    const forged = { ...ALICE, cookie: `ta_auth=${"A".repeat(43)}` };
+    const client = serverInstance({ limit: 0, runtime });
+    for (const headers of [ALICE, forged]) {
+      await rejectionOf<AppRouter>(client(headers).seats.map.query({ eventId }));
+      await rejectionOf<AppRouter>(client(headers).events.list.query());
+      await rejectionOf<AppRouter>(client(headers).events.get.query({ eventId }));
+    }
 
     expect(uses).toBe(0);
   });

@@ -1,21 +1,42 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, within } from "@testing-library/react";
+import { createTRPCClient, httpLink } from "@trpc/client";
+import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { Locale } from "@/i18n/routing";
 import { TestIntlProvider } from "@/i18n/testing";
+import type { AppRouter } from "@/server/routers/_app";
+import { TRPCProvider } from "@/trpc/react";
 import { SiteShell } from "./site-shell";
 
 // The address bar is the browser's: the router hook reading it is the faked boundary.
 const location = vi.hoisted(() => ({ pathname: "/en" as string | null }));
 vi.mock("next/navigation", () => ({ usePathname: () => location.pathname }));
 
+// The network is the other faked boundary: the header asks who the visitor is, a guest here.
+async function guestApi(): Promise<Response> {
+  const guest = { kind: "guest", sessionId: "a".repeat(32) };
+  return Response.json({ result: { data: superjson.serialize(guest) } });
+}
+
 function renderShell(locale: Locale, pathname: string | null) {
   location.pathname = pathname;
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const trpcClient = createTRPCClient<AppRouter>({
+    links: [
+      httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: guestApi }),
+    ],
+  });
   render(
     <TestIntlProvider locale={locale}>
-      <SiteShell>
-        <main>Page content</main>
-      </SiteShell>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          <SiteShell>
+            <main>Page content</main>
+          </SiteShell>
+        </TRPCProvider>
+      </QueryClientProvider>
     </TestIntlProvider>,
   );
   return screen.getByRole("banner");
@@ -89,6 +110,20 @@ describe("SiteShell", () => {
     ).toEqual(["Világos téma", "Sötét téma", "Rendszer szerinti téma"]);
     expect(screen.getByRole("contentinfo").textContent).toBe(
       "TicketArena: igazságos jegyértékesítés digitális váróteremmel.",
+    );
+  });
+});
+
+describe("account corner", () => {
+  test("offers a guest sign-in and registration in the header, under the page's locale", async () => {
+    const header = renderShell("hu", "/hu/events");
+
+    const account = within(header).getByRole("navigation", { name: "Fiók" });
+    expect(
+      (await within(account).findByRole("link", { name: "Bejelentkezés" })).getAttribute("href"),
+    ).toBe("/hu/sign-in");
+    expect(within(account).getByRole("link", { name: "Regisztráció" }).getAttribute("href")).toBe(
+      "/hu/register",
     );
   });
 });

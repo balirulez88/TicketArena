@@ -22,8 +22,9 @@
 
 ## Tables
 
-All tables live in the `public` schema (`multiSchema` with `schemas = ["public"]`; every model and
-enum carries `@@schema("public")`).
+Booking's tables live in the `public` schema; the Payment, Notification and Identity services each
+own one more (`payment`, `notification`, `identity`, below). `schemas` in `schema.prisma` lists all
+four, and every model and enum carries its `@@schema`.
 
 | Table                       | Purpose                                                                                                                                                                                                                                                                                                                                                      |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -503,6 +504,24 @@ The mock Notification service owns its tables the same way (ADR 0009); no foreig
 | `notification.outbox_events`      | Notification's own outbox, same shape as `public.outbox_events`; the relay drains it                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `notification.processed_messages` | Notification consumer dedupe                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `notification.notifications`      | One row per (`sourceEventId` = `order.confirmed`, `order.cancelled`, `order.expired`, `payment.refund_requested` or `payment.refunded` event id, `channel` `EMAIL\|SMS`): `recipient`, `template` (`order-confirmation`, `order-cancellation`, `order-expiry`, `refund-initiated`, `refund-completed`), `status` `PENDING\|SENT`, `dedupeKey` (`refund:<paymentId>:<template>` for a refund step, `event:<id>` otherwise; NULL only on a row a pre-migration worker wrote); unique `(sourceEventId, channel)` and `(dedupeKey, channel)` |
+
+### `identity` schema
+
+The Identity service ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md)) owns its
+tables the same way (ADR 0009): only the web app's identity module (`apps/web/src/server/identity/`)
+reads them, and no other schema has a foreign key to them. Migration
+`20261213000000_identity_users_and_sessions`. It has no outbox yet; the first identity event (the
+confirmation mail) brings one.
+
+| Table                    | Purpose                                                                                                                                                                                                                                                                                 |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identity.users`         | An account: `email` stored normalized (trimmed, lower-cased; unique `users_email_key`, so one address in any case or spacing is one account), `passwordHash` (argon2id, PHC string), `emailVerifiedAt` (null until confirmed), `createdAt`                                              |
+| `identity.user_sessions` | One sign-in on one browser: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the `ta_auth` token, unique `user_sessions_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 days after sign-in, never extended), `revokedAt`; index on `userId` |
+
+A session authenticates only while `revokedAt` is null and `expiresAt` lies ahead. Registration
+inserts with `ON CONFLICT DO NOTHING` (`createMany` with `skipDuplicates`), so of two concurrent
+registrations of one address exactly one lands and the other is refused as taken; a sign-in
+revokes the presented session and creates the new one in one transaction.
 
 ### `outbox_events`
 

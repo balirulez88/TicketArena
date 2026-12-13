@@ -1,6 +1,7 @@
 # 0012: Anonymous sessions behind an `IdentityService` seam
 
-- **Status:** Accepted
+- **Status:** Accepted; the `user` principal's shape and authentication amended by
+  [ADR 0032](0032-own-database-sessions-and-argon2id.md)
 - **Date:** 2026-10-29
 - **Spec:** [TicketArena MVP](../specs/ticketarena-mvp.md)
 

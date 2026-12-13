@@ -1,6 +1,7 @@
 import { Ticket } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { ReactNode } from "react";
+import { AccountMenu } from "@/components/account/account-menu";
 import { ThemeProvider } from "@/components/theme/theme-provider";
 import { ThemeSwitch } from "@/components/theme/theme-switch";
 import { buttonVariants } from "@/components/ui/button";
@@ -42,6 +43,7 @@ function SiteHeader() {
               {t("events")}
             </Link>
           </nav>
+          <AccountMenu />
           <LanguageSwitch />
           <ThemeSwitch />
         </div>

@@ -1,0 +1,124 @@
+import type { PrismaClient, TransactionClient } from "@ticketarena/db";
+import { toHex } from "./hmac";
+
+/** The authentication cookie: a user session's token. `ta_session` stays the device identity. */
+export const AUTH_COOKIE = "ta_auth";
+
+/** Absolute: a session ends this long after sign-in, however often it is used (ADR 0032). */
+export const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// 32 random bytes in base64url: 43 characters, 256 bits.
+const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+
+/** A fresh, unguessable session token for the `ta_auth` cookie. */
+export function newSessionToken(): string {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+}
+
+/**
+ * The only form of a token the database holds: a leaked `user_sessions` table authenticates
+ * nothing. A plain SHA-256 is enough because the token is random (no dictionary to try).
+ */
+export async function hashSessionToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return toHex(new Uint8Array(digest));
+}
+
+export interface LiveUserSession {
+  readonly id: string;
+  readonly userId: string;
+  readonly email: string;
+  readonly emailVerified: boolean;
+}
+
+/** The live session a token belongs to, or `undefined`: unknown, malformed, revoked or expired. */
+export async function findLiveSession(
+  db: PrismaClient,
+  token: string,
+  now: Date,
+): Promise<LiveUserSession | undefined> {
+  if (!TOKEN_SHAPE.test(token)) {
+    return undefined;
+  }
+  const session = await db.userSession.findUnique({
+    where: { tokenHash: await hashSessionToken(token) },
+    include: { user: true },
+  });
+  if (session === null || session.revokedAt !== null || session.expiresAt <= now) {
+    return undefined;
+  }
+  return {
+    id: session.id,
+    userId: session.userId,
+    email: session.user.email,
+    emailVerified: session.user.emailVerifiedAt !== null,
+  };
+}
+
+/**
+ * Revokes the live session a token belongs to, if any. Unknown or already ended tokens change
+ * nothing, so a revocation can be repeated and a planted token costs nothing.
+ */
+export async function revokeSession(
+  tx: TransactionClient,
+  token: string | undefined,
+  now: Date,
+): Promise<void> {
+  if (token === undefined || !TOKEN_SHAPE.test(token)) {
+    return;
+  }
+  await tx.userSession.updateMany({
+    where: { tokenHash: await hashSessionToken(token), revokedAt: null },
+    data: { revokedAt: now },
+  });
+}
+
+/** A new session's token, created at `issuedAt` and valid until `expiresAt`. */
+export interface IssuedSession {
+  readonly token: string;
+  readonly issuedAt: Date;
+  readonly expiresAt: Date;
+}
+
+/** Creates a live session for the user and returns its token; only the hash is stored. */
+export async function createSession(
+  tx: TransactionClient,
+  userId: string,
+  now: Date,
+): Promise<IssuedSession> {
+  const token = newSessionToken();
+  const expiresAt = new Date(now.getTime() + USER_SESSION_TTL_MS);
+  await tx.userSession.create({
+    data: {
+      id: crypto.randomUUID(),
+      userId,
+      tokenHash: await hashSessionToken(token),
+      createdAt: now,
+      expiresAt,
+    },
+  });
+  return { token, issuedAt: now, expiresAt };
+}
+
+const COOKIE_ATTRIBUTES = ["Path=/", "HttpOnly", "Secure", "SameSite=Lax"];
+
+/** The Set-Cookie header that hands the browser a session; it expires with the session. */
+export function authSetCookie(session: IssuedSession): string {
+  const maxAge = Math.floor((session.expiresAt.getTime() - session.issuedAt.getTime()) / 1000);
+  return [`${AUTH_COOKIE}=${session.token}`, ...COOKIE_ATTRIBUTES, `Max-Age=${maxAge}`].join("; ");
+}
+
+/** The Set-Cookie header that removes `ta_auth` from the browser. */
+export function authClearCookie(): string {
+  return [`${AUTH_COOKIE}=`, ...COOKIE_ATTRIBUTES, "Max-Age=0"].join("; ");
+}
+
+/**
+ * A request's `ta_auth` cookie as procedures see it: the token the browser presented (unverified),
+ * and the response's way to hand it a new one or remove it. Procedures never touch headers.
+ */
+export interface AuthCookie {
+  readonly presented: string | undefined;
+  issue(session: IssuedSession): void;
+  clear(): void;
+}

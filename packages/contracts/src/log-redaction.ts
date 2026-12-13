@@ -1,5 +1,6 @@
 /**
- * The log redaction policy: buyer contact details (email and phone) never reach a log line. Apps
+ * The log redaction policy: buyer contact details (email and phone) and credentials (passwords,
+ * session tokens, secrets and their hashes) never reach a log line. Apps
  * apply `redactLogLine` to every serialized line before it is written (pino's `streamWrite` hook),
  * so it covers bindings, fields and serialized errors alike, whatever logged them.
  *
@@ -16,6 +17,11 @@ export const REDACTED = "[Redacted]";
 
 // contactEmail, buyerEmail, e-mail, contactPhone, phoneNumber, recipient (an email or a phone).
 const CONTACT_KEY = /e-?mail|phone|recipient/i;
+// password, newPassword, passwordHash, token, tokenHash, authToken, sessionSecret. Code never logs
+// these on purpose (the account procedures log ids only); the key rule catches a mistake.
+const CREDENTIAL_KEY = /password|token|secret|hash/i;
+// An argon2 hash in PHC form (`$argon2id$v=19$m=...$salt$hash`), e.g. inside an error message.
+const ARGON2_IN_TEXT = /\$argon2(?:id|i|d)\$[A-Za-z0-9+/=,$.-]+/g;
 // The local part takes every character `z.email()` (the checkout's email rule) accepts, so no
 // accepted address is only partly masked.
 const EMAIL_IN_TEXT = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
@@ -30,7 +36,10 @@ const PHONE_IN_TEXT = new RegExp(
 );
 
 function redactText(text: string): string {
-  return text.replace(EMAIL_IN_TEXT, REDACTED).replace(PHONE_IN_TEXT, REDACTED);
+  return text
+    .replace(ARGON2_IN_TEXT, REDACTED)
+    .replace(EMAIL_IN_TEXT, REDACTED)
+    .replace(PHONE_IN_TEXT, REDACTED);
 }
 
 function redactValue(value: unknown): unknown {
@@ -44,7 +53,7 @@ function redactValue(value: unknown): unknown {
     return Object.fromEntries(
       Object.entries(value).map(([key, field]) => [
         key,
-        CONTACT_KEY.test(key) ? REDACTED : redactValue(field),
+        CONTACT_KEY.test(key) || CREDENTIAL_KEY.test(key) ? REDACTED : redactValue(field),
       ]),
     );
   }

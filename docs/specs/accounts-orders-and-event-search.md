@@ -109,7 +109,10 @@ so a visitor cannot search or filter.
   - email confirmation: valid 24 h; a resend issues a new token and invalidates the earlier ones;
     resend only for a signed-in, unconfirmed user, at most 1 per 60 s and 5 per 24 h per user; a
     resend for a confirmed user is a successful no-op;
-  - password reset: valid 30 min; the request answers the same whether or not the email exists.
+  - password reset: valid 30 min; the request answers the same whether or not the email exists. A
+    successful reset or password change invalidates every other unused reset token of the user in
+    the same transaction, serialized per user (a user-level row lock), so a second, earlier or
+    leaked link can never set the password again.
 - A token is redeemed by one conditional update (unused and unexpired → mark used) in the same
   transaction as its effect (confirming the email; changing the password and revoking all
   sessions). Of concurrent redemptions exactly one succeeds; the others get the invalid-or-expired
@@ -253,6 +256,9 @@ randomness and the network are replaced, never our own modules.
 - Two concurrent redemptions of one confirmation or reset token (seam 1):
   - a valid, unused token: exactly one request succeeds, the other gets `TOKEN_INVALID`;
   - an expired or already used token: neither request succeeds, both get `TOKEN_INVALID`.
+- Two reset tokens A and B of one user (seam 1): after a reset with B, or after a password change,
+  A is `TOKEN_INVALID`; concurrent redemptions of A and B: exactly one succeeds, the other gets
+  `TOKEN_INVALID`.
 - Rate limits answer `RATE_LIMITED` at the decided thresholds, and fail closed when Redis is
   unavailable while a signed-in session keeps working (seam 1).
 - A guest's `holdSeats` is `AUTH_REQUIRED`, an unconfirmed user's `EMAIL_NOT_VERIFIED` (seam 1).
@@ -320,7 +326,7 @@ Recorded so they are not lost; **no tickets are created from this section** now.
   (blocked by 83, 85, 87).
 - `issues/90`: no new holds after the event starts (blocked by 81, 89).
 - `issues/91`: sign in from the waiting room (blocked by 85, 89).
-- `issues/92`: my orders and my tickets (blocked by 89).
+- `issues/92`: my orders and my tickets (blocked by 81, 89).
 - `issues/93`: account purchase end to end, and the Vercel check (blocked by 82, 87, 88, 90, 91,
   92).
 

@@ -8,7 +8,7 @@ once its order is confirmed. Only the signed-in user's own orders are listed; a 
 sign in. Update the booking docs and the glossary (Ticket, Ticket code).
 Spec: docs/specs/accounts-orders-and-event-search.md
 
-**Blocked by:** 89
+**Blocked by:** 81, 89
 
 **Status:** ready-for-agent
 

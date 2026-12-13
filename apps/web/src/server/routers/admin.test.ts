@@ -15,7 +15,7 @@ import { issueAdminCookieValue } from "../identity/admin-session";
 import { issueSessionCookieValue, type Principal } from "../identity/identity";
 import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
-import { createTRPCContext, type TRPCContext } from "../trpc";
+import { createTRPCContext, type RequestContext, type TRPCContext } from "../trpc";
 import { createUpstashMetricsClient } from "../upstash-metrics";
 import { createCaller } from "./_app";
 
@@ -27,7 +27,7 @@ describe("AT-44 (auth part): admin procedures reject a missing or invalid admin 
   });
 
   // Built by the real boundary, so the cookie is checked exactly as for an HTTP request.
-  async function contextWithCookie(cookie?: string): Promise<TRPCContext> {
+  async function contextWithCookie(cookie?: string): Promise<RequestContext> {
     vi.stubEnv("SESSION_SECRET", SECRET);
     vi.stubEnv("DATABASE_URL", "postgresql://unused@127.0.0.1:1/unused");
     return createTRPCContext({

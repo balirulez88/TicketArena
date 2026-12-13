@@ -115,6 +115,9 @@ jobs:
       - name: Build (clean, no application settings)
         run: pnpm run verify:build
 
+      - name: Password hashing binary in the API route's build trace
+        run: node tooling/argon2-trace.mjs
+
       - name: End-to-end tests
         run: pnpm run verify:e2e
 

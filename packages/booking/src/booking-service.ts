@@ -732,7 +732,10 @@ export function createBookingService({
     if (existing === null) {
       return null;
     }
-    if (existing.requestHash !== hash) {
+    // The key is scoped to the device's session, which outlives a sign-in: after A signs out, the
+    // same session is a guest or B. Only the order's own buyer gets the replay; anyone else is told
+    // the key was used, like a changed request, and never sees the order (getOrder's rule).
+    if (existing.requestHash !== hash || existing.buyerKey !== buyer.buyerKey) {
       throw new IdempotencyKeyReusedError(idempotencyKey);
     }
     return toOrderView(existing);

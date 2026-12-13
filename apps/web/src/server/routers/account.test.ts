@@ -3,17 +3,20 @@ import { Writable } from "node:stream";
 import { setupTestDatabase } from "@ticketarena/test-infra";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { NextRequest, type NextResponse } from "next/server";
 import superjson from "superjson";
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { proxy } from "../../proxy";
 import { issueSessionCookieValue } from "../identity/identity";
 import { createWebLogger, logProcedureError } from "../logger";
 import { rejectionOf, WIRE_URL } from "../testing/wire-client";
 import { createContextServices, createTRPCContextFactory, lazyBooking } from "../trpc";
 import { type AppRouter, appRouter } from "./_app";
 
-// Seam 1: the account procedures over the wire, through the real context factory, so the
-// `ta_auth` cookie is read from the request's Cookie header and written to its Set-Cookie headers
-// exactly as the API route does. Only the clock (Date) is replaced, where a test says so.
+// Seam 1: the account procedures over the wire, through the real proxy and the real context
+// factory, so the `ta_auth` cookie is read from the Cookie header the proxy forwards and written to
+// the response's Set-Cookie headers exactly as in the app. Only the clock (Date) is replaced, where
+// a test says so.
 
 const SESSION_SECRET = "s".repeat(32);
 const PASSWORD = "correct horse battery staple";
@@ -64,6 +67,30 @@ function parseSetCookie(header: string): SetCookie {
 }
 
 /**
+ * The request headers the route handler sees after the proxy: Next.js forwards the proxy's
+ * overrides as `x-middleware-request-<name>` headers, or the browser's own when it made none.
+ */
+function forwardedHeaders(sent: Headers, routed: Response): Headers {
+  const overridden = routed.headers.get("x-middleware-override-headers");
+  if (overridden === null) {
+    return sent;
+  }
+  const headers = new Headers();
+  for (const name of overridden.split(",").filter(Boolean)) {
+    headers.set(name, routed.headers.get(`x-middleware-request-${name}`) ?? "");
+  }
+  return headers;
+}
+
+/** The browser keeps the device session the proxy issued, as it keeps any Set-Cookie. */
+function keepIssuedDevice(jar: Map<string, string>, routed: NextResponse): void {
+  const issued = routed.cookies.get("ta_session")?.value;
+  if (issued !== undefined) {
+    jar.set("ta_session", issued);
+  }
+}
+
+/**
  * A browser: it keeps its cookies across calls the way a real one does, and remembers the
  * `ta_auth` Set-Cookie headers each call answered with.
  */
@@ -77,16 +104,19 @@ async function newBrowser() {
       httpLink({
         url: WIRE_URL,
         transformer: superjson,
-        // The API route's handler, called directly so the response's Set-Cookie headers are seen
-        // as a browser sees them; only the network is left out.
+        // The proxy, then the API route's handler, called directly so the response's Set-Cookie
+        // headers are seen as a browser sees them; only the network is left out.
         fetch: async (input, init) => {
-          const headers = new Headers(init?.headers);
-          headers.set("cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
+          const sent = new Headers(init?.headers);
+          sent.set("cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
+          const method = init?.method ?? "GET";
+          const routed = await proxy(new NextRequest(input, { method, headers: sent }));
+          keepIssuedDevice(jar, routed);
           const response = await fetchRequestHandler({
             endpoint: "/api/trpc",
             req: new Request(input, {
-              method: init?.method ?? "GET",
-              headers,
+              method,
+              headers: forwardedHeaders(sent, routed),
               ...(init?.body === undefined ? {} : { body: init.body }),
             }),
             router: appRouter,
@@ -315,6 +345,61 @@ describe("ta_session alone authenticates nothing", () => {
       sessionId: browser.deviceId(),
     });
   });
+});
+
+describe("ta_auth through the proxy, whatever the device cookie", () => {
+  const device = {
+    missing: (jar: Map<string, string>) => jar.delete("ta_session"),
+    forged: async (jar: Map<string, string>) =>
+      jar.set("ta_session", await issueSessionCookieValue("x".repeat(32))),
+  };
+
+  test.each(Object.entries(device))(
+    "a live ta_auth with a %s ta_session is the user on the device the proxy issues",
+    async (_case, spoil) => {
+      const browser = await newBrowser();
+      const email = uniqueEmail();
+      const { userId } = await browser.client.account.register.mutate({
+        email,
+        password: PASSWORD,
+      });
+      const before = browser.deviceId();
+
+      await spoil(browser.jar);
+      const whoami = await browser.client.session.whoami.query();
+
+      // The proxy issued a new device session, kept ta_auth on the forwarded request, and the
+      // principal downstream uses the device id the browser now holds.
+      expect(browser.deviceId()).toMatch(/^[0-9a-f]{32}$/);
+      expect(browser.deviceId()).not.toBe(before);
+      expect(whoami).toEqual({
+        kind: "user",
+        sessionId: browser.deviceId(),
+        userId,
+        email,
+        emailVerified: false,
+      });
+    },
+  );
+
+  test.each(Object.entries(device))(
+    "a revoked ta_auth with a %s ta_session is a guest on the device the proxy issues",
+    async (_case, spoil) => {
+      const browser = await newBrowser();
+      await browser.client.account.register.mutate({ email: uniqueEmail(), password: PASSWORD });
+      const token = browser.jar.get("ta_auth") ?? "";
+      await browser.client.account.signOut.mutate();
+      browser.jar.set("ta_auth", token);
+
+      await spoil(browser.jar);
+
+      expect(await browser.client.session.whoami.query()).toEqual({
+        kind: "guest",
+        sessionId: browser.deviceId(),
+      });
+      expect(browser.deviceId()).toMatch(/^[0-9a-f]{32}$/);
+    },
+  );
 });
 
 describe("account.signOut", () => {

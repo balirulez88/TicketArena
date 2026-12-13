@@ -1,7 +1,7 @@
 import { type httpLink, TRPCClientError } from "@trpc/client";
 import type { AnyTRPCRouter, TRPCError } from "@trpc/server";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
-import type { ContextRequest, TRPCContext } from "../trpc";
+import type { ContextRequest, RequestContext } from "../trpc";
 
 type WireFetch = NonNullable<Parameters<typeof httpLink>[0]["fetch"]>;
 
@@ -15,7 +15,7 @@ export const WIRE_URL = "http://ticketarena.test/api/trpc";
  */
 export function wireFetch(
   router: AnyTRPCRouter,
-  createContext: (request: ContextRequest) => Promise<TRPCContext> | TRPCContext,
+  createContext: (request: ContextRequest) => Promise<RequestContext> | RequestContext,
   onError?: (failure: { path: string | undefined; error: TRPCError }) => void,
 ): WireFetch {
   return (input, init) => {

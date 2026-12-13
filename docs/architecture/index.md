@@ -51,7 +51,7 @@ New modules are added when a slice needs them, not speculatively.
 
 ## Request path today
 
-`Browser → proxy.ts (guards /admin, ensures ta_session, routes the locale of public pages) → TRPCReactProvider (httpBatchLink, superjson) → /api/trpc/[trpc] → createTRPCContext (resolves Principal from `ta_session`and`ta_auth`, and isAdmin; attaches `db`and`authCookie`) → appRouter → procedure(ctx)`
+`Browser → proxy.ts (guards /admin, ensures ta_session, routes the locale of public pages) → TRPCReactProvider (httpBatchLink, superjson) → /api/trpc/[trpc] → createTRPCContext (isAdmin, and the Principal from `ta_session`and`ta_auth`on demand; attaches`db`and`authCookie`) → appRouter → procedure(ctx)`
 
 ## Identity
 
@@ -94,8 +94,11 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   browser goes home). The header's account corner (`components/account/account-menu.tsx`) reads
   `session.whoami`: sign-in and registration links for a guest, the user's email and a sign-out
   button otherwise.
-- **Context seam:** `createTRPCContext` resolves the `Principal` once per request and puts it on
-  `TRPCContext`. Procedures read `ctx.principal`, never cookies. `Principal` is a discriminated
+- **Context seam:** `createTRPCContext` gives the request an `identify()` that resolves the
+  `Principal` at most once; `publicProcedure` (and so `admittedProcedure`) puts it on
+  `ctx.principal`, while `catalogProcedure` and `adminProcedure` never resolve it, so a catalog
+  query the limit refuses never reads the `ta_auth` session from the database.
+  Procedures read `ctx.principal`, never cookies. `Principal` is a discriminated
   union (`guest` has no `userId`; `user` always has one). `buyerKey(principal)` is the `userId`
   for a user and the `sessionId` for a guest, so phase-2 authentication will not change booking procedures.
   The admission token cookie (`ta_adm_<eventId>`) is likewise read and written only behind

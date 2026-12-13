@@ -28,7 +28,7 @@ import {
   createContextServices,
   createTRPCContextFactory,
   type LazyBookingRuntime,
-  type TRPCContext,
+  type RequestContext,
 } from "../trpc";
 import { createCaller } from "./_app";
 
@@ -158,7 +158,7 @@ async function browser(): Promise<Browser> {
 async function request<T>(
   factory: ContextFactory,
   from: Browser,
-  call: (ctx: TRPCContext) => Promise<T>,
+  call: (ctx: RequestContext) => Promise<T>,
 ): Promise<T> {
   const cookie = [...from.cookies].map(([name, value]) => `${name}=${value}`).join("; ");
   const resHeaders = new Headers();
@@ -212,7 +212,7 @@ async function orderRetriedOnce(
   factory: ContextFactory,
   buyer: Browser,
   holdId: string,
-  around: (ctx: TRPCContext) => TRPCContext = (ctx) => ctx,
+  around: (ctx: RequestContext) => RequestContext = (ctx) => ctx,
 ) {
   const idempotencyKey = randomUUID();
   return withTrigger(
@@ -253,7 +253,7 @@ describe("booking metrics wiring", () => {
     const buyer = await admitted(factory);
     const { eventId, seatIds } = await freeSeats(db(), 1);
     const resolved: BookingMetrics[] = [];
-    const recordingResolution = (ctx: TRPCContext): TRPCContext => ({
+    const recordingResolution = (ctx: RequestContext): RequestContext => ({
       ...ctx,
       metrics: () => {
         const metrics = ctx.metrics();
@@ -283,7 +283,7 @@ describe("booking metrics wiring", () => {
     const resolve = vi.fn((): BookingMetrics => {
       throw new Error("a procedure that does not book resolved the metrics");
     });
-    const caller = (ctx: TRPCContext) => createCaller({ ...ctx, metrics: resolve });
+    const caller = (ctx: RequestContext) => createCaller({ ...ctx, metrics: resolve });
 
     await request(factory, buyer, (ctx) => caller(ctx).booking.getHold({ holdId: hold.id }));
     await request(factory, buyer, (ctx) =>

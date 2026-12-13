@@ -1,5 +1,5 @@
 import { expect, test, vi } from "vitest";
-import { createTRPCContext } from "../trpc";
+import { createTRPCContext, principalOf } from "../trpc";
 import { createCaller } from "./_app";
 
 // The context is built by the real boundary with the Upstash variables absent: a missing metrics
@@ -14,6 +14,6 @@ test("whoami returns the principal on the context, without Upstash configuration
     resHeaders: new Headers(),
   });
 
-  expect(await createCaller(ctx).session.whoami()).toEqual(ctx.principal);
+  expect(await createCaller(ctx).session.whoami()).toEqual(await principalOf(ctx));
   vi.unstubAllEnvs();
 });

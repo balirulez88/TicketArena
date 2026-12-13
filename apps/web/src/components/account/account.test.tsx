@@ -9,6 +9,7 @@ import type { Locale } from "@/i18n/routing";
 import { TestIntlProvider } from "@/i18n/testing";
 import type { AppRouter } from "@/server/routers/_app";
 import { TRPCProvider } from "@/trpc/react";
+import { OrderStatus } from "../checkout/order-status";
 import { RegisterForm, SignInForm } from "./account-forms";
 import { AccountMenu } from "./account-menu";
 
@@ -28,6 +29,9 @@ type Answer = { readonly data: unknown } | { readonly error: Failure };
 let principal: unknown;
 let answers: Record<string, Answer>;
 let calls: { procedure: string; input: unknown }[];
+/** The order `booking.getOrder` answers to its owner, signed-in alice; anyone else gets NOT_FOUND. */
+let alicesOrder: unknown;
+const ORDER_ID = "22222222-2222-4222-8222-222222222222";
 
 function respond(answer: Answer): Response {
   if ("data" in answer) {
@@ -53,6 +57,15 @@ async function fakeApi(
   }
   if (procedure === "account.signOut") {
     principal = { kind: "guest", sessionId: DEVICE };
+  }
+  if (procedure === "account.signIn") {
+    principal = signedInBob;
+  }
+  if (procedure === "booking.getOrder" && alicesOrder !== undefined) {
+    const owner = (principal as { readonly userId?: string }).userId === USER_ID;
+    return respond(
+      owner ? { data: alicesOrder } : { error: { code: "NOT_FOUND", httpStatus: 404 } },
+    );
   }
   return respond(answers[procedure] ?? { error: { code: "NOT_FOUND", httpStatus: 404 } });
 }
@@ -80,6 +93,11 @@ const signedInAlice = {
   email: "alice@example.com",
   emailVerified: false,
 };
+const signedInBob = {
+  ...signedInAlice,
+  userId: "33333333-3333-4333-8333-333333333333",
+  email: "bob@example.com",
+};
 const account = { data: { userId: USER_ID, email: "alice@example.com", emailVerified: false } };
 
 function callsTo(procedure: string) {
@@ -95,6 +113,63 @@ beforeEach(() => {
   answers = {};
   calls = [];
   navigation.pushed = [];
+  alicesOrder = undefined;
+});
+
+/** Alice's order on screen, read while she was signed in. */
+async function showAlicesOrder(ui: ReactNode): Promise<void> {
+  principal = signedInAlice;
+  alicesOrder = {
+    id: ORDER_ID,
+    holdId: "44444444-4444-4444-8444-444444444444",
+    status: "CONFIRMED",
+    totalMinor: 9900,
+    currency: "EUR",
+    paymentDeadline: new Date("2027-03-01T12:05:00.000Z"),
+    correlationId: "55555555-5555-4555-8555-555555555555",
+    contact: { email: "alice@example.com" },
+    lines: [{ seatId: "66666666-6666-4666-8666-666666666666", priceMinor: 9900, currency: "EUR" }],
+  };
+  renderWithApi(ui);
+  expect(await screen.findByText(/1 ticket, total/)).toBeTruthy();
+}
+
+describe("a change of account clears what the previous one could see", () => {
+  test("signing out removes the order on screen instead of keeping the last answer", async () => {
+    answers["account.signOut"] = { data: undefined };
+    await showAlicesOrder(
+      <>
+        <AccountMenu />
+        <OrderStatus orderId={ORDER_ID} />
+      </>,
+    );
+
+    const nav = screen.getByRole("navigation", { name: "Account" });
+    fireEvent.click(await within(nav).findByRole("button", { name: "Sign out" }));
+
+    expect(await screen.findByText("Order not found.")).toBeTruthy();
+    expect(screen.queryByText(/1 ticket, total/)).toBeNull();
+  });
+
+  test("another account signing in no longer sees the previous account's order", async () => {
+    answers["account.signIn"] = {
+      data: { userId: signedInBob.userId, email: "bob@example.com", emailVerified: false },
+    };
+    await showAlicesOrder(
+      <>
+        <SignInForm />
+        <OrderStatus orderId={ORDER_ID} />
+      </>,
+    );
+
+    const form = screen.getByRole("form", { name: "Sign in" });
+    fill(form, /^Email/, "bob@example.com");
+    fill(form, /^Password/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Sign in" }));
+
+    expect(await screen.findByText("Order not found.")).toBeTruthy();
+    expect(screen.queryByText(/1 ticket, total/)).toBeNull();
+  });
 });
 
 afterEach(() => {

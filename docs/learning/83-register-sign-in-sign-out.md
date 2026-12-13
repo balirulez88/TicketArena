@@ -52,7 +52,9 @@ Minden teszt az `apps/web/src/server/routers/account.test.ts`-ben van, ha nincs 
 - **A `ta_session` önmagában hitelesít:** "a valid ta_session with no ta_auth is a guest"; lejárt és visszavont tokenre külön teszt.
 - **Kilépés után újra használható token, vagy a többi eszköz kiesik:** "clears the cookie and the signed-out token is never accepted again, while the user's other sessions keep working".
 - **Jelszó vagy token a logban:** "no password, token or token hash appears in a log line of the account procedures".
-- **Hiányzó natív bináris Vercelen:** a `deploy-config.test.ts` a `next.config.ts` trace-listáját és a lockfile-t ellenőrzi a linux-x64-gnu binárisra.
+- **Hiányzó natív bináris Vercelen:** a `deploy-config.test.ts` a `next.config.ts` trace-listáját és a lockfile-t ellenőrzi a linux-x64-gnu binárisra, a CI pedig a valódi Linux production build `route.js.nft.json` trace-ét (`tooling/argon2-trace.mjs`).
+- **Fiókváltás ugyanazon az eszközön:** az idempotens `placeOrder`-ismétlés csak a rendelés saját vevőjének ad választ, másnak `IDEMPOTENCY_KEY_REUSED`. Ki- és belépéskor a kliens megszakítja a futó kéréseket, és nullázza a gyorsítótárat, így az előző fiók rendelése nem marad a képernyőn.
+- **Katalógus-limit a session-lookup előtt:** a principalt csak az azt használó eljárások oldják fel, így egy elutasított katalóguskérés hamis `ta_auth`-tal sem ér adatbázist.
 
 ## Interjúkérdések
 

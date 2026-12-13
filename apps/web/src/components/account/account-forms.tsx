@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import type { TRPCClientErrorLike } from "@trpc/client";
 import { useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
@@ -9,6 +9,7 @@ import { z } from "zod";
 import { localizedPath } from "@/i18n/navigation";
 import type { AppRouter } from "@/server/routers/_app";
 import { useTRPC } from "@/trpc/react";
+import { useForgetPreviousPrincipal } from "./auth-change";
 
 // The API's own bounds (account router); checked here first so the message names the field.
 const PASSWORD_MIN_LENGTH = 12;
@@ -40,11 +41,11 @@ function refusal(
 
 /** After a sign-in: every cached answer was read as the previous principal, then home. */
 function useSignedIn() {
-  const queryClient = useQueryClient();
+  const forgetPreviousPrincipal = useForgetPreviousPrincipal();
   const router = useRouter();
   const locale = useLocale();
   return async () => {
-    await queryClient.invalidateQueries();
+    await forgetPreviousPrincipal();
     router.push(localizedPath("/", locale));
   };
 }

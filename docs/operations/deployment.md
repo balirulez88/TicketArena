@@ -132,8 +132,11 @@ Registration and sign-in hash with `@node-rs/argon2`, a native module that loads
 for its platform ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md)). Vercel's
 functions run on linux-x64 with glibc, so `next.config.ts` keeps the package external and traces
 the `@node-rs/argon2-linux-x64-gnu` binary into the API route (`outputFileTracingIncludes`);
-`deploy-config.test.ts` pins both and that the lockfile installs that binary on Linux. **Not
-verified until the first deploy:** sign in on the deployment (runbook step 8).
+`deploy-config.test.ts` pins both and that the lockfile installs that binary on Linux. CI's
+Build and E2E job then reads the real production build's trace of the API route
+(`node tooling/argon2-trace.mjs` after `pnpm verify:build`) and fails unless it lists that binary
+and the file exists. **Not verified until the first deploy:** sign in on the deployment (runbook
+step 8).
 
 ### Refund cutover
 

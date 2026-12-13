@@ -1,10 +1,11 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Link } from "@/i18n/navigation";
 import { useTRPC } from "@/trpc/react";
+import { useForgetPreviousPrincipal } from "./auth-change";
 
 /**
  * The header's account corner: sign-in and registration for a guest, the signed-in user's email
@@ -13,13 +14,13 @@ import { useTRPC } from "@/trpc/react";
  */
 export function AccountMenu() {
   const trpc = useTRPC();
-  const queryClient = useQueryClient();
+  const forgetPreviousPrincipal = useForgetPreviousPrincipal();
   const t = useTranslations("Account");
   const whoami = useQuery(trpc.session.whoami.queryOptions());
   const signOut = useMutation(
     trpc.account.signOut.mutationOptions({
       // Everything cached was read as this user; a guest must not see it.
-      onSuccess: () => queryClient.invalidateQueries(),
+      onSuccess: forgetPreviousPrincipal,
     }),
   );
 

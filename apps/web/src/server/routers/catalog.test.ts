@@ -24,7 +24,9 @@ const { db } = testClients(database);
 const standIn = setupRedisStandIn();
 const { redisUrl } = loadTestEnv();
 
-function caller(overrides: Partial<Pick<TRPCContext, "db" | "logger" | "catalogCache">> = {}) {
+function caller(
+  overrides: Partial<Pick<TRPCContext, "db" | "logger" | "catalogCache" | "now">> = {},
+) {
   return createCaller({
     now: () => NOW,
     principal: { kind: "guest", sessionId: "0123456789abcdef0123456789abcdef" },
@@ -214,7 +216,8 @@ interface Cached {
   readonly advance: (ms: number) => void;
   readonly skipLogs: () => readonly string[];
   readonly keys: () => Promise<string[]>;
-  readonly call: () => ReturnType<typeof caller>;
+  /** A caller over the cache; `now` is the request's clock, the procedures' `ctx.now`. */
+  readonly call: (now?: Date) => ReturnType<typeof caller>;
 }
 
 /** A caller over a fresh cache with its own key namespace and clock, counting database calls. */
@@ -253,7 +256,7 @@ function cachedCaller(): Cached {
     },
     skipLogs: () => warnings.filter((message) => message.includes("catalog cache skipped")),
     keys: () => keysUnder(prefix),
-    call: () => caller({ db: counted, logger, catalogCache }),
+    call: (now = NOW) => caller({ db: counted, logger, catalogCache, now: () => now }),
   };
 }
 
@@ -340,6 +343,29 @@ describe("the catalog read-through cache", () => {
     expect((await cache.call().events.get({ eventId: a.id })).id).toBe(a.id);
     expect((await cache.call().events.get({ eventId: b.id })).id).toBe(b.id);
 
+    expect(cache.dbCalls()).toBe(2);
+  });
+
+  test("a stored page that lists an event started since is reloaded within the expiry, full and in order", async () => {
+    const cache = cachedCaller();
+    const stored = await cache.call().events.list();
+    const [started] = stored.items;
+    if (started === undefined) {
+      throw new Error("the seed has no future event");
+    }
+    // Still within the expiry: the cache's clock has not moved, only the request's has.
+    const later = new Date(started.startsAt.getTime() + 1);
+
+    const page = await cache.call(later).events.list();
+    const expected = await caller({ now: () => later }).events.list();
+
+    expect(cache.dbCalls()).toBe(2);
+    expect(page.items.map((event) => event.id)).not.toContain(started.id);
+    expect(page).toEqual(expected);
+    expect(page.items.every((event) => event.startsAt > later)).toBe(true);
+
+    // The reloaded page replaced the stored one, so the next request is a hit again.
+    expect(await cache.call(later).events.list()).toEqual(page);
     expect(cache.dbCalls()).toBe(2);
   });
 

@@ -50,12 +50,24 @@ function showInUrl(filters: EventFilters): void {
 }
 
 export function EventsList() {
-  const searchParams = useSearchParams();
-  // The URL is read once, on arrival: from then on the form is where the filters change.
+  const query = useSearchParams()?.toString() ?? "";
   const [applied, setApplied] = useState<EventFilters>(() =>
-    filtersFromQuery(new URLSearchParams(searchParams?.toString() ?? "")),
+    filtersFromQuery(new URLSearchParams(query)),
   );
   const [draft, setDraft] = useState<Draft>(() => draftOf(applied));
+  // Next.js keeps this component mounted on a navigation to the same page with another query (the
+  // header's Events link, back and forward), so a changed query is applied here, during render:
+  // the URL stays what a shared or reloaded page shows. The query this component wrote itself
+  // already matches `applied` and changes nothing.
+  const [seenQuery, setSeenQuery] = useState(query);
+  if (query !== seenQuery) {
+    setSeenQuery(query);
+    const fromUrl = filtersFromQuery(new URLSearchParams(query));
+    if (filtersToQuery(fromUrl) !== filtersToQuery(applied)) {
+      setApplied(fromUrl);
+      setDraft(draftOf(fromUrl));
+    }
+  }
   const t = useTranslations("Events");
 
   const apply = (filters: EventFilters) => {

@@ -4,17 +4,21 @@ import { NOW, testClients, withClient } from "@ticketarena/booking/testing";
 import { silentLogger } from "@ticketarena/contracts";
 import type { EventCategory, PrismaClient, SeatStatus } from "@ticketarena/db";
 import { setupTestDatabase } from "@ticketarena/test-infra";
+import { createTRPCClient, httpBatchLink } from "@trpc/client";
 import { TRPCError } from "@trpc/server";
+import superjson from "superjson";
 import { beforeAll, describe, expect, test } from "vitest";
-import { createCaller } from "./_app";
+import { rejectionOf, WIRE_URL, wireFetch } from "../testing/wire-client";
+import type { TRPCContext } from "../trpc";
+import { type AppRouter, appRouter, createCaller } from "./_app";
 
 // Its own catalog, built here rather than seeded, so each filter's expected answer is known.
 // Read-only after `beforeAll`: the tests run shuffled and none writes.
 const database = setupTestDatabase();
 const { db } = testClients(database);
 
-function caller() {
-  return createCaller({
+function context(): TRPCContext {
+  return {
     now: () => NOW,
     principal: { kind: "guest", sessionId: "0123456789abcdef0123456789abcdef" },
     isAdmin: false,
@@ -41,6 +45,27 @@ function caller() {
       issue: () => Promise.reject(new Error("admission is not used here")),
       read: () => Promise.reject(new Error("admission is not used here")),
     },
+  };
+}
+
+function caller() {
+  return createCaller(context());
+}
+
+/**
+ * A client of the real router over the same fetch handler as the API route (spec seam 1): input
+ * travels as a GET query, dates and cursors through superjson, and a refusal through the error
+ * formatter, exactly as the browser sees them.
+ */
+function wire() {
+  return createTRPCClient<AppRouter>({
+    links: [
+      httpBatchLink({
+        url: WIRE_URL,
+        transformer: superjson,
+        fetch: wireFetch(appRouter, () => context()),
+      }),
+    ],
   });
 }
 
@@ -376,6 +401,8 @@ describe("events.list input validation", () => {
   test.each([
     ["from", { from: "2027-13-01" }],
     ["to", { to: "11 March" }],
+    ["from", { from: "0000-01-01" }],
+    ["to", { to: "0000-12-31" }],
     ["category", { category: "OPERA" }],
     ["q", { q: "x".repeat(201) }],
   ])("an invalid %s is BAD_REQUEST naming the field", async (field, input) => {
@@ -386,5 +413,80 @@ describe("events.list input validation", () => {
       code: "BAD_REQUEST",
       message: expect.stringContaining(field),
     });
+  });
+});
+
+/** The names the API answers over the wire for `input`, over every page. */
+async function wireNamesOf(input: ListInput = {}): Promise<string[]> {
+  const names: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await wire().events.list.query({ ...input, cursor });
+    names.push(...page.items.map((event) => event.name));
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor !== undefined);
+  return names;
+}
+
+describe("events.list over the wire", () => {
+  test("search, category, city and local-date filters answer as through the caller", async () => {
+    expect(await wireNamesOf({ q: "jazz" })).toEqual([
+      "Riverside Jazz Night",
+      "Élő Jazz Est",
+      "London Jazz Club",
+    ]);
+    expect(await wireNamesOf({ q: "jazz", city: "Tokyo" })).toEqual([]);
+    expect(await wireNamesOf({ from: "2027-03-06", to: "2027-03-08" })).toEqual([
+      "Hamlet",
+      "Derby Day",
+      "Élő Jazz Est",
+    ]);
+    expect(await wireNamesOf({ from: "2027-03-11", to: "2027-03-11" })).toEqual(["Midnight Taiko"]);
+    expect(await wireNamesOf({ city: "Szeged", availableOnly: true })).toEqual([
+      "Expired Hold Show",
+      "Open Show",
+    ]);
+    expect(await wireNamesOf()).not.toContain("Past Jazz");
+  });
+
+  test("pages through every future event once, with dates arriving as dates", async () => {
+    const listed: { id: string; startsAt: Date }[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await wire().events.list.query({ cursor });
+      listed.push(...page.items);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+
+    const future = await db().event.findMany({
+      where: { startsAt: { gt: NOW } },
+      orderBy: [{ startsAt: "asc" }, { id: "asc" }],
+    });
+    expect(listed.map((event) => event.id)).toEqual(future.map((event) => event.id));
+    expect(listed.every((event) => event.startsAt instanceof Date)).toBe(true);
+  });
+
+  test.each([
+    ["from", { from: "2027-13-01" }],
+    ["from", { from: "0000-01-01" }],
+    ["to", { to: "0000-12-31" }],
+    ["category", { category: "OPERA" }],
+    ["cursor", { cursor: "%%%" }],
+    [
+      "cursor",
+      {
+        cursor: Buffer.from(
+          JSON.stringify(["0000-06-01T00:00:00.000Z", "00000000-0000-4000-8000-000000000001"]),
+        ).toString("base64url"),
+      },
+    ],
+  ])("an invalid %s reaches the browser as BAD_REQUEST naming the field", async (field, input) => {
+    const error = await rejectionOf<AppRouter>(
+      // Built as unknown: the point is what the API does with input a client should not send.
+      wire().events.list.query(input as unknown as ListInput),
+    );
+
+    expect(error.data?.code).toBe("BAD_REQUEST");
+    expect(error.message).toContain(field);
   });
 });

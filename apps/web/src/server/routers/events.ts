@@ -20,10 +20,17 @@ export const eventsRouter = createTRPCRouter({
     .input(eventListInput)
     .output(eventListOutput)
     .query(({ ctx, input = {} }) => {
-      const load = () => searchEvents(ctx.db(), ctx.now(), input);
+      const now = ctx.now();
+      const load = () => searchEvents(ctx.db(), now, input);
       // Only the unfiltered first page is cached (ADR 0030): it is what most visitors and the home
-      // page ask for, while filtered queries and later pages would each need their own key.
-      return isFiltered(input) ? load() : (ctx.catalogCache ?? uncached).eventList(load);
+      // page ask for, while filtered queries and later pages would each need their own key. A
+      // started event is never listed, so a stored page that holds one is reloaded rather than
+      // trimmed: trimming would leave a short page with a cursor that skips the next event.
+      return isFiltered(input)
+        ? load()
+        : (ctx.catalogCache ?? uncached).eventList(load, (page) =>
+            page.items.every((event) => event.startsAt > now),
+          );
     }),
 
   get: catalogProcedure

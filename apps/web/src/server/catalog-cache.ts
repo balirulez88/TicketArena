@@ -17,7 +17,14 @@ export type EventDetail = z.output<typeof eventDetailOutput>;
  * call. Only the catalog goes through here: seat, hold, order and waiting-room state never does.
  */
 export interface CatalogCache {
-  eventList(load: () => Promise<EventList>): Promise<EventList>;
+  /**
+   * `usable` decides whether a fresh stored page may still be served: one that lists an event that
+   * has started since it was stored is not, and is replaced by the loaded page.
+   */
+  eventList(
+    load: () => Promise<EventList>,
+    usable?: (page: EventList) => boolean,
+  ): Promise<EventList>;
   eventDetail(eventId: string, load: () => Promise<EventDetail>): Promise<EventDetail>;
 }
 
@@ -61,6 +68,7 @@ export function createCatalogCache({
     key: string,
     schema: S,
     load: () => Promise<z.output<S>>,
+    usable: (value: z.output<S>) => boolean = () => true,
   ): Promise<z.output<S>> {
     const store = resolveStore();
     if (store === undefined) {
@@ -75,7 +83,7 @@ export function createCatalogCache({
       return load();
     }
     const fresh = decode(stored, schema, now());
-    if (fresh !== undefined) {
+    if (fresh !== undefined && usable(fresh)) {
       return fresh;
     }
     const answer = await load();
@@ -97,7 +105,8 @@ export function createCatalogCache({
   // would pass today's schema. v2: events carry their start, category, city and time zone. v3:
   // the list is the first page of future events, `{ items, nextCursor }`.
   return {
-    eventList: (load) => readThrough(`${prefix}catalog:v3:events`, eventListOutput, load),
+    eventList: (load, usable) =>
+      readThrough(`${prefix}catalog:v3:events`, eventListOutput, load, usable),
     eventDetail: (eventId, load) =>
       readThrough(`${prefix}catalog:v3:event:${eventId}`, eventDetailOutput, load),
   };

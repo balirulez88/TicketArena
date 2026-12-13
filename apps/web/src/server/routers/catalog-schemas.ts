@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { decodeEventCursor } from "./event-cursor";
+import { inStorableYears, STORABLE_YEARS } from "./storable-date";
 
 const eventIdInput = z.object({ eventId: z.uuid() });
 
@@ -56,8 +57,8 @@ export const eventListFilters = {
   q: z.string().trim().max(100),
   category: eventCategory,
   city: z.string().trim().max(100),
-  from: z.iso.date(),
-  to: z.iso.date(),
+  from: z.iso.date().refine(inStorableYears, STORABLE_YEARS),
+  to: z.iso.date().refine(inStorableYears, STORABLE_YEARS),
   availableOnly: z.boolean(),
 };
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { inStorableYears } from "./storable-date";
 
 /** Where a page of `events.list` ends: the last event's `(startsAt, id)`, the list's order. */
 export interface EventCursor {
@@ -7,7 +8,7 @@ export interface EventCursor {
 }
 
 // Both halves are needed: many events can share a start, and only the id orders them.
-const payload = z.tuple([z.iso.datetime(), z.uuid()]);
+const payload = z.tuple([z.iso.datetime().refine(inStorableYears), z.uuid()]);
 
 /** Opaque to clients (base64url of JSON), so its layout can change without an API change. */
 export function encodeEventCursor(cursor: EventCursor): string {

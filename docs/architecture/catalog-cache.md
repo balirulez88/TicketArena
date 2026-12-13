@@ -14,8 +14,10 @@ unfiltered first page is cached (no `q`, `category`, `city`, `from`, `to` or `cu
 later page always reads Postgres. Nothing else is cached: seat state (`seats.map`, the seat map
 stream), holds, orders and the waiting room always read their source.
 
-The cached first page lists events whose start is after the moment it was loaded, so an event can
-stay on it for up to one expiry after it started; a filtered query never shows it.
+A started event is never listed, cached or not: `events.list` passes the cache a check against the
+request's clock, and a stored first page that lists an event started since it was loaded is not
+served but reloaded from Postgres and stored again. It is reloaded rather than trimmed, so the page
+keeps its 20 events and its `nextCursor`.
 
 ## Module surface
 

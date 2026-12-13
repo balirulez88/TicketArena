@@ -14,7 +14,7 @@ A látogató név, kategória, város és dátum szerint akar keresni, és a tal
 2. **Minden érték bound parameter.** A SQL szövegében csak a modul saját töredékei vannak, a felhasználó értéke `$n` paraméterként utazik. A `q` és a `city` mindkét oldalon `lower(unaccent(...))`, ezért a `szinhaz` megtalálja a "Színház"-at (a `20261213100000_unaccent_extension` migráció hozza létre az extensiont).
 3. **Venue-helyi dátum.** A `from`/`to` az `(e."startsAt" AT TIME ZONE v."timeZone")::date` kifejezéshez hasonlít (ADR 0031), ezért a helyi éjfél utáni esemény abba a napba esik, amelyik a helyszínen van.
 4. **"Szabad" = `AVAILABLE`, vagy `HELD` lejárt holddal.** Ez ugyanaz a lusta lejárati szabály, mint a bookingban. Csak tanács: a tényleges döntést hold-kor a Postgres hozza (ADR 0005).
-5. **Csak a szűretlen első lap cache-elt** (`isFiltered` az `events.ts`-ben). A kulcs `catalog:v3:events` lett, így a régi alakú bejegyzés sosem szolgálódik ki. A szűrők az URL query stringjében élnek (`events-list.tsx`, `replaceState`), ezért a megosztott link ugyanazt mutatja.
+5. **Csak a szűretlen első lap cache-elt** (`isFiltered` az `events.ts`-ben). A kulcs `catalog:v3:events` lett, így a régi alakú bejegyzés sosem szolgálódik ki. A szűrők az URL query stringjében élnek (`events-list.tsx`, `replaceState`), ezért a megosztott link ugyanazt mutatja. Ha az URL ugyanazon az oldalon változik (a fejléc Events linkje, vissza és előre), a komponens nem mountol újra, ezért renderkor alkalmazza az új queryt. A cache-elt első lap sem mutat már elkezdődött eseményt: az ilyen tárolt lapot a cache nem szolgálja ki, hanem újratölti, így a lap teljes marad.
 
 ## Alternatívák
 

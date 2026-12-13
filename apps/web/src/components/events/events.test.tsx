@@ -162,15 +162,18 @@ function renderWithApi(ui: ReactNode, locale: Locale = "en") {
   const trpcClient = createTRPCClient<AppRouter>({
     links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
   });
-  render(
+  const tree = (content: ReactNode) => (
     <TestIntlProvider locale={locale}>
       <QueryClientProvider client={queryClient}>
         <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
-          {ui}
+          {content}
         </TRPCProvider>
       </QueryClientProvider>
-    </TestIntlProvider>,
+    </TestIntlProvider>
   );
+  const view = render(tree(ui));
+  // Renders the tree again, as Next.js does on a navigation that keeps the page mounted.
+  return { rerender: (next: ReactNode) => view.rerender(tree(next)) };
 }
 
 beforeEach(() => {
@@ -347,6 +350,22 @@ describe("EventsList search and filters", () => {
     renderWithApi(<EventsList />);
     await screen.findByRole("link", { name: "Arena Night" });
     expect(requestedFilters()).toEqual([searched]);
+  });
+
+  test("a navigation to the same page with another query applies it without a remount", async () => {
+    window.history.replaceState(null, "", "/en/events?city=London");
+    const view = renderWithApi(<EventsList />);
+    await screen.findByRole("link", { name: "Arena Night" });
+    const form = screen.getByRole("form", { name: "Search events" });
+    expect(screen.getByRole("textbox", { name: "City" })).toHaveProperty("value", "London");
+
+    // The header's Events link: same page, no query; Next.js keeps the component's state.
+    window.history.replaceState(null, "", "/en/events");
+    view.rerender(<EventsList />);
+
+    await vi.waitFor(() => expect(requestedFilters()).toEqual([{ city: "London" }, {}]));
+    expect(screen.getByRole("textbox", { name: "City" })).toHaveProperty("value", "");
+    expect(screen.getByRole("form", { name: "Search events" })).toBe(form);
   });
 
   test("clearing the filters lists every event and empties the query string", async () => {

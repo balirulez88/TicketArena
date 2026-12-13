@@ -50,6 +50,20 @@ describe("prepareLoadTestEvents", () => {
     expect([...hotSeatSeatIds].sort()).toEqual(seats.map((seat) => seat.id).sort());
   });
 
+  it("starts both events in the future, after their queues close, so a run's holds are never refused for a started event", async () => {
+    const { stormEventId, hotSeatEventId } = await prepareLoadTestEvents(prisma, NOW, randomUUID());
+    const events = await prisma.event.findMany({
+      where: { id: { in: [stormEventId, hotSeatEventId] } },
+    });
+
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(event.startsAt.getTime()).toBeGreaterThan(NOW.getTime());
+      expect(event.startsAt.getTime()).toBeGreaterThan(event.queueClosesAt.getTime());
+      expect(event.category).toBe("OTHER");
+    }
+  });
+
   it("creates new events for every run, so runs never share state", async () => {
     const first = await prepareLoadTestEvents(prisma, NOW, randomUUID());
     const second = await prepareLoadTestEvents(prisma, NOW, randomUUID());

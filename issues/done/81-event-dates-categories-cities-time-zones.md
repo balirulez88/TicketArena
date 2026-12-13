@@ -15,7 +15,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-13 on devflow/run-202612131218-g81 (run 202612131218)
 
 - [ ] After a migration and seed, every event has a `startsAt` in the future, a category, and a venue with a city and a valid IANA time zone; the seed spans at least two categories, two cities and two time zones
 - [ ] `events.list` and `events.get` return `startsAt`, `category`, `city` and `timeZone` for every event

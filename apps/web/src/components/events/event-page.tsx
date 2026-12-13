@@ -20,6 +20,7 @@ import {
 import { formatPrice } from "@/lib/format";
 import type { AppRouter } from "@/server/routers/_app";
 import { useTRPC } from "@/trpc/react";
+import { EventStart } from "./event-start";
 import { OnSaleStatus } from "./on-sale-status";
 import { useSeatMapStream } from "./use-seat-map-stream";
 
@@ -37,6 +38,7 @@ function EventDetails({ event }: { readonly event: EventDetail }) {
         <CardDescription>{event.venueName}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        <EventStart startsAt={event.startsAt} timeZone={event.timeZone} />
         <OnSaleStatus onSaleAt={event.onSaleAt} />
         <Table>
           <TableCaption>{t("prices")}</TableCaption>

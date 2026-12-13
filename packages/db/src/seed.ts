@@ -1,4 +1,4 @@
-import type { PrismaClient } from "./index";
+import type { EventCategory, PrismaClient } from "./index";
 
 interface SectionPlan {
   readonly name: string;
@@ -9,20 +9,28 @@ interface SectionPlan {
 
 interface VenuePlan {
   readonly name: string;
+  readonly city: string;
+  /** IANA name; the venue's event times are shown in it (ADR 0031). */
+  readonly timeZone: string;
   readonly sections: readonly SectionPlan[];
 }
 
 interface EventPlan {
   readonly name: string;
   readonly venue: string;
+  readonly category: EventCategory;
   /** Days from the seeding instant until the on-sale opens; negative means already on sale. */
   readonly onSaleInDays: number;
+  /** Days from the seeding instant until the event starts; always after its queue closes. */
+  readonly startsInDays: number;
   readonly demo: boolean;
 }
 
 const VENUES: readonly VenuePlan[] = [
   {
     name: "Arena Central",
+    city: "Budapest",
+    timeZone: "Europe/Budapest",
     sections: [
       { name: "Floor", priceMinor: 12_500, rows: ["A", "B", "C"], seatsPerRow: 10 },
       { name: "Balcony", priceMinor: 6_500, rows: ["D", "E"], seatsPerRow: 10 },
@@ -30,16 +38,85 @@ const VENUES: readonly VenuePlan[] = [
   },
   {
     name: "Riverside Theatre",
+    city: "Budapest",
+    timeZone: "Europe/Budapest",
     sections: [{ name: "Stalls", priceMinor: 8_000, rows: ["A", "B"], seatsPerRow: 8 }],
+  },
+  {
+    name: "Ringstrasse Hall",
+    city: "Vienna",
+    timeZone: "Europe/Vienna",
+    sections: [{ name: "Parterre", priceMinor: 9_000, rows: ["A", "B"], seatsPerRow: 8 }],
+  },
+  {
+    name: "Thames Pavilion",
+    city: "London",
+    timeZone: "Europe/London",
+    sections: [{ name: "Stalls", priceMinor: 7_500, rows: ["A", "B"], seatsPerRow: 8 }],
   },
 ];
 
 // The demo event is on sale (and its queue closed) from seeding: holdSeats refuses before onSaleAt,
-// and the demo (run race, holds) must work at once. The other events stay upcoming.
+// and the demo (run race, holds) must work at once. The other events stay upcoming. Every event
+// starts in the future, after its queue closes, so holds are never refused for a started event.
+// Several categories, cities, time zones and dates, so the event list's filters have work to do.
 const EVENTS: readonly EventPlan[] = [
-  { name: "Demo Race", venue: "Arena Central", onSaleInDays: -1, demo: true },
-  { name: "Midnight Symphony", venue: "Arena Central", onSaleInDays: 14, demo: false },
-  { name: "Riverside Jazz Night", venue: "Riverside Theatre", onSaleInDays: 30, demo: false },
+  {
+    name: "Demo Race",
+    venue: "Arena Central",
+    category: "SPORT",
+    onSaleInDays: -1,
+    startsInDays: 60,
+    demo: true,
+  },
+  {
+    name: "Midnight Symphony",
+    venue: "Arena Central",
+    category: "CONCERT",
+    onSaleInDays: 14,
+    startsInDays: 45,
+    demo: false,
+  },
+  {
+    name: "Riverside Jazz Night",
+    venue: "Riverside Theatre",
+    category: "CONCERT",
+    onSaleInDays: 30,
+    startsInDays: 75,
+    demo: false,
+  },
+  {
+    name: "Hamlet by the River",
+    venue: "Riverside Theatre",
+    category: "THEATRE",
+    onSaleInDays: 7,
+    startsInDays: 21,
+    demo: false,
+  },
+  {
+    name: "Vienna Waltz Gala",
+    venue: "Ringstrasse Hall",
+    category: "CONCERT",
+    onSaleInDays: 10,
+    startsInDays: 35,
+    demo: false,
+  },
+  {
+    name: "Thames Derby Live",
+    venue: "Thames Pavilion",
+    category: "SPORT",
+    onSaleInDays: 3,
+    startsInDays: 14,
+    demo: false,
+  },
+  {
+    name: "London Comedy Night",
+    venue: "Thames Pavilion",
+    category: "OTHER",
+    onSaleInDays: 20,
+    startsInDays: 50,
+    demo: false,
+  },
 ];
 
 const DAY_MS = 86_400_000;
@@ -54,7 +131,10 @@ export async function seedCatalog(prisma: PrismaClient, now: Date): Promise<void
   for (const plan of VENUES) {
     // INSERT … ON CONFLICT DO NOTHING everywhere: Prisma's upsert is a check-then-write that
     // still loses the race between concurrent seed runs on a unique key.
-    await prisma.venue.createMany({ data: [{ name: plan.name }], skipDuplicates: true });
+    await prisma.venue.createMany({
+      data: [{ name: plan.name, city: plan.city, timeZone: plan.timeZone }],
+      skipDuplicates: true,
+    });
     const venue = await prisma.venue.findUniqueOrThrow({ where: { name: plan.name } });
     for (const sectionPlan of plan.sections) {
       await prisma.section.createMany({
@@ -79,6 +159,9 @@ export async function seedCatalog(prisma: PrismaClient, now: Date): Promise<void
         {
           venueId: venue.id,
           name: plan.name,
+          // Whole days from the seeding instant: a UTC instant; the venue's zone only affects display.
+          startsAt: new Date(now.getTime() + plan.startsInDays * DAY_MS),
+          category: plan.category,
           onSaleAt,
           queueOpensAt: new Date(onSaleAt.getTime() - QUEUE_LEAD_MS),
           queueClosesAt: new Date(onSaleAt.getTime() + QUEUE_WINDOW_MS),

@@ -5,6 +5,9 @@ export const HOT_SEAT_COUNT = 10;
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
+// Both events start a day after the run begins, well after any queue window: a run's holds are
+// never refused because its event has started.
+const STARTS_IN_MS = 24 * HOUR_MS;
 // The seeded venue whose first row holds the hot seats; any seeded venue would do.
 const VENUE = "Arena Central";
 
@@ -22,6 +25,8 @@ export interface LoadTestEvents {
  *   from it at `admitRate` (ADR 0008); it has no seats, only the waiting room is under test.
  * - Hot seat: on sale with its queue already closed, so a join admits at once and the run
  *   measures seat contention only, on exactly `HOT_SEAT_COUNT` seats.
+ *
+ * Both start in the future (category `OTHER`), so neither is cut off by its start.
  */
 export async function prepareLoadTestEvents(
   prisma: PrismaClient,
@@ -39,6 +44,8 @@ export async function prepareLoadTestEvents(
     data: {
       venueId: venue.id,
       name: `Load test queue storm ${runId}`,
+      startsAt: at(STARTS_IN_MS),
+      category: "OTHER",
       queueOpensAt: at(-10 * MINUTE_MS),
       onSaleAt: at(-5 * MINUTE_MS),
       queueClosesAt: at(6 * HOUR_MS),
@@ -48,6 +55,8 @@ export async function prepareLoadTestEvents(
     data: {
       venueId: venue.id,
       name: `Load test hot seat ${runId}`,
+      startsAt: at(STARTS_IN_MS),
+      category: "OTHER",
       queueOpensAt: at(-2 * HOUR_MS),
       onSaleAt: at(-HOUR_MS),
       queueClosesAt: at(-HOUR_MS),

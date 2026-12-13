@@ -94,6 +94,10 @@ enum SeatStatus {
 model Venue {
   id       String    @id @default(uuid()) @db.Uuid
   name     String    @unique
+  city     String
+  /// IANA time zone name (e.g. `Europe/Budapest`): event times are stored in UTC and shown, and
+  /// calendar dates judged, in this zone (ADR 0031).
+  timeZone String
   sections Section[]
   events   Event[]
 
@@ -129,16 +133,28 @@ model Row {
   @@schema("public")
 }
 
+enum EventCategory {
+  CONCERT
+  THEATRE
+  SPORT
+  OTHER
+
+  @@schema("public")
+}
+
 model Event {
-  id            String   @id @default(uuid()) @db.Uuid
-  venueId       String   @db.Uuid
-  venue         Venue    @relation(fields: [venueId], references: [id])
-  name          String   @unique
-  onSaleAt      DateTime @db.Timestamptz(3)
-  queueOpensAt  DateTime @db.Timestamptz(3)
-  queueClosesAt DateTime @db.Timestamptz(3)
+  id            String        @id @default(uuid()) @db.Uuid
+  venueId       String        @db.Uuid
+  venue         Venue         @relation(fields: [venueId], references: [id])
+  name          String        @unique
+  /// When the event starts, an instant in UTC; shown in the venue's time zone (ADR 0031).
+  startsAt      DateTime      @db.Timestamptz(3)
+  category      EventCategory
+  onSaleAt      DateTime      @db.Timestamptz(3)
+  queueOpensAt  DateTime      @db.Timestamptz(3)
+  queueClosesAt DateTime      @db.Timestamptz(3)
   /// The event the admin dashboard races and resets.
-  demo          Boolean  @default(false)
+  demo          Boolean       @default(false)
   seats         Seat[]
   holds         Hold[]
 

@@ -23,6 +23,24 @@ export function formatDateTime(date: Date, locale: Locale = "en", timeZone?: str
 }
 
 /**
+ * When an event starts, in its venue's time zone with the zone's abbreviation (ADR 0031), in the
+ * page's locale. The zone is always the venue's, never the server's or the browser's, so the time
+ * shown is the time the doors open wherever the page is rendered.
+ */
+export function formatEventStart(startsAt: Date, locale: Locale, timeZone: string): string {
+  // `dateStyle`/`timeStyle` cannot be combined with `timeZoneName`, so the parts are named.
+  return new Intl.DateTimeFormat(locale, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone,
+    timeZoneName: "short",
+  }).format(startsAt);
+}
+
+/**
  * A duration for the admin dashboard: tenths of a second below a minute, then minutes and seconds,
  * then hours and minutes.
  */

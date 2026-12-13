@@ -3,6 +3,7 @@ import { MapPin } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Link } from "@/i18n/navigation";
 import type { AppRouter } from "@/server/routers/_app";
+import { EventStart } from "./event-start";
 import { OnSaleStatus } from "./on-sale-status";
 
 export type EventSummary = inferRouterOutputs<AppRouter>["events"]["list"][number];
@@ -26,7 +27,8 @@ export function EventCard({ event }: { readonly event: EventSummary }) {
             {event.venueName}
           </CardDescription>
         </CardHeader>
-        <CardContent className="mt-auto">
+        <CardContent className="mt-auto flex flex-col gap-2">
+          <EventStart startsAt={event.startsAt} timeZone={event.timeZone} />
           <OnSaleStatus onSaleAt={event.onSaleAt} />
         </CardContent>
       </Card>

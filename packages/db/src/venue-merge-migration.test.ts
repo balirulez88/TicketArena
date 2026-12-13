@@ -199,9 +199,10 @@ describe("the unique venues.name migration on duplicates whose same-name section
 
   it("leaves the unique index in place", async () => {
     await expect(
-      db
-        .client()
-        .query(`INSERT INTO venues (id, name) VALUES (gen_random_uuid(), 'Arena Central')`),
+      db.client().query(
+        `INSERT INTO venues (id, name, city, "timeZone")
+           VALUES (gen_random_uuid(), 'Arena Central', 'Budapest', 'Europe/Budapest')`,
+      ),
     ).rejects.toThrow(/venues_name_key/);
   });
 });

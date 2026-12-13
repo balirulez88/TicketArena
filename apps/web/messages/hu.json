@@ -41,7 +41,8 @@
     "backToEvents": "← Összes esemény",
     "onSaleNow": "Jegyek kaphatók",
     "upcoming": "Hamarosan",
-    "onSaleAt": "Jegyárusítás kezdete: <time>{date}</time>"
+    "onSaleAt": "Jegyárusítás kezdete: <time>{date}</time>",
+    "startsAt": "Kezdés: <time>{date}</time>"
   },
   "EventPage": {
     "loading": "Esemény betöltése…",

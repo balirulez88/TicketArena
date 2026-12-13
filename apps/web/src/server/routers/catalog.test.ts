@@ -87,9 +87,39 @@ describe("events.list", () => {
       queueClosesAt: expect.any(Date),
     });
   });
+
+  test("returns each event's start, category, city and venue time zone", async () => {
+    const events = await caller().events.list();
+    const stored = await db().event.findMany({ include: { venue: true } });
+
+    expect(events).toHaveLength(stored.length);
+    for (const event of events) {
+      const row = stored.find((candidate) => candidate.id === event.id);
+      expect(event).toMatchObject({
+        startsAt: row?.startsAt,
+        category: row?.category,
+        city: row?.venue.city,
+        timeZone: row?.venue.timeZone,
+      });
+    }
+    expect(new Set(events.map((event) => event.timeZone)).size).toBeGreaterThanOrEqual(2);
+  });
 });
 
 describe("events.get", () => {
+  test("returns the event's start, category, city and venue time zone", async () => {
+    const stored = await db().event.findMany({ include: { venue: true } });
+
+    for (const row of stored) {
+      expect(await caller().events.get({ eventId: row.id })).toMatchObject({
+        startsAt: row.startsAt,
+        category: row.category,
+        city: row.venue.city,
+        timeZone: row.venue.timeZone,
+      });
+    }
+  });
+
   test("returns the event with the price of each section in minor units", async () => {
     const [first] = await caller().events.list();
     const event = await caller().events.get({ eventId: first?.id ?? "" });

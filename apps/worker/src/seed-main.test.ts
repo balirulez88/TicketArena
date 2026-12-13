@@ -53,9 +53,9 @@ describe("db:seed", () => {
     expect(exit).toEqual({ code: 0, stderr: "" });
     const prisma = createPrismaClient({ connectionString: database.url, driver: "pg" });
     try {
-      expect(await prisma.venue.count()).toBe(2);
-      expect(await prisma.event.count()).toBe(3);
-      expect(await prisma.seat.count()).toBe(116);
+      expect(await prisma.venue.count()).toBe(4);
+      expect(await prisma.event.count()).toBe(7);
+      expect(await prisma.seat.count()).toBe(180);
     } finally {
       await prisma.$disconnect();
     }

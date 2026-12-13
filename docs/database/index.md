@@ -30,10 +30,10 @@ enum carries `@@schema("public")`).
 | `outbox_events`             | Transactional outbox: integration events written in the business TX                                                                                                                                                                                                                                                                                          |
 | `outbox_event_history`      | Append-only audit of outbox rows: permanent publish failures and status changes (see below)                                                                                                                                                                                                                                                                  |
 | `processed_messages`        | Consumer dedupe checkpoint: `(consumer, messageId)` primary key, written in the handler's TX (ADR 0007); kept 14 days (see Retention)                                                                                                                                                                                                                        |
-| `venues`                    | Seeded venues                                                                                                                                                                                                                                                                                                                                                |
+| `venues`                    | Seeded venues: unique `name`, `city`, `timeZone` (IANA name; event times are shown and dated in it, ADR 0031)                                                                                                                                                                                                                                                |
 | `sections`                  | Priced area of a venue: `priceMinor` (integer minor units), `currency` `EUR`                                                                                                                                                                                                                                                                                 |
 | `rows`                      | Row label within a section                                                                                                                                                                                                                                                                                                                                   |
-| `events`                    | `onSaleAt`, `queueOpensAt`, `queueClosesAt`, `demo` flag; unique `name`                                                                                                                                                                                                                                                                                      |
+| `events`                    | `startsAt` (UTC instant), `category` (`EventCategory`: `CONCERT`, `THEATRE`, `SPORT`, `OTHER`), `onSaleAt`, `queueOpensAt`, `queueClosesAt`, `demo` flag; unique `name`                                                                                                                                                                                      |
 | `seats`                     | **Per event** seat: `status` `AVAILABLE`, `HELD`, `IN_CHECKOUT` or `SOLD`, `holdId?`, `claimBuyerKey?`                                                                                                                                                                                                                                                       |
 | `holds`                     | A buyer's hold: `buyerKey`, `status` `HELD`, `ORDERED`, `RELEASED` or `EXPIRED`, `holdExpiresAt`, `correlationId`                                                                                                                                                                                                                                            |
 | `orders`                    | One per hold: contact, `totalMinor`, `status`, fixed `paymentDeadline`, unique `(sessionId, idempotencyKey)`                                                                                                                                                                                                                                                 |
@@ -47,9 +47,21 @@ missing rows, so re-running it keeps seat state. Seats are unique on `(eventId, 
 and indexed on `(eventId, status)` and on `holdId`. `venues.name` is unique, so `seedCatalog` upserts venues
 and concurrent seed runs leave one row per venue. The demo event goes on sale one day before the
 seeding instant (its queue window has closed), so holds and `admin.runRace` work at once; the
-other events go on sale 14 and 30 days after it. A database seeded before this rule keeps its
-demo event's later `onSaleAt` (re-running the seed never updates a row); reset the database to
-pick it up.
+other events go on sale 3 to 30 days after it. Every seeded event, the demo event included, starts
+in the future (14 to 75 days after seeding, after its queue closes), so a hold is never refused for
+a started event. The seed has four venues in three cities and time zones (Budapest
+`Europe/Budapest`, Vienna `Europe/Vienna`, London `Europe/London`) and seven events in all four
+categories, so the event list's filters have something to filter. A database seeded before this
+rule keeps its demo event's later `onSaleAt` (re-running the seed never updates a row); reset the
+database to pick it up.
+
+Migration `20261213000000_event_start_category_venue_city_time_zone` adds `startsAt`, `category`,
+`city` and `timeZone`, all required (ADR 0031). Rows that already exist are filled first: venues
+get `Budapest` / `Europe/Budapest`, events `OTHER` and a start 30 days after the latest of the
+migration time, `onSaleAt` and `queueClosesAt` (in the future and after the sale); the defaults
+are then dropped, so a new row must name all four. `packages/db/src/event-start-migration.test.ts`
+pins this on a catalog seeded before the migration. The load-test fixture's events start a day
+after the run begins, category `OTHER`.
 
 `seedCatalog` is not part of the runtime entry point (`@ticketarena/db`, `src/index.ts`), so no
 request path can reach it: tests and the seed command import it from `@ticketarena/db/seed`
@@ -449,7 +461,9 @@ deploy and after a rollback; the CHECK is a later contract migration
 writes on the migrated schema.
 
 Catalog API (`apps/web`): `events.list`, `events.get`, `seats.map`. Inputs and outputs are zod
-validated; an unknown event id is `NOT_FOUND`. The tRPC context carries `db`.
+validated; an unknown event id is `NOT_FOUND`. Both event procedures return each event's
+`startsAt`, `category`, its venue's `city` and `timeZone` (the output schema refuses a zone the
+runtime cannot format in); `events.list` is still one array in on-sale order. The tRPC context carries `db`.
 
 ### `payment` schema
 

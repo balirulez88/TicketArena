@@ -41,7 +41,8 @@
     "backToEvents": "← All events",
     "onSaleNow": "On sale now",
     "upcoming": "Upcoming",
-    "onSaleAt": "On sale <time>{date}</time>"
+    "onSaleAt": "On sale <time>{date}</time>",
+    "startsAt": "Starts <time>{date}</time>"
   },
   "EventPage": {
     "loading": "Loading event…",

@@ -278,14 +278,16 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   server cannot know the choice. UI building blocks are hand-written shadcn/ui components in
   `components/ui` (`Button`/`buttonVariants`, `Card`, `Badge`, `Table`; no Radix).
 - **Event card** (`components/events/event-card.tsx`): one `<article>` named by the event, with
-  the event name as the link to its page, the venue and the on-sale status (badge and on-sale
+  the event name as the link to its page, the venue, the event start (`EventStart`,
+  `components/events/event-start.tsx`: "Starts …" in the venue's time zone with its abbreviation,
+  [ADR 0031](../adr/0031-utc-storage-venue-local-time.md)) and the on-sale status (badge and on-sale
   date). The home page and the events list both use it.
 - **Home page:** an intro, the "Featured events" section and the API status line. Featured
   events are chosen on the client from `events.list` (no catalog field): events on sale now (on
   the visitor's clock, most recently opened first), then upcoming ones by the next on-sale time,
   at most three. The section links to "All events" and says "No events yet." when there are none.
-- **Pages:** `/[locale]/events` lists every event as an event card (venue, on-sale date, on-sale
-  status) linking to `/[locale]/events/[eventId]`, which shows the event (venue, on-sale status, a "Prices per section" table),
+- **Pages:** `/[locale]/events` lists every event as an event card (venue, start, on-sale date,
+  on-sale status) linking to `/[locale]/events/[eventId]`, which shows the event (venue, start in the venue's time zone, on-sale status, a "Prices per section" table),
   the queue step and its seat map. `/admin/login` is a plain HTML form posting to
   `/api/admin/login` that shows the route's `error` (wrong password, the seconds to wait when
   rate-limited, or login unavailable); `/admin` (behind the proxy guard) shows the admin

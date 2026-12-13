@@ -1274,3 +1274,51 @@ Where does the test that fails on a missing hu/en key live?
 Assumed: apps/web/src/app/[locale]/translations.test.ts (src/i18n is outside Owns); it reads the raw message files, unlike messages.test.ts which sees the English fallback
 
 Answer: (open)
+
+## 2026-12-13 12:40 ticket 81
+
+What do existing events and venues get from the migration?
+
+Assumed: Venues: Budapest / Europe/Budapest; events: category OTHER and a start 30 days after the latest of now, on-sale and queue close; defaults then dropped so new rows must set all four
+
+Answer: (open)
+
+## 2026-12-13 12:40 ticket 81
+
+How should the catalog cache key differ?
+
+Assumed: A version segment catalog:v2:, bumped whenever an answer's shape changes
+
+Answer: (open)
+
+## 2026-12-13 12:40 ticket 81
+
+Which time-zone abbreviation?
+
+Assumed: Intl timeZoneName short for the locale (en shows GMT+1, hu shows CET/CEST)
+
+Answer: (open)
+
+## 2026-12-13 12:40 ticket 81
+
+Which times move to the venue's zone?
+
+Assumed: Only the event start; on-sale, queue opening and payment deadline stay in the visitor's zone
+
+Answer: (open)
+
+## 2026-12-13 12:40 ticket 81
+
+Do load-test events need category and start?
+
+Assumed: Category OTHER, start 24 h after the run begins
+
+Answer: (open)
+
+## 2026-12-13 12:40 ticket 81
+
+Should the event card show the city?
+
+Assumed: No, only the start (ticket 82 may add more)
+
+Answer: (open)

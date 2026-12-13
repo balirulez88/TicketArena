@@ -23,6 +23,11 @@ const events = [
     id: ON_SALE_EVENT,
     name: "Arena Night",
     venueName: "Budapest Arena",
+    // The same instant for both events: each card shows it in its own venue's zone.
+    startsAt: new Date("2027-05-20T18:30:00.000Z"),
+    category: "CONCERT",
+    city: "Budapest",
+    timeZone: "Europe/Budapest",
     onSaleAt: new Date("2027-02-01T10:00:00.000Z"),
     queueOpensAt: new Date("2027-02-01T09:30:00.000Z"),
     queueClosesAt: new Date("2027-02-01T12:00:00.000Z"),
@@ -32,6 +37,10 @@ const events = [
     id: UPCOMING_EVENT,
     name: "Summer Gala",
     venueName: "Opera House",
+    startsAt: new Date("2027-05-20T18:30:00.000Z"),
+    category: "THEATRE",
+    city: "London",
+    timeZone: "Europe/London",
     onSaleAt: new Date("2027-04-01T10:00:00.000Z"),
     queueOpensAt: new Date("2027-04-01T09:30:00.000Z"),
     queueClosesAt: new Date("2027-04-01T12:00:00.000Z"),
@@ -194,6 +203,26 @@ describe("EventsList", () => {
     }
   });
 
+  test("each card shows the start in its venue's local time, so one instant reads differently per venue", async () => {
+    renderWithApi(<EventsList />);
+
+    await screen.findByRole("link", { name: "Arena Night" });
+    const [first, second] = screen.getAllByRole("listitem");
+    expect(first?.textContent).toContain("Starts May 20, 2027, 8:30 PM GMT+2");
+    expect(second?.textContent).toContain("Starts May 20, 2027, 7:30 PM GMT+1");
+    const start = first?.querySelector("time[datetime='2027-05-20T18:30:00.000Z']");
+    expect(start?.textContent).toBe("May 20, 2027, 8:30 PM GMT+2");
+  });
+
+  test("on a Hungarian page each card shows the start in its venue's local time, in Hungarian", async () => {
+    renderWithApi(<EventsList />, "hu");
+
+    await screen.findByRole("link", { name: "Arena Night" });
+    const [first, second] = screen.getAllByRole("listitem");
+    expect(first?.textContent).toContain("Kezdés: 2027. máj. 20. 20:30 CEST");
+    expect(second?.textContent).toContain("Kezdés: 2027. máj. 20. 19:30 GMT+1");
+  });
+
   test("renders every event as an event card", async () => {
     renderWithApi(<EventsList />);
 
@@ -216,6 +245,7 @@ describe("EventPage", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Arena Night" })).toBeTruthy();
     expect(document.body.textContent).toContain("Budapest Arena");
     expect(document.body.textContent).toContain("On sale now");
+    expect(document.body.textContent).toContain("Starts May 20, 2027, 8:30 PM GMT+2");
     const prices = screen.getByRole("table", { name: "Prices per section" });
     expect(prices.textContent).toContain("Floor");
     expect(prices.textContent).toContain("€99.00");
@@ -236,6 +266,7 @@ describe("EventPage", () => {
     renderWithApi(<EventPage eventId={ON_SALE_EVENT} />, "hu");
 
     expect(await screen.findByRole("heading", { level: 1, name: "Arena Night" })).toBeTruthy();
+    expect(document.body.textContent).toContain("Kezdés: 2027. máj. 20. 20:30 CEST");
     const prices = screen.getByRole("table", { name: "Árak szektoronként" });
     expect(prices.textContent).toContain(`99,00${NBSP}EUR`);
     expect(prices.textContent).toContain(`45,50${NBSP}EUR`);

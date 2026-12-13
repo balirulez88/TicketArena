@@ -37,3 +37,4 @@ number sequentially, and never rewrite an accepted decision; supersede it with a
 | [0028](0028-devflow-replaces-harness-v1.md)                     | devflow replaces harness v1, whose code leaves `main`           | Accepted                                  |
 | [0029](0029-locale-prefixed-routes-with-next-intl.md)           | Locale-prefixed public routes with next-intl                    | Accepted                                  |
 | [0030](0030-catalog-read-through-cache.md)                      | Catalog read-through cache with an expiry, no invalidation      | Accepted                                  |
+| [0031](0031-utc-storage-venue-local-time.md)                    | Event times stored in UTC, shown in the venue's time zone       | Accepted                                  |

@@ -91,10 +91,13 @@ export function createCatalogCache({
     return valid.data;
   }
 
+  // The version in the keys changes with the answers' meaning: an answer stored by an earlier
+  // version (another web process mid-deploy included) is never read as today's, even where it
+  // would pass today's schema. v2: events carry their start, category, city and time zone.
   return {
-    eventList: (load) => readThrough(`${prefix}catalog:events`, eventListOutput, load),
+    eventList: (load) => readThrough(`${prefix}catalog:v2:events`, eventListOutput, load),
     eventDetail: (eventId, load) =>
-      readThrough(`${prefix}catalog:event:${eventId}`, eventDetailOutput, load),
+      readThrough(`${prefix}catalog:v2:event:${eventId}`, eventDetailOutput, load),
   };
 }
 

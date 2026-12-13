@@ -30,15 +30,21 @@ All keys start with the cache's `prefix` (the web app uses none). They live in t
 the waiting room, reached over `REDIS_URL` with the node-redis bounded client
 (`createBoundedRedis`), on a connection of their own.
 
-| Key                               | Content                                       |
-| --------------------------------- | --------------------------------------------- |
-| `<prefix>catalog:events`          | the `events.list` answer (`eventListOutput`)  |
-| `<prefix>catalog:event:<eventId>` | one `events.get` answer (`eventDetailOutput`) |
+| Key                                  | Content                                       |
+| ------------------------------------ | --------------------------------------------- |
+| `<prefix>catalog:v2:events`          | the `events.list` answer (`eventListOutput`)  |
+| `<prefix>catalog:v2:event:<eventId>` | one `events.get` answer (`eventDetailOutput`) |
+
+The version in the key changes whenever an answer's shape or meaning changes, so an answer stored
+by an earlier version (another web process during a deploy, or one written just before it) is never
+served, even one that would pass today's schema. `v2` (ticket 81): events carry `startsAt`,
+`category`, `city` and `timeZone`. The unversioned `catalog:events` / `catalog:event:<id>` keys of
+before are no longer read and expire on their own Redis TTL.
 
 Each value is `superjson` of `{ expiresAt, value }`, so dates come back as dates. Freshness is
 decided by `expiresAt` against the cache's clock; the key also gets a Redis TTL of the same length
 (`SET … PX`), only so that Redis drops old entries. A stored value that does not pass its output
-schema (written before a schema change) is a miss and is overwritten. An unknown event
+schema is a miss and is overwritten. An unknown event
 (`NOT_FOUND`) is never stored.
 
 ## Expiry

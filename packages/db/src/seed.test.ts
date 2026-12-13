@@ -9,6 +9,11 @@ import { seedCatalog } from "./seed";
 const database = setupTestDatabase();
 const NOW = new Date("2027-03-01T12:00:00.000Z");
 
+/** A canonical IANA zone name such as `Europe/Budapest`, as the runtime's time zone data knows it. */
+function isIanaTimeZone(name: string): boolean {
+  return Intl.supportedValuesOf("timeZone").includes(name);
+}
+
 describe("seedCatalog", () => {
   it("concurrent runs leave exactly one row per venue", async () => {
     const db = createPrismaClient({ connectionString: database.url, driver: "pg" });
@@ -44,10 +49,11 @@ describe("seedCatalog", () => {
       });
       const seatStatuses = await db.seat.groupBy({ by: ["status"], _count: true });
 
-      expect(venues).toBeGreaterThanOrEqual(1);
-      expect(venues).toBeLessThanOrEqual(2);
-      expect(events.length).toBeGreaterThanOrEqual(2);
-      expect(events.length).toBeLessThanOrEqual(3);
+      // Enough venues and events for the search filters to matter, small enough to seed quickly.
+      expect(venues).toBeGreaterThanOrEqual(3);
+      expect(venues).toBeLessThanOrEqual(6);
+      expect(events.length).toBeGreaterThanOrEqual(6);
+      expect(events.length).toBeLessThanOrEqual(10);
       expect(events.filter((event) => event.demo)).toHaveLength(1);
       expect(events.every((event) => event._count.seats > 0)).toBe(true);
       expect(seatStatuses.map((group) => group.status)).toEqual(["AVAILABLE"]);
@@ -68,6 +74,26 @@ describe("seedCatalog", () => {
       expect(demo.onSaleAt.getTime()).toBeLessThan(NOW.getTime());
       expect(demo.queueClosesAt.getTime()).toBeLessThanOrEqual(NOW.getTime());
       expect(others.every((event) => event.onSaleAt.getTime() > NOW.getTime())).toBe(true);
+    } finally {
+      await db.$disconnect();
+    }
+  });
+
+  it("gives every event a future start and a category, and every venue a city and a valid IANA time zone", async () => {
+    const db = createPrismaClient({ connectionString: database.url, driver: "pg" });
+    try {
+      await seedCatalog(db, NOW);
+
+      const events = await db.event.findMany({ include: { venue: true } });
+
+      expect(events.every((event) => event.startsAt.getTime() > NOW.getTime())).toBe(true);
+      // The start comes after the sale and the queue, or nobody could buy before the show.
+      expect(events.every((event) => event.startsAt > event.queueClosesAt)).toBe(true);
+      expect(events.every((event) => event.venue.city.trim() !== "")).toBe(true);
+      expect(events.every((event) => isIanaTimeZone(event.venue.timeZone))).toBe(true);
+      expect(new Set(events.map((event) => event.category)).size).toBeGreaterThanOrEqual(2);
+      expect(new Set(events.map((event) => event.venue.city)).size).toBeGreaterThanOrEqual(2);
+      expect(new Set(events.map((event) => event.venue.timeZone)).size).toBeGreaterThanOrEqual(2);
     } finally {
       await db.$disconnect();
     }

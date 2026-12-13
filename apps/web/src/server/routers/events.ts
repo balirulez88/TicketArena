@@ -9,6 +9,11 @@ const uncached: CatalogCache = {
   eventDetail: (_eventId, load) => load(),
 };
 
+/** What an event answer carries of its venue: the city and zone its start is shown in. */
+function venueFields(venue: { name: string; city: string; timeZone: string }) {
+  return { venueName: venue.name, city: venue.city, timeZone: venue.timeZone };
+}
+
 export const eventsRouter = createTRPCRouter({
   list: catalogProcedure.output(eventListOutput).query(({ ctx }) =>
     (ctx.catalogCache ?? uncached).eventList(async () => {
@@ -16,7 +21,7 @@ export const eventsRouter = createTRPCRouter({
         include: { venue: true },
         orderBy: [{ onSaleAt: "asc" }, { name: "asc" }],
       });
-      return events.map(({ venue, ...event }) => ({ ...event, venueName: venue.name }));
+      return events.map(({ venue, ...event }) => ({ ...event, ...venueFields(venue) }));
     }),
   ),
 
@@ -34,7 +39,7 @@ export const eventsRouter = createTRPCRouter({
           throw eventNotFound(input.eventId);
         }
         const { venue, ...fields } = event;
-        return { ...fields, venueName: venue.name, sections: venue.sections };
+        return { ...fields, ...venueFields(venue), sections: venue.sections };
       }),
     ),
 });

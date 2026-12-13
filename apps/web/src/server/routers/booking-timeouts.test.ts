@@ -19,6 +19,7 @@ import { setupTestDatabase } from "@ticketarena/test-infra";
 import { TRPCError } from "@trpc/server";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { Principal } from "../identity/identity";
+import { noAuthCookie } from "../testing/auth-cookie";
 import {
   bookingServiceFor,
   composeBooking,
@@ -58,6 +59,7 @@ function contextFor(db: PrismaClient, principal: Principal): TRPCContext {
     // Reached only after an order committed; these orders never do.
     queueStore: () => Promise.reject(new Error("queueStore is not used by a failed placeOrder")),
     random: { next: () => 0 },
+    authCookie: noAuthCookie,
     admissionTokens: {
       issue: () => Promise.reject(new Error("no admission is issued here")),
       read: () => Promise.resolve(undefined),

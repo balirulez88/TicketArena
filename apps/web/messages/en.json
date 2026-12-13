@@ -131,5 +131,23 @@
     "refundsLabel": "Refunds",
     "refundConfirmed": "If you were charged more than once for this order, the extra charge is refunded automatically. We email you when the refund starts and when it completes.",
     "refundEnded": "If you were charged for this order, the payment is refunded in full automatically. We email you when the refund starts and when it completes."
+  },
+  "Account": {
+    "nav": "Account",
+    "signIn": "Sign in",
+    "register": "Register",
+    "signOut": "Sign out",
+    "signInTitle": "Sign in",
+    "registerTitle": "Create an account",
+    "email": "Email",
+    "password": "Password",
+    "emailInvalid": "Enter a valid email address.",
+    "passwordHint": "{min} to {max} characters.",
+    "passwordInvalid": "The password must be {min} to {max} characters long.",
+    "emailTaken": "An account with this email already exists. Sign in instead.",
+    "invalidCredentials": "Wrong email or password.",
+    "failed": "Something went wrong. Please try again.",
+    "noAccount": "No account yet?",
+    "haveAccount": "Already have an account?"
   }
 }

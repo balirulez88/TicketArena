@@ -124,6 +124,34 @@ describe("log redaction policy", () => {
     expect(redacted(record)).toEqual(record);
   });
 
+  it("redacts credentials by key at any depth: passwords, tokens, secrets and hashes", () => {
+    const line = redacted({
+      password: "correct horse battery staple",
+      input: { email: EMAIL, newPassword: "another long password", currentPassword: "old one" },
+      session: { token: "x".repeat(43), tokenHash: "a".repeat(64), userId: "u-1" },
+      user: { passwordHash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA" },
+      authToken: "y".repeat(43),
+      sessionSecret: "s".repeat(32),
+    });
+
+    expect(line).toEqual({
+      password: REDACTED,
+      input: { email: REDACTED, newPassword: REDACTED, currentPassword: REDACTED },
+      session: { token: REDACTED, tokenHash: REDACTED, userId: "u-1" },
+      user: { passwordHash: REDACTED },
+      authToken: REDACTED,
+      sessionSecret: REDACTED,
+    });
+  });
+
+  it("redacts an argon2 hash embedded in any string", () => {
+    const hash = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
+
+    expect(redactLogLine(`${JSON.stringify({ msg: `stored ${hash} for user` })}\n`)).not.toContain(
+      "c2FsdHNhbHQ",
+    );
+  });
+
   it("redacts contact details even in a line that is not JSON", () => {
     const line = redactLogLine(`plain text for ${EMAIL} at ${PHONE}\n`);
 

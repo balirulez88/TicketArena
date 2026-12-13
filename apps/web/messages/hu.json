@@ -131,5 +131,23 @@
     "refundsLabel": "Visszatérítések",
     "refundConfirmed": "Ha a rendelésért többször is terhelés történt, a többletet automatikusan visszatérítjük. E-mailt küldünk, amikor a visszatérítés elindul, és amikor befejeződik.",
     "refundEnded": "Ha a rendelésért terhelés történt, a teljes összeget automatikusan visszatérítjük. E-mailt küldünk, amikor a visszatérítés elindul, és amikor befejeződik."
+  },
+  "Account": {
+    "nav": "Fiók",
+    "signIn": "Bejelentkezés",
+    "register": "Regisztráció",
+    "signOut": "Kijelentkezés",
+    "signInTitle": "Bejelentkezés",
+    "registerTitle": "Fiók létrehozása",
+    "email": "E-mail-cím",
+    "password": "Jelszó",
+    "emailInvalid": "Adj meg egy érvényes e-mail-címet.",
+    "passwordHint": "{min}–{max} karakter.",
+    "passwordInvalid": "A jelszónak {min}–{max} karakter hosszúnak kell lennie.",
+    "emailTaken": "Ezzel az e-mail-címmel már van fiók. Jelentkezz be inkább.",
+    "invalidCredentials": "Hibás e-mail-cím vagy jelszó.",
+    "failed": "Valami hiba történt. Próbáld újra.",
+    "noAccount": "Még nincs fiókod?",
+    "haveAccount": "Van már fiókod?"
   }
 }

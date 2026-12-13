@@ -1,4 +1,5 @@
 import { createCallerFactory, createTRPCRouter } from "../trpc";
+import { accountRouter } from "./account";
 import { adminRouter } from "./admin";
 import { bookingRouter } from "./booking";
 import { eventsRouter } from "./events";
@@ -8,6 +9,7 @@ import { seatsRouter } from "./seats";
 import { sessionRouter } from "./session";
 
 export const appRouter = createTRPCRouter({
+  account: accountRouter,
   admin: adminRouter,
   booking: bookingRouter,
   events: eventsRouter,

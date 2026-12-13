@@ -126,6 +126,15 @@ connections. What it needs on Vercel:
 The route's own function settings may put it in a separate Vercel function with its own database
 pool. The catalog limit is shared either way, because it counts in Upstash.
 
+### Password hashing
+
+Registration and sign-in hash with `@node-rs/argon2`, a native module that loads a prebuilt binary
+for its platform ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md)). Vercel's
+functions run on linux-x64 with glibc, so `next.config.ts` keeps the package external and traces
+the `@node-rs/argon2-linux-x64-gnu` binary into the API route (`outputFileTracingIncludes`);
+`deploy-config.test.ts` pins both and that the lockfile installs that binary on Linux. **Not
+verified until the first deploy:** sign in on the deployment (runbook step 8).
+
 ### Refund cutover
 
 The refund obligation migrations (`20261127000000_orphan_refund_obligations`,
@@ -203,7 +212,9 @@ for NATS, the host in the worker's `NATS_URL`) and the commands below.
    `FLY_API_TOKEN` (`fly tokens create deploy --app ticketarena-worker`).
 8. **First deploy.** Actions → Deploy → Run workflow on `main`. All three jobs (`migrate`, `web`,
    `worker`) must run, none skipped. Open the Vercel production URL: `/events` lists the seeded
-   events and `/admin/login` accepts `ADMIN_PASSWORD`.
+   events and `/admin/login` accepts `ADMIN_PASSWORD`. Then register an account at
+   `/en/register` and sign out and in again: this is the only check that the native argon2 binary
+   loads on Vercel (see [Password hashing](#password-hashing)).
 
 From then on every push to `main` that passes CI deploys itself.
 

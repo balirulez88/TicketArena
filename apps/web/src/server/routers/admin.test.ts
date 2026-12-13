@@ -13,6 +13,7 @@ import { createClient } from "redis";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { issueAdminCookieValue } from "../identity/admin-session";
 import { issueSessionCookieValue, type Principal } from "../identity/identity";
+import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import { createTRPCContext, type TRPCContext } from "../trpc";
 import { createUpstashMetricsClient } from "../upstash-metrics";
@@ -123,6 +124,7 @@ describe("admin.snapshot", () => {
       },
       queueStore: async () => queueStore(),
       random: { next: () => 0 },
+      authCookie: noAuthCookie,
       admissionTokens: browser.admissionTokens(principal.sessionId, NOW),
       ...overrides,
     });

@@ -1,0 +1,222 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createTRPCClient, httpLink } from "@trpc/client";
+import type { ReactNode } from "react";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { Locale } from "@/i18n/routing";
+import { TestIntlProvider } from "@/i18n/testing";
+import type { AppRouter } from "@/server/routers/_app";
+import { TRPCProvider } from "@/trpc/react";
+import { RegisterForm, SignInForm } from "./account-forms";
+import { AccountMenu } from "./account-menu";
+
+// The router and the network are the faked boundaries: navigation is observed, the API answers
+// the way the tRPC route does.
+const navigation = vi.hoisted(() => ({ pushed: [] as string[] }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: (href: string) => navigation.pushed.push(href) }),
+}));
+
+const USER_ID = "11111111-1111-4111-8111-111111111111";
+const DEVICE = "a".repeat(32);
+
+type Failure = { readonly code: string; readonly httpStatus: number; readonly domainCode?: string };
+type Answer = { readonly data: unknown } | { readonly error: Failure };
+
+let principal: unknown;
+let answers: Record<string, Answer>;
+let calls: { procedure: string; input: unknown }[];
+
+function respond(answer: Answer): Response {
+  if ("data" in answer) {
+    return Response.json({ result: { data: superjson.serialize(answer.data) } });
+  }
+  const error = { message: "refused", code: -32000, data: answer.error };
+  return Response.json({ error: superjson.serialize(error) }, { status: answer.error.httpStatus });
+}
+
+async function fakeApi(
+  input: RequestInfo | URL,
+  init?: { readonly method?: string; readonly body?: unknown },
+): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  const procedure = url.pathname.replace("/api/trpc/", "");
+  const raw = init?.method === "POST" ? init.body : url.searchParams.get("input");
+  calls.push({
+    procedure,
+    input: typeof raw === "string" ? superjson.deserialize(JSON.parse(raw)) : undefined,
+  });
+  if (procedure === "session.whoami") {
+    return respond({ data: principal });
+  }
+  if (procedure === "account.signOut") {
+    principal = { kind: "guest", sessionId: DEVICE };
+  }
+  return respond(answers[procedure] ?? { error: { code: "NOT_FOUND", httpStatus: 404 } });
+}
+
+function renderWithApi(ui: ReactNode, locale: Locale = "en") {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const trpcClient = createTRPCClient<AppRouter>({
+    links: [httpLink({ url: "http://localhost/api/trpc", transformer: superjson, fetch: fakeApi })],
+  });
+  render(
+    <TestIntlProvider locale={locale}>
+      <QueryClientProvider client={queryClient}>
+        <TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
+          {ui}
+        </TRPCProvider>
+      </QueryClientProvider>
+    </TestIntlProvider>,
+  );
+}
+
+const signedInAlice = {
+  kind: "user",
+  sessionId: DEVICE,
+  userId: USER_ID,
+  email: "alice@example.com",
+  emailVerified: false,
+};
+const account = { data: { userId: USER_ID, email: "alice@example.com", emailVerified: false } };
+
+function callsTo(procedure: string) {
+  return calls.filter((call) => call.procedure === procedure).map((call) => call.input);
+}
+
+function fill(form: HTMLElement, label: RegExp, value: string) {
+  fireEvent.change(within(form).getByLabelText(label), { target: { value } });
+}
+
+beforeEach(() => {
+  principal = { kind: "guest", sessionId: DEVICE };
+  answers = {};
+  calls = [];
+  navigation.pushed = [];
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("AccountMenu", () => {
+  test("offers a guest sign-in and registration", async () => {
+    renderWithApi(<AccountMenu />);
+
+    const nav = await screen.findByRole("navigation", { name: "Account" });
+    expect((await within(nav).findByRole("link", { name: "Sign in" })).getAttribute("href")).toBe(
+      "/en/sign-in",
+    );
+    expect(within(nav).getByRole("link", { name: "Register" }).getAttribute("href")).toBe(
+      "/en/register",
+    );
+  });
+
+  test("shows the signed-in user, and signing out turns the header back to a guest's", async () => {
+    principal = signedInAlice;
+    answers["account.signOut"] = { data: undefined };
+    renderWithApi(<AccountMenu />);
+
+    const nav = await screen.findByRole("navigation", { name: "Account" });
+    expect(await within(nav).findByText("alice@example.com")).toBeTruthy();
+    fireEvent.click(within(nav).getByRole("button", { name: "Sign out" }));
+
+    expect(await within(nav).findByRole("link", { name: "Sign in" })).toBeTruthy();
+    expect(callsTo("account.signOut")).toHaveLength(1);
+    expect(within(nav).queryByText("alice@example.com")).toBeNull();
+  });
+
+  test("reads in Hungarian on a Hungarian page", async () => {
+    renderWithApi(<AccountMenu />, "hu");
+
+    const nav = await screen.findByRole("navigation", { name: "Fiók" });
+    expect(
+      (await within(nav).findByRole("link", { name: "Bejelentkezés" })).getAttribute("href"),
+    ).toBe("/hu/sign-in");
+    expect(within(nav).getByRole("link", { name: "Regisztráció" }).getAttribute("href")).toBe(
+      "/hu/register",
+    );
+  });
+});
+
+describe("RegisterForm", () => {
+  test("registers with the trimmed email and goes to the home page signed in", async () => {
+    answers["account.register"] = account;
+    renderWithApi(<RegisterForm />);
+    const form = screen.getByRole("form", { name: "Create an account" });
+
+    fill(form, /^Email/, "  alice@example.com ");
+    fill(form, /^Password/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Register" }));
+
+    await waitFor(() => expect(navigation.pushed).toEqual(["/en"]));
+    expect(callsTo("account.register")).toEqual([
+      { email: "alice@example.com", password: "correct horse battery" },
+    ]);
+  });
+
+  test("refuses a password shorter than 12 characters before calling the API", () => {
+    renderWithApi(<RegisterForm />);
+    const form = screen.getByRole("form", { name: "Create an account" });
+
+    fill(form, /^Email/, "alice@example.com");
+    fill(form, /^Password/, "eleven char");
+    fireEvent.click(within(form).getByRole("button", { name: "Register" }));
+
+    expect(within(form).getByText("The password must be 12 to 128 characters long.")).toBeTruthy();
+    expect(callsTo("account.register")).toEqual([]);
+  });
+
+  test("says when the email already has an account", async () => {
+    answers["account.register"] = {
+      error: { code: "CONFLICT", httpStatus: 409, domainCode: "EMAIL_TAKEN" },
+    };
+    renderWithApi(<RegisterForm />);
+    const form = screen.getByRole("form", { name: "Create an account" });
+
+    fill(form, /^Email/, "alice@example.com");
+    fill(form, /^Password/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Register" }));
+
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "An account with this email already exists. Sign in instead.",
+    );
+    expect(navigation.pushed).toEqual([]);
+  });
+});
+
+describe("SignInForm", () => {
+  test("signs in and goes to the home page", async () => {
+    answers["account.signIn"] = account;
+    renderWithApi(<SignInForm />);
+    const form = screen.getByRole("form", { name: "Sign in" });
+
+    fill(form, /^Email/, "alice@example.com");
+    fill(form, /^Password/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Sign in" }));
+
+    await waitFor(() => expect(navigation.pushed).toEqual(["/en"]));
+    expect(callsTo("account.signIn")).toEqual([
+      { email: "alice@example.com", password: "correct horse battery" },
+    ]);
+  });
+
+  test("answers wrong credentials with one message", async () => {
+    answers["account.signIn"] = {
+      error: { code: "UNAUTHORIZED", httpStatus: 401, domainCode: "INVALID_CREDENTIALS" },
+    };
+    renderWithApi(<SignInForm />, "hu");
+    const form = screen.getByRole("form", { name: "Bejelentkezés" });
+
+    fill(form, /^E-mail-cím/, "alice@example.com");
+    fill(form, /^Jelszó/, "wrong password");
+    fireEvent.click(within(form).getByRole("button", { name: "Bejelentkezés" }));
+
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Hibás e-mail-cím vagy jelszó.",
+    );
+    expect(navigation.pushed).toEqual([]);
+  });
+});

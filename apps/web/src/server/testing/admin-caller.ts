@@ -4,6 +4,7 @@ import { silentLogger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import { createCaller } from "../routers/_app";
 import type { TRPCContext } from "../trpc";
+import { noAuthCookie } from "./auth-cookie";
 import { createBrowserCookies } from "./browser-cookies";
 
 const unused = (name: string) => () => {
@@ -35,6 +36,7 @@ export function adminCaller(
     workerHealth: unused("workerHealth"),
     queueStore: () => Promise.reject(new Error("queueStore is not used here")),
     random: { next: () => 0 },
+    authCookie: noAuthCookie,
     admissionTokens: createBrowserCookies("d".repeat(32)).admissionTokens(sessionId, now),
     ...overrides,
   });

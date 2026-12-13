@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { describe, expect, it } from "vitest";
+import nextConfig from "../next.config";
 import { maxDuration } from "./app/api/seat-map/stream/route";
 import { DEFAULT_SEAT_MAP_STREAM_TIMINGS } from "./server/seat-map-stream";
 
@@ -33,5 +34,34 @@ describe("the seat map stream", () => {
     // 300 s is the most a function may run on Vercel's Hobby plan.
     expect(maxDuration).toBe(300);
     expect(DEFAULT_SEAT_MAP_STREAM_TIMINGS.lifetimeMs).toBe(240_000);
+  });
+});
+
+// Vercel runs functions on linux-x64 with glibc, whatever machine builds. `@node-rs/argon2` loads a
+// prebuilt binary per platform, so the API route's file tracing must carry the linux-x64-gnu one,
+// or every sign-in and registration fails at runtime on Vercel (spec "Deployment check").
+describe("the password hashing binary", () => {
+  const ARGON2_ROUTE = "/api/trpc/[trpc]";
+  const { version } = JSON.parse(
+    readFileSync(join(import.meta.dirname, "../node_modules/@node-rs/argon2/package.json"), "utf8"),
+  ) as { version: string };
+  const binary = `../../node_modules/.pnpm/@node-rs+argon2-linux-x64-gnu@${version}/node_modules/@node-rs/argon2-linux-x64-gnu/argon2.linux-x64-gnu.node`;
+
+  it("is loaded by Node at runtime, not bundled, so the traced binary is the one required", () => {
+    expect(nextConfig.serverExternalPackages).toContain("@node-rs/argon2");
+  });
+
+  it("is in the production build's file tracing of the API route", () => {
+    const includes = nextConfig.outputFileTracingIncludes?.[ARGON2_ROUTE] ?? [];
+
+    expect(includes.filter((glob) => posix.matchesGlob(binary, glob))).not.toEqual([]);
+    expect(existsSync(join(import.meta.dirname, "app/api/trpc/[trpc]/route.ts"))).toBe(true);
+  });
+
+  it("is installed on Linux: the lockfile pins it as the package's optional dependency", () => {
+    const lockfile = readFileSync(join(import.meta.dirname, "../../../pnpm-lock.yaml"), "utf8");
+
+    expect(lockfile).toContain(`'@node-rs/argon2-linux-x64-gnu@${version}':`);
+    expect(lockfile).toContain(`'@node-rs/argon2-linux-x64-gnu': ${version}`);
   });
 });

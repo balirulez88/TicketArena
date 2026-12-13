@@ -20,7 +20,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-13 on devflow/run-202612131218-g83 (run 202612131218)
 
 - [ ] Registering sets a new `ta_auth` cookie with the decided attributes and `session.whoami` reports the user as unconfirmed; a second registration with the same email in any case or spacing is refused as taken
 - [ ] Signing in with the right password issues a `ta_auth` different from any earlier one and revokes the session this browser presented; a wrong email or password answers `INVALID_CREDENTIALS` identically

@@ -42,7 +42,8 @@ New modules are added when a slice needs them, not speculatively.
   tRPC code apart without reading the message. Codes exposed: `SEAT_UNAVAILABLE`,
   `LIMIT_EXCEEDED`, `BOOKING_BUSY`, `INVALID_SEAT_SELECTION`, `NOT_ON_SALE`, `NOT_FOUND` (a hold),
   `HOLD_EXPIRED`, `HOLD_NOT_ACTIVE`, `HOLD_SEAT_SET_MISSING`, `MIXED_CURRENCY`,
-  `IDEMPOTENCY_KEY_REUSED`, and the admin reset's `RESET_BLOCKED` and `NOT_DEMO_EVENT`; the client
+  `IDEMPOTENCY_KEY_REUSED`, the admin reset's `RESET_BLOCKED` and `NOT_DEMO_EVENT`, and the
+  account procedures' `EMAIL_TAKEN` and `INVALID_CREDENTIALS`; the client
   sees `domainCode` as that union, inferred from `AppRouter`. Any other error (a missing
   admission, input validation, an infrastructure cause, or a domain error no router mapped, which
   is an `INTERNAL_SERVER_ERROR`) has no `domainCode`. `data` is only `code`, `httpStatus`, `path`
@@ -50,11 +51,14 @@ New modules are added when a slice needs them, not speculatively.
 
 ## Request path today
 
-`Browser → proxy.ts (guards /admin, ensures ta_session, routes the locale of public pages) → TRPCReactProvider (httpBatchLink, superjson) → /api/trpc/[trpc] → createTRPCContext (resolves Principal and isAdmin, attaches `db`) → appRouter → procedure(ctx)`
+`Browser → proxy.ts (guards /admin, ensures ta_session, routes the locale of public pages) → TRPCReactProvider (httpBatchLink, superjson) → /api/trpc/[trpc] → createTRPCContext (resolves Principal from `ta_session`and`ta_auth`, and isAdmin; attaches `db`and`authCookie`) → appRouter → procedure(ctx)`
 
 ## Identity
 
-Decision: [ADR 0012](../adr/0012-identity-service-seam.md). Code: `apps/web/src/server/identity/`.
+Decisions: [ADR 0012](../adr/0012-identity-service-seam.md) (the seam) and
+[ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md) (accounts, sessions, two cookies).
+Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
+([database](../database/index.md#identity-schema)).
 
 - **Session cookie:** `apps/web/src/proxy.ts` (Next.js 16 `proxy.ts`) issues `ta_session` on first
   visit: a random 128-bit id plus its HMAC-SHA256 under `SESSION_SECRET`; `httpOnly`, `Secure`,
@@ -63,7 +67,33 @@ Decision: [ADR 0012](../adr/0012-identity-service-seam.md). Code: `apps/web/src/
   proxy issues a cookie it also forwards it on the downstream request, so the first request
   resolves the same session the browser receives.
 - **`IdentityService.resolve(cookies)`** returns a `Principal` and never throws for a guest. With
-  no trusted cookie it returns an ephemeral session id; the proxy is what persists a fresh one.
+  no trusted `ta_session` it uses an ephemeral session id; the proxy is what persists a fresh one.
+  `ta_session` is the **device identity** and never authenticates on its own: the principal is a
+  `user` (`{ kind: "user", sessionId, userId, email, emailVerified }`, `sessionId` still the
+  device's) only when the request's `ta_auth` cookie names a live user session; no, an unknown, a
+  malformed, an expired or a revoked `ta_auth` resolves to a guest. The database is read only when
+  a `ta_auth` cookie is present (one lookup by token hash), so guest requests never need it.
+- **Accounts** (`identity/accounts.ts`, `identity/password.ts`, `identity/user-sessions.ts`;
+  router `account`): `account.register({ email, password })` creates an unconfirmed user and signs
+  it in; `account.signIn({ email, password })`; `account.signOut()`. Emails are stored trimmed and
+  lower-cased; registration validates the address and a password of 12 to 128 characters
+  (`BAD_REQUEST` naming the field) and refuses a known address with `CONFLICT` /
+  `EMAIL_TAKEN` (accepted enumeration trade-off). A wrong password and an unknown email both
+  answer `UNAUTHORIZED` / `INVALID_CREDENTIALS` with the same message, and an unknown email still
+  spends one argon2 verification. Passwords are hashed with argon2id (`@node-rs/argon2`, 19 MiB,
+  2 passes). Every sign-in, registration included, creates a new session (random 256-bit token,
+  only its SHA-256 stored, expiry 30 days after sign-in, never extended) and revokes the session
+  this browser presented in the same transaction, so a planted token is worthless. Sign-out
+  revokes the presented session (a missing or ended one is a no-op) and clears the cookie; the
+  user's other sessions keep working. Procedures reach the cookie only through `ctx.authCookie`
+  (`presented`, `issue`, `clear`); the token never appears in a response body.
+- **`ta_auth` cookie:** the session token, `Path=/; HttpOnly; Secure; SameSite=Lax`, `Max-Age` of
+  the session's 30 days; cleared with `Max-Age=0`.
+- **Pages:** `/[locale]/sign-in` and `/[locale]/register` (forms in
+  `components/account/account-forms.tsx`; after success the cached queries are invalidated and the
+  browser goes home). The header's account corner (`components/account/account-menu.tsx`) reads
+  `session.whoami`: sign-in and registration links for a guest, the user's email and a sign-out
+  button otherwise.
 - **Context seam:** `createTRPCContext` resolves the `Principal` once per request and puts it on
   `TRPCContext`. Procedures read `ctx.principal`, never cookies. `Principal` is a discriminated
   union (`guest` has no `userId`; `user` always has one). `buyerKey(principal)` is the `userId`
@@ -119,8 +149,10 @@ Decision: [ADR 0012](../adr/0012-identity-service-seam.md). Code: `apps/web/src/
   browser then sends no admin cookie, so admin procedures answer `UNAUTHORIZED`. There is no
   server-side session store, so logout **cannot revoke a copied cookie**: a copy stays valid until
   its signed 8-hour expiry (only rotating `SESSION_SECRET` ends it sooner). Accepted for the demo.
-- **Known MVP limitation:** clearing cookies yields a new guest session, so per-session guest
-  limits (e.g. the 6-ticket limit) can be bypassed until authentication exists.
+- **Known limitation:** clearing cookies yields a new guest session, so per-session guest limits
+  (e.g. the 6-ticket limit) can be bypassed by guests; a signed-in buyer's `BuyerKey` is the
+  `userId`, the same on every device. Buying still works for guests until it requires a confirmed
+  account (spec ticket 89).
 - **API:** `session.whoami` returns the caller's principal.
 
 ## Admin API
@@ -452,7 +484,8 @@ exits, so its rows stay `PENDING` for the next start.
   `correlationId` is unchanged and `causationId` is the handled message's `id`; the outbox row
   commits in the handler's transaction and a non-envelope message cannot emit. Events from
   `holdSeats`/`releaseHold`/`placeOrder` start the chain with `causationId: null`.
-- **Redaction:** buyer contact details (email and phone) never reach a log line. Both app loggers
+- **Redaction:** buyer contact details (email and phone) and credentials (passwords, session
+  tokens, secrets and their hashes) never reach a log line. Both app loggers
   (`createWebLogger`, `createWorkerLogger`) pass every serialized line through `redactLogLine`
   (`packages/contracts`, no pino dependency) in pino's `streamWrite` hook, so the rule covers
   child bindings, fields and a serialized error (message, stack, own properties, `cause`) before
@@ -473,6 +506,11 @@ exits, so its rows stay `PENDING` for the next start.
   procedure errors go to the same logger through `onProcedureError` (the API route's `onError`),
   never `console`. Code that logs a new contact
   field under another key name must extend `CONTACT_KEY` in `log-redaction.ts`.
+  Credentials: the account procedures log ids only (`userId`), never a password, token or hash
+  (`account.test.ts` scans every line of a register, refused registration, failed sign-in,
+  sign-in and sign-out); as a safety net the value of any key matching `password`, `token`,
+  `secret` or `hash` (`CREDENTIAL_KEY`: `newPassword`, `tokenHash`, `sessionSecret`) is
+  `[Redacted]`, and an argon2 hash in PHC form (`$argon2id$...`) inside any string is masked.
 
 ## Children
 

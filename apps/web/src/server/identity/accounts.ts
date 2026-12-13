@@ -1,0 +1,120 @@
+import type { Logger } from "@ticketarena/contracts";
+import type { PrismaClient } from "@ticketarena/db";
+import { hashPassword, verifyPassword } from "./password";
+import { createSession, type IssuedSession, revokeSession } from "./user-sessions";
+
+/**
+ * Registration with an address that already has an account. Saying so is the accepted account
+ * enumeration trade-off (spec "Rate limits"); the message never names the address.
+ */
+export class EmailTakenError extends Error {
+  readonly code = "EMAIL_TAKEN";
+
+  constructor() {
+    super("EMAIL_TAKEN: an account with this email already exists");
+    this.name = "EmailTakenError";
+  }
+}
+
+/** One answer for an unknown email and a wrong password, so neither tells the other apart. */
+export class InvalidCredentialsError extends Error {
+  readonly code = "INVALID_CREDENTIALS";
+
+  constructor() {
+    super("INVALID_CREDENTIALS: wrong email or password");
+    this.name = "InvalidCredentialsError";
+  }
+}
+
+/** The stored form of an address: trimmed and lower-cased, so one address is one account. */
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export interface Credentials {
+  readonly email: string;
+  readonly password: string;
+}
+
+export interface SignedIn {
+  readonly userId: string;
+  readonly email: string;
+  readonly emailVerified: boolean;
+  readonly session: IssuedSession;
+}
+
+/**
+ * Registration, sign-in and sign-out. Every sign-in (registration included) creates a new session
+ * and, in the same transaction, revokes the one the browser presented (`presentedToken`, from its
+ * `ta_auth`), so a token planted before sign-in is worthless (session fixation). Other sessions of
+ * the user are untouched: a user may be signed in on several devices.
+ *
+ * Nothing here logs a password, a token or a hash; log lines carry ids only.
+ */
+export interface AccountService {
+  /** Creates an unconfirmed account and signs it in; `EmailTakenError` for a known address. */
+  register(credentials: Credentials, presentedToken: string | undefined): Promise<SignedIn>;
+  /** `InvalidCredentialsError` for an unknown email and a wrong password alike. */
+  signIn(credentials: Credentials, presentedToken: string | undefined): Promise<SignedIn>;
+  /** Revokes the presented session; a missing, unknown or ended one is a no-op. */
+  signOut(presentedToken: string | undefined): Promise<void>;
+}
+
+export interface AccountServiceConfig {
+  readonly db: () => PrismaClient;
+  readonly now: () => Date;
+  readonly logger: Logger;
+}
+
+export function createAccountService({ db, now, logger }: AccountServiceConfig): AccountService {
+  return {
+    async register(credentials, presentedToken) {
+      const email = normalizeEmail(credentials.email);
+      const passwordHash = await hashPassword(credentials.password);
+      const at = now();
+      const userId = crypto.randomUUID();
+      const session = await db().$transaction(async (tx) => {
+        // The unique index decides a concurrent registration of one address: exactly one insert
+        // lands, the other inserts nothing and is refused.
+        const { count } = await tx.user.createMany({
+          data: [{ id: userId, email, passwordHash, createdAt: at }],
+          skipDuplicates: true,
+        });
+        if (count === 0) {
+          throw new EmailTakenError();
+        }
+        await revokeSession(tx, presentedToken, at);
+        return createSession(tx, userId, at);
+      });
+      logger.info({ userId }, "account registered");
+      return { userId, email, emailVerified: false, session };
+    },
+
+    async signIn(credentials, presentedToken) {
+      const user = await db().user.findUnique({
+        where: { email: normalizeEmail(credentials.email) },
+      });
+      if (!(await verifyPassword(user?.passwordHash, credentials.password)) || user === null) {
+        logger.info({}, "sign-in refused: invalid credentials");
+        throw new InvalidCredentialsError();
+      }
+      const at = now();
+      const session = await db().$transaction(async (tx) => {
+        await revokeSession(tx, presentedToken, at);
+        return createSession(tx, user.id, at);
+      });
+      logger.info({ userId: user.id }, "signed in");
+      return {
+        userId: user.id,
+        email: user.email,
+        emailVerified: user.emailVerifiedAt !== null,
+        session,
+      };
+    },
+
+    async signOut(presentedToken) {
+      await revokeSession(db(), presentedToken, now());
+      logger.info({}, "signed out");
+    },
+  };
+}

@@ -27,6 +27,12 @@ import { domainErrorData } from "./domain-error-data";
 import { parseAdmissionEnv, parseDatabaseEnv, parseSessionEnv } from "./env";
 import { ADMIN_COOKIE, verifyAdminCookieValue } from "./identity/admin-session";
 import { type CookieReader, createIdentityService, type Principal } from "./identity/identity";
+import {
+  AUTH_COOKIE,
+  type AuthCookie,
+  authClearCookie,
+  authSetCookie,
+} from "./identity/user-sessions";
 import { createWebLogger, logProcedureError } from "./logger";
 import { createLazyQueueStore } from "./queue-store";
 import type { RateLimitDecision, RateLimiter } from "./rate-limiter";
@@ -100,6 +106,8 @@ export interface TRPCContext {
    * the request; `ADMISSION_SECRET` is read on first use, so other procedures never need it.
    */
   readonly admissionTokens: AdmissionTokens;
+  /** The request's `ta_auth` cookie, read and replaced only by the account procedures. */
+  readonly authCookie: AuthCookie;
 }
 
 export interface BookingComposition {
@@ -273,7 +281,8 @@ async function buildContext(
   services: ContextServices,
 ): Promise<TRPCContext> {
   const { SESSION_SECRET } = parseSessionEnv(process.env);
-  const identity = createIdentityService({ sessionSecret: SESSION_SECRET });
+  const now = () => new Date();
+  const identity = createIdentityService({ sessionSecret: SESSION_SECRET, db: booking.db, now });
   const cookies = cookieReader(req.headers.get("cookie"));
   const principal = await identity.resolve(cookies);
   const isAdmin = await verifyAdminCookieValue(
@@ -281,7 +290,6 @@ async function buildContext(
     cookies.get(ADMIN_COOKIE)?.value,
     new Date(),
   );
-  const now = () => new Date();
   return {
     now,
     principal,
@@ -297,6 +305,11 @@ async function buildContext(
       setCookie: (cookie) => resHeaders.append("set-cookie", admissionSetCookie(cookie)),
       now,
     }),
+    authCookie: {
+      presented: cookies.get(AUTH_COOKIE)?.value,
+      issue: (session) => resHeaders.append("set-cookie", authSetCookie(session)),
+      clear: () => resHeaders.append("set-cookie", authClearCookie()),
+    },
   };
 }
 

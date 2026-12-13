@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decodeEventCursor } from "./event-cursor";
 
 const eventIdInput = z.object({ eventId: z.uuid() });
 
@@ -43,7 +44,52 @@ const eventSummary = z.object({
   demo: z.boolean(),
 });
 
-export const eventListOutput = z.array(eventSummary);
+/** How many events one `events.list` page holds. */
+export const EVENT_PAGE_SIZE = 20;
+
+/**
+ * The filters of `events.list`, one schema per field so the events page can keep the valid ones of
+ * a URL query string and drop the rest. `from` / `to` are calendar dates in each event's venue's
+ * time zone (ADR 0031), inclusive.
+ */
+export const eventListFilters = {
+  q: z.string().trim().max(100),
+  category: eventCategory,
+  city: z.string().trim().max(100),
+  from: z.iso.date(),
+  to: z.iso.date(),
+  availableOnly: z.boolean(),
+};
+
+/** The cursor is opaque to clients; one this API did not issue is refused naming the field. */
+const eventCursor = z.string().transform((value, ctx) => {
+  const decoded = decodeEventCursor(value);
+  if (decoded === undefined) {
+    ctx.addIssue({ code: "custom", message: "cursor is not one events.list returned" });
+    return z.NEVER;
+  }
+  return decoded;
+});
+
+export const eventListInput = z
+  .object({
+    q: eventListFilters.q.optional(),
+    category: eventListFilters.category.optional(),
+    city: eventListFilters.city.optional(),
+    from: eventListFilters.from.optional(),
+    to: eventListFilters.to.optional(),
+    availableOnly: eventListFilters.availableOnly.optional(),
+    cursor: eventCursor.optional(),
+  })
+  .optional();
+
+export type EventListQuery = NonNullable<z.output<typeof eventListInput>>;
+
+export const eventListOutput = z.object({
+  items: z.array(eventSummary),
+  /** Pass it as `cursor` for the next page; `null` on the last page. */
+  nextCursor: z.string().nullable(),
+});
 
 export const eventDetailOutput = eventSummary.extend({ sections: z.array(sectionPrice) });
 

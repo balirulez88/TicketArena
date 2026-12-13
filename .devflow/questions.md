@@ -1322,3 +1322,91 @@ Should the event card show the city?
 Assumed: No, only the start (ticket 82 may add more)
 
 Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Is city a partial match?
+
+Assumed: No: the whole name, ignoring case and accents; free-text field on the page
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Is from later than to an error?
+
+Assumed: No, an empty list
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Maximum length of q and city?
+
+Assumed: 100 characters after trimming; longer is BAD_REQUEST
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Do empty q/city or availableOnly false count as filtered?
+
+Assumed: No, served from the cache
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Cache key version after the shape change?
+
+Assumed: One catalog:v3: for all keys
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Can an event that just started still be listed?
+
+Assumed: Yes, on the cached first page for up to one expiry (30 s); documented
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+URL behaviour of the events page?
+
+Assumed: Read on arrival, rewritten with replaceState on each search; no back-button history per search
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+When are filters applied?
+
+Assumed: On submit (Search), not live; Clear filters resets
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Invalid URL filter values?
+
+Assumed: Silently dropped, not shown as an error
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Category label for SPORT?
+
+Assumed: Sports (en) / Sport (hu)
+
+Answer: (open)
+
+## 2026-12-13 13:02 ticket 82
+
+Search indexes?
+
+Assumed: None added; the catalog is small and seeded
+
+Answer: (open)

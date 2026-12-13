@@ -202,8 +202,11 @@ created on first call from `DATABASE_URL` and `DATABASE_DRIVER` (`neon`, the def
 Postgres; `parseDatabaseEnv` validates only these two and refuses a direct `*.neon.tech` host:
 the web app must use the `-pooler` endpoint). A missing
 event is a `NOT_FOUND` tRPC error. Integration tests run against real Postgres. See
-[database](../database/index.md). `events.list` and `events.get` read through the
-[catalog cache](catalog-cache.md) in Redis first and fall back to Postgres when it fails.
+[database](../database/index.md). `events.list` searches and filters the future events and pages
+them by an opaque cursor (`event-search.ts`, `event-cursor.ts`; filters and paging in
+[database](../database/index.md)). `events.get` and the unfiltered first page of `events.list`
+read through the [catalog cache](catalog-cache.md) in Redis first and fall back to Postgres when
+it fails.
 
 ### Catalog rate limit
 
@@ -283,11 +286,16 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
   [ADR 0031](../adr/0031-utc-storage-venue-local-time.md)) and the on-sale status (badge and on-sale
   date). The home page and the events list both use it.
 - **Home page:** an intro, the "Featured events" section and the API status line. Featured
-  events are chosen on the client from `events.list` (no catalog field): events on sale now (on
+  events are chosen on the client from the first page of `events.list` (no catalog field): events on sale now (on
   the visitor's clock, most recently opened first), then upcoming ones by the next on-sale time,
   at most three. The section links to "All events" and says "No events yet." when there are none.
-- **Pages:** `/[locale]/events` lists every event as an event card (venue, start, on-sale date,
-  on-sale status) linking to `/[locale]/events/[eventId]`, which shows the event (venue, start in the venue's time zone, on-sale status, a "Prices per section" table),
+- **Pages:** `/[locale]/events` lists the future events as event cards (venue, start, on-sale date,
+  on-sale status), 20 at a time with "Load more events" for the next page, under a search form
+  (event or venue name, category, city, from/to dates, only events with free seats). The applied
+  filters live in the URL query string (`?q=&category=&city=&from=&to=&availableOnly=true`): a
+  search writes them there (`history.replaceState`), and a page opened on such a URL restores
+  them, dropping any value `events.list` would refuse, so a shared URL shows the same results
+  (`components/events/event-filters.ts`). Each card links to `/[locale]/events/[eventId]`, which shows the event (venue, start in the venue's time zone, on-sale status, a "Prices per section" table),
   the queue step and its seat map. `/admin/login` is a plain HTML form posting to
   `/api/admin/login` that shows the route's `error` (wrong password, the seconds to wait when
   rate-limited, or login unavailable); `/admin` (behind the proxy guard) shows the admin

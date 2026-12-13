@@ -6,6 +6,7 @@ import { parseCatalogCacheEnv, parseCatalogCacheExpiryEnv } from "./env";
 import { createBoundedRedis } from "./redis-client";
 import { eventDetailOutput, eventListOutput } from "./routers/catalog-schemas";
 
+/** The unfiltered first page of `events.list`, the only page the cache holds. */
 export type EventList = z.output<typeof eventListOutput>;
 export type EventDetail = z.output<typeof eventDetailOutput>;
 
@@ -93,11 +94,12 @@ export function createCatalogCache({
 
   // The version in the keys changes with the answers' meaning: an answer stored by an earlier
   // version (another web process mid-deploy included) is never read as today's, even where it
-  // would pass today's schema. v2: events carry their start, category, city and time zone.
+  // would pass today's schema. v2: events carry their start, category, city and time zone. v3:
+  // the list is the first page of future events, `{ items, nextCursor }`.
   return {
-    eventList: (load) => readThrough(`${prefix}catalog:v2:events`, eventListOutput, load),
+    eventList: (load) => readThrough(`${prefix}catalog:v3:events`, eventListOutput, load),
     eventDetail: (eventId, load) =>
-      readThrough(`${prefix}catalog:v2:event:${eventId}`, eventDetailOutput, load),
+      readThrough(`${prefix}catalog:v3:event:${eventId}`, eventDetailOutput, load),
   };
 }
 

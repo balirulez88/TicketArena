@@ -38,8 +38,8 @@ function event(name: string, onSaleAt: string) {
 type ListedEvent = ReturnType<typeof event>;
 
 /**
- * Answers `events.list` the way the API route does, with whatever `answer` gives at request time;
- * the network is the faked boundary. Returns the query client so a test can refetch.
+ * Answers `events.list` the way the API route does (one page), with the events `answer` gives at
+ * request time; the network is the faked boundary. Returns the query client so a test can refetch.
  */
 function renderWithApi(
   answer: () => Promise<readonly ListedEvent[]>,
@@ -51,7 +51,8 @@ function renderWithApi(
       return Response.json({ error: superjson.serialize({ message: "unknown" }) }, { status: 404 });
     }
     listCalls += 1;
-    return Response.json({ result: { data: superjson.serialize(await answer()) } });
+    const page = { items: await answer(), nextCursor: null };
+    return Response.json({ result: { data: superjson.serialize(page) } });
   };
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const trpcClient = createTRPCClient<AppRouter>({

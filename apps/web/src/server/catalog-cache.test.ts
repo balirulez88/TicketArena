@@ -29,10 +29,10 @@ function recordingLogger() {
   return { logger, lines };
 }
 
-/** The list's key since events have a start (ticket 81); written by the cache, read here. */
-const EVENT_LIST_KEY = "catalog:v2:events";
+/** The list's key since it is a page (ticket 82); written by the cache, read here. */
+const EVENT_LIST_KEY = "catalog:v3:events";
 
-const LIST: EventList = [
+const EVENTS: EventList["items"] = [
   {
     id: randomUUID(),
     name: "Concert",
@@ -47,6 +47,8 @@ const LIST: EventList = [
     demo: false,
   },
 ];
+
+const LIST: EventList = { items: EVENTS, nextCursor: null };
 
 /** Counts its calls, so a test sees whether the cache answered. */
 function counting(answer: EventList) {
@@ -150,12 +152,15 @@ describe("createCatalogCache", () => {
     }
   });
 
-  test("an answer stored under the keys used before events had a start is never served", async () => {
+  test.each([
+    ["before events had a start", "catalog:"],
+    ["before the list was a page", "catalog:v2:"],
+  ])("an answer stored under the keys used %s is never served", async (_when, oldKeys) => {
     const { logger } = recordingLogger();
     const prefix = `${redis.prefix}${randomUUID()}:`;
-    const [listed] = LIST;
+    const [listed] = EVENTS;
     if (listed === undefined) {
-      throw new Error("LIST is empty");
+      throw new Error("EVENTS is empty");
     }
     const detail: EventDetail = { ...listed, sections: [] };
     // Fresh entries in the cache's own envelope, even of today's shape: only the key tells them
@@ -165,8 +170,14 @@ describe("createCatalogCache", () => {
     const client = createClient({ url: redis.url });
     await client.connect();
     try {
-      await client.set(`${prefix}catalog:events`, entry([{ ...listed, name: "Stale" }]));
-      await client.set(`${prefix}catalog:event:${listed.id}`, entry({ ...detail, name: "Stale" }));
+      await client.set(
+        `${prefix}${oldKeys}events`,
+        entry({ items: [{ ...listed, name: "Stale" }], nextCursor: null }),
+      );
+      await client.set(
+        `${prefix}${oldKeys}event:${listed.id}`,
+        entry({ ...detail, name: "Stale" }),
+      );
       const cache = cacheOver({ REDIS_URL: redis.url }, logger, prefix);
       const list = counting(LIST);
 

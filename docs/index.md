@@ -68,7 +68,11 @@ below shows what is built.
   three featured events, and event cards shared by the home page and `/[locale]/events`. An
   event's start is shown on its card and page in the venue's time zone with the zone's
   abbreviation (`formatEventStart`; [ADR 0031](adr/0031-utc-storage-venue-local-time.md)).
-  `/[locale]/events` and `/[locale]/events/[eventId]` (venue, on-sale status, prices per section, a seat map
+  `/[locale]/events` (search by event or venue name regardless of case and accents, filters for
+  category, city, local date range and free seats, kept in the URL query string so a shared URL
+  shows the same results; future events only, 20 at a time with "Load more events"; `events.list`
+  answers `{ items, nextCursor }` in `(startsAt, id)` order) and `/[locale]/events/[eventId]`
+  (reachable by its link even after the event started; venue, on-sale status, prices per section, a seat map
   drawn as the venue (section blocks with rows of seat-shaped native buttons with accessible names,
   CSS transitions on `data-status` that are off under reduced motion); up to 6 seats selectable in a Zustand store, server
   data via TanStack Query). The event page is also the queue room (join, position and ETA,
@@ -132,9 +136,9 @@ below shows what is built.
   bounded calls of at most 100 slots, up to 50 per event per pass) run on the same store. See
   [architecture/waiting-room](architecture/waiting-room.md).
 - Catalog cache ([architecture/catalog-cache](architecture/catalog-cache.md),
-  [ADR 0030](adr/0030-catalog-read-through-cache.md)): `events.list` and `events.get` read through
-  Redis, so a fresh stored answer needs no database query; it expires after `CATALOG_CACHE_TTL_MS`
-  (default 30 s) and nothing invalidates it, so a re-seed shows up after at most one expiry; the keys carry a version (`catalog:v2:...`), so an answer of an older shape is never served. Seat
+  [ADR 0030](adr/0030-catalog-read-through-cache.md)): `events.get` and the unfiltered first page
+  of `events.list` read through Redis (filtered queries and later pages read Postgres), so a fresh stored answer needs no database query; it expires after `CATALOG_CACHE_TTL_MS`
+  (default 30 s) and nothing invalidates it, so a re-seed shows up after at most one expiry; the keys carry a version (`catalog:v3:...`), so an answer of an older shape is never served. Seat
   state, holds, orders and the waiting room are never cached. The cache never fails a catalog
   request: when Redis is unavailable, slow or refuses the command, the procedure answers from
   Postgres and logs the skip.

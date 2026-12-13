@@ -142,7 +142,7 @@ describe("the catalog limit", () => {
     expect(retryAfterMs).toBeLessThanOrEqual(2_000);
 
     await new Promise((resolve) => setTimeout(resolve, retryAfterMs + 50));
-    expect(await client(ALICE).events.list.query()).not.toHaveLength(0);
+    expect((await client(ALICE).events.list.query()).items).not.toHaveLength(0);
   });
 
   test("production allows 600 queries per 60 s", async () => {
@@ -223,7 +223,7 @@ describe("without a trusted address the query passes uncounted", () => {
   ])("%s", async (_case, env, headers: SentHeaders) => {
     const client = serverInstance({ limit: 0, env: { ...onVercel(), ...env } });
 
-    expect(await client(headers).events.list.query()).not.toHaveLength(0);
+    expect((await client(headers).events.list.query()).items).not.toHaveLength(0);
     expect(await countedKeys()).toEqual([]);
   });
 });
@@ -239,7 +239,7 @@ describe("when the store fails the query passes and the failure is logged withou
 
   async function expectPass(env: Env) {
     const started = performance.now();
-    expect(await production(env)(ALICE).events.list.query()).not.toHaveLength(0);
+    expect((await production(env)(ALICE).events.list.query()).items).not.toHaveLength(0);
     expect(performance.now() - started).toBeLessThan(BOUND_MS);
     expect(logs).toHaveLength(1);
     expect(logs.join()).not.toContain(ALICE_IP);

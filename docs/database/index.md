@@ -463,7 +463,24 @@ writes on the migrated schema.
 Catalog API (`apps/web`): `events.list`, `events.get`, `seats.map`. Inputs and outputs are zod
 validated; an unknown event id is `NOT_FOUND`. Both event procedures return each event's
 `startsAt`, `category`, its venue's `city` and `timeZone` (the output schema refuses a zone the
-runtime cannot format in); `events.list` is still one array in on-sale order. The tRPC context carries `db`.
+runtime cannot format in). The tRPC context carries `db`.
+
+`events.list` answers `{ items, nextCursor }`: 20 future events (`startsAt` after the request
+time) per page in `(startsAt, id)` order, read with one SQL query
+(`apps/web/src/server/routers/event-search.ts`). Its optional filters: `q` (a substring of the event
+or venue name, compared as `lower(unaccent(...))`, so case and accents do not matter), `category`,
+`city` (whole name, case- and accent-insensitive), `from` / `to` (inclusive `YYYY-MM-DD`, compared
+with `("startsAt" AT TIME ZONE venues."timeZone")::date`, the start's date in its venue's zone, ADR
+0031) and `availableOnly` (the event has a seat that is `AVAILABLE`, or `HELD` by a hold whose
+`holdExpiresAt` has passed, booking's lazy-expiry rule; `IN_CHECKOUT` and `SOLD` are not available;
+a snapshot, advisory only). `cursor` is opaque (base64url of the last event's `startsAt` and `id`);
+one the API did not issue, or an invalid filter, is `BAD_REQUEST` naming the field. A past event is
+never listed, but `events.get` still returns it, so its page stays reachable by its link. These
+queries use no index of their own: the catalog is small and seeded (a later ticket adds one if it
+grows).
+
+Migration `20261213100000_unaccent_extension` creates the `unaccent` extension (contrib, trusted,
+available on Neon) for the `q` and `city` comparisons.
 
 ### `payment` schema
 

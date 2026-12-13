@@ -71,13 +71,14 @@ async function resetSeats(eventId: string): Promise<void> {
 }
 
 describe("events.list", () => {
-  test("lists seeded events by on-sale time with their venue and one demo event", async () => {
-    const events = await caller().events.list();
+  test("lists seeded events by start with their venue and one demo event", async () => {
+    const { items: events, nextCursor } = await caller().events.list();
 
+    expect(nextCursor).toBeNull();
     expect(events.length).toBeGreaterThanOrEqual(2);
     expect(events.filter((event) => event.demo)).toHaveLength(1);
-    expect(events.map((event) => event.onSaleAt.getTime())).toEqual(
-      events.map((event) => event.onSaleAt.getTime()).sort((a, b) => a - b),
+    expect(events.map((event) => event.startsAt.getTime())).toEqual(
+      events.map((event) => event.startsAt.getTime()).sort((a, b) => a - b),
     );
     expect(events[0]).toMatchObject({
       id: expect.any(String),
@@ -89,7 +90,7 @@ describe("events.list", () => {
   });
 
   test("returns each event's start, category, city and venue time zone", async () => {
-    const events = await caller().events.list();
+    const { items: events } = await caller().events.list();
     const stored = await db().event.findMany({ include: { venue: true } });
 
     expect(events).toHaveLength(stored.length);
@@ -121,7 +122,7 @@ describe("events.get", () => {
   });
 
   test("returns the event with the price of each section in minor units", async () => {
-    const [first] = await caller().events.list();
+    const [first] = (await caller().events.list()).items;
     const event = await caller().events.get({ eventId: first?.id ?? "" });
 
     expect(event.id).toBe(first?.id);
@@ -153,7 +154,7 @@ describe("events.get", () => {
 
 describe("seats.map", () => {
   test("returns every seat of the event with status, section, row, number and section price", async () => {
-    const [first] = await caller().events.list();
+    const [first] = (await caller().events.list()).items;
     const eventId = first?.id ?? "";
     await resetSeats(eventId);
     const seatCount = await db().seat.count({ where: { eventId } });
@@ -175,7 +176,7 @@ describe("seats.map", () => {
   });
 
   test("reflects a seat that is no longer available", async () => {
-    const [first] = await caller().events.list();
+    const [first] = (await caller().events.list()).items;
     const eventId = first?.id ?? "";
     await resetSeats(eventId);
     // Chosen explicitly: the last seat in map order.
@@ -299,6 +300,25 @@ describe("the catalog read-through cache", () => {
     expect(second).toEqual(first);
   });
 
+  test("only the unfiltered first page is cached: filtered queries and later pages read Postgres", async () => {
+    const cache = cachedCaller();
+    const unfiltered = await caller().events.list();
+
+    expect(await cache.call().events.list()).toEqual(unfiltered);
+    expect(await cache.call().events.list({})).toEqual(unfiltered);
+    expect(cache.dbCalls()).toBe(1);
+
+    const concerts = await cache.call().events.list({ category: "CONCERT" });
+    await cache.call().events.list({ category: "CONCERT" });
+    await cache.call().events.list({ availableOnly: true });
+    await cache.call().events.list({ availableOnly: true });
+
+    expect(concerts.items.length).toBeGreaterThan(0);
+    expect(concerts.items.every((event) => event.category === "CONCERT")).toBe(true);
+    expect(cache.dbCalls()).toBe(5);
+    expect(await cache.keys()).toEqual([expect.stringMatching(/catalog:v3:events$/)]);
+  });
+
   test("a second events.get of one event within the expiry is answered without a database query", async () => {
     const cache = cachedCaller();
     const eventId = await firstEventId();
@@ -312,8 +332,7 @@ describe("the catalog read-through cache", () => {
 
   test("events.get caches each event under its own key", async () => {
     const cache = cachedCaller();
-    const events = await caller().events.list();
-    const [a, b] = events;
+    const [a, b] = (await caller().events.list()).items;
     if (a === undefined || b === undefined) {
       throw new Error("the seed has fewer than two events");
     }
@@ -330,11 +349,11 @@ describe("the catalog read-through cache", () => {
     await cache.call().events.list();
 
     await renamed(eventId, async (name) => {
-      const stale = await cache.call().events.list();
+      const stale = (await cache.call().events.list()).items;
       expect(stale.find((event) => event.id === eventId)?.name).not.toBe(name);
 
       cache.advance(CACHE_TTL_MS);
-      const fresh = await cache.call().events.list();
+      const fresh = (await cache.call().events.list()).items;
       expect(fresh.find((event) => event.id === eventId)?.name).toBe(name);
     });
     expect(cache.dbCalls()).toBe(2);
@@ -382,7 +401,7 @@ describe("the catalog read-through cache", () => {
     expect(cache.dbCalls()).toBe(2);
     expect(eventListOutput.parse(cachedList)).toEqual(list);
     expect(eventDetailOutput.parse(cachedDetail)).toEqual(detail);
-    expect(cachedList[0]?.onSaleAt).toBeInstanceOf(Date);
+    expect(cachedList.items[0]?.onSaleAt).toBeInstanceOf(Date);
     expect(cachedDetail.queueOpensAt).toBeInstanceOf(Date);
     expect(cachedDetail.queueClosesAt).toBeInstanceOf(Date);
   });

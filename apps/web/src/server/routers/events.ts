@@ -1,7 +1,8 @@
 import type { CatalogCache } from "../catalog-cache";
 import { catalogProcedure, createTRPCRouter } from "../trpc";
-import { eventDetailOutput, eventInput, eventListOutput } from "./catalog-schemas";
+import { eventDetailOutput, eventInput, eventListInput, eventListOutput } from "./catalog-schemas";
 import { eventNotFound } from "./event-not-found";
+import { isFiltered, searchEvents } from "./event-search";
 
 // A context without a cache (built by hand in tests) reads Postgres on every call.
 const uncached: CatalogCache = {
@@ -15,15 +16,15 @@ function venueFields(venue: { name: string; city: string; timeZone: string }) {
 }
 
 export const eventsRouter = createTRPCRouter({
-  list: catalogProcedure.output(eventListOutput).query(({ ctx }) =>
-    (ctx.catalogCache ?? uncached).eventList(async () => {
-      const events = await ctx.db().event.findMany({
-        include: { venue: true },
-        orderBy: [{ onSaleAt: "asc" }, { name: "asc" }],
-      });
-      return events.map(({ venue, ...event }) => ({ ...event, ...venueFields(venue) }));
+  list: catalogProcedure
+    .input(eventListInput)
+    .output(eventListOutput)
+    .query(({ ctx, input = {} }) => {
+      const load = () => searchEvents(ctx.db(), ctx.now(), input);
+      // Only the unfiltered first page is cached (ADR 0030): it is what most visitors and the home
+      // page ask for, while filtered queries and later pages would each need their own key.
+      return isFiltered(input) ? load() : (ctx.catalogCache ?? uncached).eventList(load);
     }),
-  ),
 
   get: catalogProcedure
     .input(eventInput)

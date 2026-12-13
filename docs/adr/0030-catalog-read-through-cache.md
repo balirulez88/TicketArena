@@ -45,6 +45,8 @@ invalidates it.**
   delete the `catalog:*` keys or wait out the expiry.
 - Amendment (ticket 81, [ADR 0031](0031-utc-storage-venue-local-time.md)): the keys carry a version
   (`catalog:v2:...`), bumped when an answer's shape changes, so an older answer is never served.
+- Amendment (ticket 82): `events.list` is paged and filtered; only its unfiltered first page is
+  cached (`catalog:v3:...`), filtered queries and later pages read Postgres.
 - During a hung Redis each catalog request waits up to the Redis command or connect timeout
   before it reads Postgres; the catalog is slower, not down.
 - If events ever become editable in the app, this decision must be revisited (invalidation or a

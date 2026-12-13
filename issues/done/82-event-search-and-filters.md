@@ -16,7 +16,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** 81
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-13 on devflow/run-202612131218-g81 (run 202612131218)
 
 - [ ] `q` matches event and venue names regardless of case and accents (e.g. `jazz` finds "Riverside Jazz Night", `szinhaz` finds "Színház"), and each of `category`, `city`, `from`/`to` and their combination filters correctly; past events are never listed
 - [ ] The date range uses the venue's local date: an event just after local midnight is in that day's range even though its UTC date is the day before

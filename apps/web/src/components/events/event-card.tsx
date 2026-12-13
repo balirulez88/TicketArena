@@ -6,7 +6,7 @@ import type { AppRouter } from "@/server/routers/_app";
 import { EventStart } from "./event-start";
 import { OnSaleStatus } from "./on-sale-status";
 
-export type EventSummary = inferRouterOutputs<AppRouter>["events"]["list"][number];
+export type EventSummary = inferRouterOutputs<AppRouter>["events"]["list"]["items"][number];
 
 /**
  * One event as the home page and the events list show it. The link's name is the event name

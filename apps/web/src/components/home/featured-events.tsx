@@ -1,20 +1,25 @@
 "use client";
 
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
+import type { inferRouterOutputs } from "@trpc/server";
 import { ArrowRight } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useEffect, useReducer } from "react";
 import { EventCard, type EventSummary } from "@/components/events/event-card";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/i18n/navigation";
+import type { AppRouter } from "@/server/routers/_app";
 import { useTRPC } from "@/trpc/react";
 
 const FEATURED_COUNT = 3;
 /** setTimeout fires at once for longer delays; a later sale is waited for in steps. */
 const MAX_TIMER_MS = 2_147_483_647;
 
+type EventListPage = inferRouterOutputs<AppRouter>["events"]["list"];
+
 /**
- * The events worth a visitor's attention right now, chosen from `events.list` on the client so the
+ * The events worth a visitor's attention right now, chosen from the first page of `events.list`
+ * (the soonest future events, the page the catalog cache serves) on the client so the
  * catalog needs no "featured" field: sales already open (the most recently opened first), then the
  * next sales to open. Judged on the visitor's clock, like the on-sale status: only a hint.
  */
@@ -75,8 +80,8 @@ export function FeaturedEvents() {
   );
 }
 
-function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary[], unknown> }) {
-  const now = useClockWithWakeUp(events.data);
+function FeaturedList({ events }: { readonly events: UseQueryResult<EventListPage, unknown> }) {
+  const now = useClockWithWakeUp(events.data?.items);
   const t = useTranslations("Events");
   if (events.isPending) {
     return <p className="text-muted-foreground">{t("loading")}</p>;
@@ -88,7 +93,7 @@ function FeaturedList({ events }: { readonly events: UseQueryResult<EventSummary
       </p>
     );
   }
-  const featured = pickFeatured(events.data, now);
+  const featured = pickFeatured(events.data.items, now);
   if (featured.length === 0) {
     return <p className="text-muted-foreground">{t("empty")}</p>;
   }

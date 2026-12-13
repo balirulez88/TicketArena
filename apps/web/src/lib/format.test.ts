@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { formatDateTime, formatPrice } from "./format";
+import { formatDateTime, formatEventStart, formatPrice } from "./format";
 
 // Intl separates digits from the currency with a no-break space.
 const NBSP = " ";
@@ -29,5 +29,33 @@ describe("formatDateTime", () => {
 
   test("in Hungarian, year first with a 24-hour clock", () => {
     expect(formatDateTime(SALE_OPENS, "hu", BUDAPEST)).toBe("2027. febr. 1. 11:00");
+  });
+});
+
+describe("formatEventStart", () => {
+  // One instant, two venues: the time shown is the venue's, whatever the server or browser zone.
+  const STARTS = new Date("2027-03-15T19:00:00.000Z");
+  const LONDON = "Europe/London";
+
+  test("in English, the venue's local time with its zone", () => {
+    expect(formatEventStart(STARTS, "en", BUDAPEST)).toBe("Mar 15, 2027, 8:00 PM GMT+1");
+    expect(formatEventStart(STARTS, "en", LONDON)).toBe("Mar 15, 2027, 7:00 PM GMT");
+  });
+
+  test("in Hungarian, the venue's local time with its zone", () => {
+    expect(formatEventStart(STARTS, "hu", BUDAPEST)).toBe("2027. márc. 15. 20:00 CET");
+    expect(formatEventStart(STARTS, "hu", LONDON)).toBe("2027. márc. 15. 19:00 GMT");
+  });
+
+  test("the zone follows daylight saving time at the event's date", () => {
+    const summer = new Date("2027-07-15T19:00:00.000Z");
+    expect(formatEventStart(summer, "hu", BUDAPEST)).toBe("2027. júl. 15. 21:00 CEST");
+    expect(formatEventStart(summer, "en", LONDON)).toBe("Jul 15, 2027, 8:00 PM GMT+1");
+  });
+
+  test("the calendar date is the venue's: late evening in New York is already tomorrow in Budapest", () => {
+    const evening = new Date("2027-03-16T03:30:00.000Z");
+    expect(formatEventStart(evening, "en", "America/New_York")).toBe("Mar 15, 2027, 11:30 PM EDT");
+    expect(formatEventStart(evening, "en", BUDAPEST)).toBe("Mar 16, 2027, 4:30 AM GMT+1");
   });
 });

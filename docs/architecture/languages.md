@@ -73,6 +73,19 @@ currency are the event's own; only how they read changes:
 | 99.00 in EUR     | `€99.00`                | `99,00 EUR`            |
 | 1 250 000 in HUF | `HUF 1,250,000`         | `1 250 000 Ft`         |
 
+An event's start is different: `formatEventStart(startsAt, locale, timeZone)` formats it in the
+**venue's** time zone with the zone's abbreviation, never the server's or the browser's
+([ADR 0031](../adr/0031-utc-storage-venue-local-time.md)); `EventStart` shows it on the event card
+and the event page as `Events.startsAt` ("Starts …" / "Kezdés: …"). The same instant
+(2027-03-15 19:00 UTC):
+
+| Venue zone        | `en`                          | `hu`                        |
+| ----------------- | ----------------------------- | --------------------------- |
+| `Europe/Budapest` | `Mar 15, 2027, 8:00 PM GMT+1` | `2027. márc. 15. 20:00 CET` |
+| `Europe/London`   | `Mar 15, 2027, 7:00 PM GMT`   | `2027. márc. 15. 19:00 GMT` |
+
+Other moments (on-sale, queue opening, payment deadline) stay in the visitor's zone.
+
 They call `Intl` directly rather than next-intl's `useFormatter`: the latter needs a configured time
 zone, and the pages show times in the visitor's own zone (the browser's), as before. The locale
 defaults to English, which the admin pages use.

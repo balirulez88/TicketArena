@@ -45,7 +45,7 @@ below shows what is built.
 | Deployment & ops    | Vercel, Fly.io, Neon, Upstash; runbook; k6; local stack | [operations/](operations/index.md)     |
 | Technical debt      | frozen record (from before devflow)                     | [technical-debt.md](technical-debt.md) |
 | Learning notes      | one per ticket: decision, alternatives, Q&A             | [learning/](learning/index.md)         |
-| Decisions (ADRs)    | 21 accepted                                             | [adr/](adr/index.md)                   |
+| Decisions (ADRs)    | 22 accepted                                             | [adr/](adr/index.md)                   |
 | Feature specs       | MVP ready                                               | [specs/](specs/index.md)               |
 | Domain vocabulary   | seeded                                                  | [glossary.md](glossary.md)             |
 
@@ -65,8 +65,14 @@ below shows what is built.
   (`lib/format.ts` `formatDateTime` / `formatPrice`; the amount and currency are unchanged, EUR
   stays EUR). One shared header and footer around every page, a language switch and a
   light/dark/system theme switch (`next-themes`) in the header, a home page `/[locale]` with up to
-  three featured events, and event cards shared by the home page and `/[locale]/events`.
-  `/[locale]/events` and `/[locale]/events/[eventId]` (venue, on-sale status, prices per section, a seat map
+  three featured events, and event cards shared by the home page and `/[locale]/events`. An
+  event's start is shown on its card and page in the venue's time zone with the zone's
+  abbreviation (`formatEventStart`; [ADR 0031](adr/0031-utc-storage-venue-local-time.md)).
+  `/[locale]/events` (search by event or venue name regardless of case and accents, filters for
+  category, city, local date range and free seats, kept in the URL query string so a shared URL
+  shows the same results; future events only, 20 at a time with "Load more events"; `events.list`
+  answers `{ items, nextCursor }` in `(startsAt, id)` order) and `/[locale]/events/[eventId]`
+  (reachable by its link even after the event started; venue, on-sale status, prices per section, a seat map
   drawn as the venue (section blocks with rows of seat-shaped native buttons with accessible names,
   CSS transitions on `data-status` that are off under reduced motion); up to 6 seats selectable in a Zustand store, server
   data via TanStack Query). The event page is also the queue room (join, position and ETA,
@@ -116,8 +122,7 @@ below shows what is built.
 - Guest identity: `proxy.ts` issues a signed `ta_session` cookie; `IdentityService` resolves a
   `Principal` onto the tRPC context (`session.whoami`). See
   [architecture/](architecture/index.md#identity).
-- `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues, sections, rows, events,
-  per-event seats; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
+- `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues with a city and IANA time zone, sections, rows, events with a UTC `startsAt` and a category, per-event seats, over three cities and four categories; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
   `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it, and the seat map stream sends an event's seat map as it changes ([ADR 0027](adr/0027-live-seat-map-over-server-sent-events.md)). The `holds` table backs
   `booking.holdSeats` / `booking.getHold` / `booking.activeHold` / `booking.releaseHold` (`packages/booking`), which write
   `seat.held` and `hold.released` outbox events; the worker's sweeper expires abandoned holds every 15 s and writes `hold.expired`, and expires unpaid orders at `paymentDeadline + 60 s` (`order.expired`, seats freed); `orders` and `order_lines` back `booking.placeOrder` / `booking.getOrder`, which write
@@ -131,9 +136,9 @@ below shows what is built.
   bounded calls of at most 100 slots, up to 50 per event per pass) run on the same store. See
   [architecture/waiting-room](architecture/waiting-room.md).
 - Catalog cache ([architecture/catalog-cache](architecture/catalog-cache.md),
-  [ADR 0030](adr/0030-catalog-read-through-cache.md)): `events.list` and `events.get` read through
-  Redis, so a fresh stored answer needs no database query; it expires after `CATALOG_CACHE_TTL_MS`
-  (default 30 s) and nothing invalidates it, so a re-seed shows up after at most one expiry. Seat
+  [ADR 0030](adr/0030-catalog-read-through-cache.md)): `events.get` and the unfiltered first page
+  of `events.list` read through Redis (filtered queries and later pages read Postgres), so a fresh stored answer needs no database query; it expires after `CATALOG_CACHE_TTL_MS`
+  (default 30 s) and nothing invalidates it, so a re-seed shows up after at most one expiry; the keys carry a version (`catalog:v3:...`), so an answer of an older shape is never served. Seat
   state, holds, orders and the waiting room are never cached. The cache never fails a catalog
   request: when Redis is unavailable, slow or refuses the command, the procedure answers from
   Postgres and logs the skip.

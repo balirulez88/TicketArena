@@ -24,7 +24,9 @@ const { db } = testClients(database);
 const standIn = setupRedisStandIn();
 const { redisUrl } = loadTestEnv();
 
-function caller(overrides: Partial<Pick<TRPCContext, "db" | "logger" | "catalogCache">> = {}) {
+function caller(
+  overrides: Partial<Pick<TRPCContext, "db" | "logger" | "catalogCache" | "now">> = {},
+) {
   return createCaller({
     now: () => NOW,
     principal: { kind: "guest", sessionId: "0123456789abcdef0123456789abcdef" },
@@ -71,13 +73,14 @@ async function resetSeats(eventId: string): Promise<void> {
 }
 
 describe("events.list", () => {
-  test("lists seeded events by on-sale time with their venue and one demo event", async () => {
-    const events = await caller().events.list();
+  test("lists seeded events by start with their venue and one demo event", async () => {
+    const { items: events, nextCursor } = await caller().events.list();
 
+    expect(nextCursor).toBeNull();
     expect(events.length).toBeGreaterThanOrEqual(2);
     expect(events.filter((event) => event.demo)).toHaveLength(1);
-    expect(events.map((event) => event.onSaleAt.getTime())).toEqual(
-      events.map((event) => event.onSaleAt.getTime()).sort((a, b) => a - b),
+    expect(events.map((event) => event.startsAt.getTime())).toEqual(
+      events.map((event) => event.startsAt.getTime()).sort((a, b) => a - b),
     );
     expect(events[0]).toMatchObject({
       id: expect.any(String),
@@ -87,11 +90,41 @@ describe("events.list", () => {
       queueClosesAt: expect.any(Date),
     });
   });
+
+  test("returns each event's start, category, city and venue time zone", async () => {
+    const { items: events } = await caller().events.list();
+    const stored = await db().event.findMany({ include: { venue: true } });
+
+    expect(events).toHaveLength(stored.length);
+    for (const event of events) {
+      const row = stored.find((candidate) => candidate.id === event.id);
+      expect(event).toMatchObject({
+        startsAt: row?.startsAt,
+        category: row?.category,
+        city: row?.venue.city,
+        timeZone: row?.venue.timeZone,
+      });
+    }
+    expect(new Set(events.map((event) => event.timeZone)).size).toBeGreaterThanOrEqual(2);
+  });
 });
 
 describe("events.get", () => {
+  test("returns the event's start, category, city and venue time zone", async () => {
+    const stored = await db().event.findMany({ include: { venue: true } });
+
+    for (const row of stored) {
+      expect(await caller().events.get({ eventId: row.id })).toMatchObject({
+        startsAt: row.startsAt,
+        category: row.category,
+        city: row.venue.city,
+        timeZone: row.venue.timeZone,
+      });
+    }
+  });
+
   test("returns the event with the price of each section in minor units", async () => {
-    const [first] = await caller().events.list();
+    const [first] = (await caller().events.list()).items;
     const event = await caller().events.get({ eventId: first?.id ?? "" });
 
     expect(event.id).toBe(first?.id);
@@ -123,7 +156,7 @@ describe("events.get", () => {
 
 describe("seats.map", () => {
   test("returns every seat of the event with status, section, row, number and section price", async () => {
-    const [first] = await caller().events.list();
+    const [first] = (await caller().events.list()).items;
     const eventId = first?.id ?? "";
     await resetSeats(eventId);
     const seatCount = await db().seat.count({ where: { eventId } });
@@ -145,7 +178,7 @@ describe("seats.map", () => {
   });
 
   test("reflects a seat that is no longer available", async () => {
-    const [first] = await caller().events.list();
+    const [first] = (await caller().events.list()).items;
     const eventId = first?.id ?? "";
     await resetSeats(eventId);
     // Chosen explicitly: the last seat in map order.
@@ -183,7 +216,8 @@ interface Cached {
   readonly advance: (ms: number) => void;
   readonly skipLogs: () => readonly string[];
   readonly keys: () => Promise<string[]>;
-  readonly call: () => ReturnType<typeof caller>;
+  /** A caller over the cache; `now` is the request's clock, the procedures' `ctx.now`. */
+  readonly call: (now?: Date) => ReturnType<typeof caller>;
 }
 
 /** A caller over a fresh cache with its own key namespace and clock, counting database calls. */
@@ -222,7 +256,7 @@ function cachedCaller(): Cached {
     },
     skipLogs: () => warnings.filter((message) => message.includes("catalog cache skipped")),
     keys: () => keysUnder(prefix),
-    call: () => caller({ db: counted, logger, catalogCache }),
+    call: (now = NOW) => caller({ db: counted, logger, catalogCache, now: () => now }),
   };
 }
 
@@ -269,6 +303,25 @@ describe("the catalog read-through cache", () => {
     expect(second).toEqual(first);
   });
 
+  test("only the unfiltered first page is cached: filtered queries and later pages read Postgres", async () => {
+    const cache = cachedCaller();
+    const unfiltered = await caller().events.list();
+
+    expect(await cache.call().events.list()).toEqual(unfiltered);
+    expect(await cache.call().events.list({})).toEqual(unfiltered);
+    expect(cache.dbCalls()).toBe(1);
+
+    const concerts = await cache.call().events.list({ category: "CONCERT" });
+    await cache.call().events.list({ category: "CONCERT" });
+    await cache.call().events.list({ availableOnly: true });
+    await cache.call().events.list({ availableOnly: true });
+
+    expect(concerts.items.length).toBeGreaterThan(0);
+    expect(concerts.items.every((event) => event.category === "CONCERT")).toBe(true);
+    expect(cache.dbCalls()).toBe(5);
+    expect(await cache.keys()).toEqual([expect.stringMatching(/catalog:v3:events$/)]);
+  });
+
   test("a second events.get of one event within the expiry is answered without a database query", async () => {
     const cache = cachedCaller();
     const eventId = await firstEventId();
@@ -282,8 +335,7 @@ describe("the catalog read-through cache", () => {
 
   test("events.get caches each event under its own key", async () => {
     const cache = cachedCaller();
-    const events = await caller().events.list();
-    const [a, b] = events;
+    const [a, b] = (await caller().events.list()).items;
     if (a === undefined || b === undefined) {
       throw new Error("the seed has fewer than two events");
     }
@@ -294,17 +346,40 @@ describe("the catalog read-through cache", () => {
     expect(cache.dbCalls()).toBe(2);
   });
 
+  test("a stored page that lists an event started since is reloaded within the expiry, full and in order", async () => {
+    const cache = cachedCaller();
+    const stored = await cache.call().events.list();
+    const [started] = stored.items;
+    if (started === undefined) {
+      throw new Error("the seed has no future event");
+    }
+    // Still within the expiry: the cache's clock has not moved, only the request's has.
+    const later = new Date(started.startsAt.getTime() + 1);
+
+    const page = await cache.call(later).events.list();
+    const expected = await caller({ now: () => later }).events.list();
+
+    expect(cache.dbCalls()).toBe(2);
+    expect(page.items.map((event) => event.id)).not.toContain(started.id);
+    expect(page).toEqual(expected);
+    expect(page.items.every((event) => event.startsAt > later)).toBe(true);
+
+    // The reloaded page replaced the stored one, so the next request is a hit again.
+    expect(await cache.call(later).events.list()).toEqual(page);
+    expect(cache.dbCalls()).toBe(2);
+  });
+
   test("after the expiry events.list reads Postgres again and returns the changed catalog", async () => {
     const cache = cachedCaller();
     const eventId = await firstEventId();
     await cache.call().events.list();
 
     await renamed(eventId, async (name) => {
-      const stale = await cache.call().events.list();
+      const stale = (await cache.call().events.list()).items;
       expect(stale.find((event) => event.id === eventId)?.name).not.toBe(name);
 
       cache.advance(CACHE_TTL_MS);
-      const fresh = await cache.call().events.list();
+      const fresh = (await cache.call().events.list()).items;
       expect(fresh.find((event) => event.id === eventId)?.name).toBe(name);
     });
     expect(cache.dbCalls()).toBe(2);
@@ -352,7 +427,7 @@ describe("the catalog read-through cache", () => {
     expect(cache.dbCalls()).toBe(2);
     expect(eventListOutput.parse(cachedList)).toEqual(list);
     expect(eventDetailOutput.parse(cachedDetail)).toEqual(detail);
-    expect(cachedList[0]?.onSaleAt).toBeInstanceOf(Date);
+    expect(cachedList.items[0]?.onSaleAt).toBeInstanceOf(Date);
     expect(cachedDetail.queueOpensAt).toBeInstanceOf(Date);
     expect(cachedDetail.queueClosesAt).toBeInstanceOf(Date);
   });

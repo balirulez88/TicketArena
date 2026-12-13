@@ -38,11 +38,12 @@ const clientAddressSchema = z.union([z.ipv4(), z.ipv6()]);
 
 /**
  * The client address, only from the header Vercel's proxy sets itself and only on Vercel: anywhere
- * else the client could write that header, and so pick whose limit it uses up.
+ * else the client could write that header, and so pick whose limit it uses up. Shared with the
+ * sign-in and registration limits.
  */
-function trustedAddress(
+export function trustedAddress(
   headers: Headers,
-  env: ReturnType<CatalogLimitConfig["readEnv"]>,
+  env: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
   const address = clientAddressSchema.safeParse(headers.get("x-vercel-forwarded-for"));
   return address.success && parsePlatformEnv(env).onVercel ? address.data : undefined;

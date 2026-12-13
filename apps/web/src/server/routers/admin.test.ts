@@ -13,6 +13,7 @@ import { createClient } from "redis";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { issueAdminCookieValue } from "../identity/admin-session";
 import { issueSessionCookieValue, type Principal } from "../identity/identity";
+import { noAccountLimits } from "../testing/account-limits";
 import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import { createTRPCContext, type RequestContext, type TRPCContext } from "../trpc";
@@ -125,6 +126,7 @@ describe("admin.snapshot", () => {
       queueStore: async () => queueStore(),
       random: { next: () => 0 },
       authCookie: noAuthCookie,
+      accountLimits: noAccountLimits,
       admissionTokens: browser.admissionTokens(principal.sessionId, NOW),
       ...overrides,
     });

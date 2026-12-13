@@ -11,7 +11,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** 83
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-13 on devflow/run-202612131954-g84 (run 202612131954)
 
 - [ ] The 21st failed sign-in from one IP within 15 minutes is `RATE_LIMITED`, even with the right password
 - [ ] After 5 failures for one email, a further attempt within the minute is `RATE_LIMITED` from a different IP; once a minute has passed one attempt is allowed; after 15 minutes without a failure the throttle is gone

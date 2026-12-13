@@ -87,6 +87,25 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   revokes the presented session (a missing or ended one is a no-op) and clears the cookie; the
   user's other sessions keep working. Procedures reach the cookie only through `ctx.authCookie`
   (`presented`, `issue`, `clear`); the token never appears in a response body.
+- **Sign-in and registration rate limits** (`identity/account-limits.ts`, `ctx.accountLimits`):
+  on the shared Upstash store, one atomic Lua script per step, decided by the app clock
+  (`ctx.now`; key expiry only collects ended windows). Sign-in: an address that failed 20 times in
+  a 15-minute window (fixed, from its first failure) is refused, even with the right password;
+  after 5 failures for one email, one attempt per minute for that email from any address, until
+  15 minutes pass without a failure (no hard lockout). Registration: 5 per address per hour
+  (fixed window; a taken email counts). The check runs before the password is verified or hashed;
+  only `INVALID_CREDENTIALS` is counted as a failure. So that concurrent attempts cannot all pass
+  the check before any is counted, the sign-in check also reserves the attempt in the same script
+  (a sorted set per address and per email, scored by the app clock) and counts failures plus open
+  reservations against each limit; after the password check the attempt either becomes a failure
+  or is released (signed in, or any other error, which also hands back a spacing slot it took). An
+  unsettled reservation (a request that died) expires after `SIGN_IN_RESERVATION_MS` (30 s). A refusal is `TOO_MANY_REQUESTS` /
+  `RATE_LIMITED` with `retryAfterMs`; the forms show it in both languages. The address is the
+  catalog limit's trusted one (`x-vercel-forwarded-for`, only on Vercel); without it every client
+  shares one `unknown` bucket. Keys hold SHA-256 digests, never an address or an email. **Fail
+  closed**, like the admin login: when the store is unreachable or not configured, sign-in and
+  registration answer `SERVICE_UNAVAILABLE` (logged), while existing sessions, which live in
+  Postgres, keep resolving.
 - **`ta_auth` cookie:** the session token, `Path=/; HttpOnly; Secure; SameSite=Lax`, `Max-Age` of
   the session's 30 days; cleared with `Max-Age=0`.
 - **Pages:** `/[locale]/sign-in` and `/[locale]/register` (forms in
@@ -122,7 +141,7 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   and hand it to the booking service; they are the only booking procedures that do, and with the
   metrics unconfigured they book uncounted instead of failing
   ([database](../database/index.md)). The lazy dependencies (`metrics`, `metricsReader`,
-  `metricsReset`, `rateLimiter`, `catalogLimit`, `queueStore`) and the logger are one `ContextServices` per process
+  `metricsReset`, `rateLimiter`, `catalogLimit`, `accountLimits`, `queueStore`) and the logger are one `ContextServices` per process
   (`createContextServices` over `process.env`); `createTRPCContextFactory(booking, services)` lets
   a test build the real context over its own environment.
 - **Admin access** (`identity/admin-session.ts`, `identity/admin-login.ts`): separate from the

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Writable } from "node:stream";
-import { setupTestDatabase } from "@ticketarena/test-infra";
+import { setupTestDatabase, setupTestUpstash } from "@ticketarena/test-infra";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { NextRequest, type NextResponse } from "next/server";
@@ -9,20 +9,29 @@ import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vit
 import { proxy } from "../../proxy";
 import { issueSessionCookieValue } from "../identity/identity";
 import { createWebLogger, logProcedureError } from "../logger";
+import { refusedUrl } from "../testing/fake-upstash";
 import { rejectionOf, WIRE_URL } from "../testing/wire-client";
-import { createContextServices, createTRPCContextFactory, lazyBooking } from "../trpc";
+import {
+  type ContextRequest,
+  createContextServices,
+  createTRPCContextFactory,
+  lazyBooking,
+  type RequestContext,
+} from "../trpc";
 import { type AppRouter, appRouter } from "./_app";
 
 // Seam 1: the account procedures over the wire, through the real proxy and the real context
 // factory, so the `ta_auth` cookie is read from the Cookie header the proxy forwards and written to
 // the response's Set-Cookie headers exactly as in the app. Only the clock (Date) is replaced, where
-// a test says so.
+// a test says so. The rate limits run on the real (test) Upstash store, on a fresh key namespace per
+// test, so one test's attempts never count against another's.
 
 const SESSION_SECRET = "s".repeat(32);
 const PASSWORD = "correct horse battery staple";
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 const database = setupTestDatabase();
+const upstash = setupTestUpstash();
 const booking = lazyBooking(() => ({ DATABASE_URL: database.url, DATABASE_DRIVER: "pg" }));
 
 /** Every line the app logger wrote during the test, after redaction. */
@@ -35,14 +44,33 @@ const logger = createWebLogger(
     },
   }),
 );
-const createContext = createTRPCContextFactory(
-  booking,
-  createContextServices({ readEnv: () => ({}), logger }),
-);
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** A Vercel deployment whose rate limits live in the test Upstash store. */
+const deployed = (): Env => ({
+  VERCEL: "1",
+  UPSTASH_REDIS_REST_URL: upstash.url,
+  UPSTASH_REDIS_REST_TOKEN: upstash.token,
+});
+
+type ContextFactory = (request: ContextRequest) => Promise<RequestContext>;
+
+function contextFactory(env: Env, rateLimitPrefix: string): ContextFactory {
+  return createTRPCContextFactory(
+    booking,
+    createContextServices({ readEnv: () => env, logger, rateLimitPrefix }),
+  );
+}
+
+let rateLimitPrefix = "";
+/** The app every browser talks to; a test may swap it, e.g. for one whose store is down. */
+let createContext: ContextFactory = () => Promise.reject(new Error("no context yet"));
 
 beforeEach(() => {
   vi.stubEnv("SESSION_SECRET", SESSION_SECRET);
   logLines = [];
+  rateLimitPrefix = `${upstash.prefix}${randomUUID()}:`;
+  createContext = contextFactory(deployed(), rateLimitPrefix);
 });
 
 afterEach(() => {
@@ -90,11 +118,25 @@ function keepIssuedDevice(jar: Map<string, string>, routed: NextResponse): void 
   }
 }
 
+/** What the browser sends: its cookies and, when given, its address as Vercel's proxy reports it. */
+function sentHeaders(
+  headers: HeadersInit | undefined,
+  jar: Map<string, string>,
+  address: string | undefined,
+): Headers {
+  const sent = new Headers(headers);
+  sent.set("cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
+  if (address !== undefined) {
+    sent.set("x-vercel-forwarded-for", address);
+  }
+  return sent;
+}
+
 /**
  * A browser: it keeps its cookies across calls the way a real one does, and remembers the
  * `ta_auth` Set-Cookie headers each call answered with.
  */
-async function newBrowser() {
+async function newBrowser(address?: string) {
   const jar = new Map<string, string>([
     ["ta_session", await issueSessionCookieValue(SESSION_SECRET)],
   ]);
@@ -107,8 +149,7 @@ async function newBrowser() {
         // The proxy, then the API route's handler, called directly so the response's Set-Cookie
         // headers are seen as a browser sees them; only the network is left out.
         fetch: async (input, init) => {
-          const sent = new Headers(init?.headers);
-          sent.set("cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
+          const sent = sentHeaders(init?.headers, jar, address);
           const method = init?.method ?? "GET";
           const routed = await proxy(new NextRequest(input, { method, headers: sent }));
           keepIssuedDevice(jar, routed);
@@ -473,4 +514,224 @@ describe("account logs", () => {
     expect(log).not.toContain("$argon2id$");
     expect(log).not.toContain(email);
   });
+});
+
+describe("rate limits", () => {
+  const MINUTE_MS = 60_000;
+  const START = new Date("2027-01-01T10:00:00.000Z");
+  const at = (offsetMs: number) => vi.setSystemTime(START.getTime() + offsetMs);
+
+  async function registered(address: string): Promise<string> {
+    const email = uniqueEmail();
+    await (await newBrowser(address)).client.account.register.mutate({ email, password: PASSWORD });
+    return email;
+  }
+
+  test("the 21st failed sign-in from one IP within 15 minutes is RATE_LIMITED, even with the right password", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const email = await registered("198.51.100.1");
+    const attacker = await newBrowser("203.0.113.9");
+
+    // Twenty different emails, so no single account's throttle is what refuses the 21st.
+    for (let failure = 0; failure < 20; failure += 1) {
+      at(failure * 30_000);
+      const refusal = await rejectionOf<AppRouter>(
+        attacker.client.account.signIn.mutate({ email: uniqueEmail(), password: PASSWORD }),
+      );
+      expect(refusal.data?.domainCode).toBe("INVALID_CREDENTIALS");
+    }
+    at(15 * MINUTE_MS - 1);
+    const limited = await rejectionOf<AppRouter>(
+      attacker.client.account.signIn.mutate({ email, password: PASSWORD }),
+    );
+
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+    expect(attacker.authCookies).toEqual([]);
+    // Another address is not limited by this one's failures.
+    await (await newBrowser("198.51.100.2")).client.account.signIn.mutate({
+      email,
+      password: PASSWORD,
+    });
+    // The window started with the first failure; once it has passed, the address may try again.
+    at(15 * MINUTE_MS);
+    await attacker.client.account.signIn.mutate({ email, password: PASSWORD });
+    expect(await attacker.client.session.whoami.query()).toMatchObject({ kind: "user", email });
+  });
+
+  test("after 5 failures for one email: one attempt per minute from any IP, until 15 minutes pass without a failure", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const email = await registered("198.51.100.1");
+    const first = await newBrowser("203.0.113.10");
+    const second = await newBrowser("2001:db8::10");
+    const wrong = { email, password: `${PASSWORD}!` };
+
+    for (let failure = 0; failure < 5; failure += 1) {
+      at(failure * 1000);
+      expect(
+        (await rejectionOf<AppRouter>(first.client.account.signIn.mutate(wrong))).data?.domainCode,
+      ).toBe("INVALID_CREDENTIALS");
+    }
+    const lastFailure = 4000;
+
+    // Within the minute: refused from another address too, even with the right password.
+    at(lastFailure + MINUTE_MS - 1);
+    const limited = await rejectionOf<AppRouter>(
+      second.client.account.signIn.mutate({ email, password: PASSWORD }),
+    );
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+
+    // A minute on: one attempt is let through (and fails), the next one is refused again.
+    at(lastFailure + MINUTE_MS);
+    expect(
+      (await rejectionOf<AppRouter>(second.client.account.signIn.mutate(wrong))).data?.domainCode,
+    ).toBe("INVALID_CREDENTIALS");
+    expect(
+      (
+        await rejectionOf<AppRouter>(
+          first.client.account.signIn.mutate({ email, password: PASSWORD }),
+        )
+      ).data?.domainCode,
+    ).toBe("RATE_LIMITED");
+
+    // Fifteen minutes after the last failure the throttle is gone: attempts follow each other freely.
+    at(lastFailure + MINUTE_MS + 15 * MINUTE_MS);
+    expect(
+      (await rejectionOf<AppRouter>(first.client.account.signIn.mutate(wrong))).data?.domainCode,
+    ).toBe("INVALID_CREDENTIALS");
+    await second.client.account.signIn.mutate({ email, password: PASSWORD });
+    expect(await second.client.session.whoami.query()).toMatchObject({ kind: "user", email });
+  });
+
+  /** Each attempt's answer: the domain code it was refused with. */
+  async function domainCodesOf(attempts: readonly Promise<unknown>[]): Promise<string[]> {
+    const refusals = await Promise.all(attempts.map((attempt) => rejectionOf<AppRouter>(attempt)));
+    return refusals.map((refusal) => String(refusal.data?.domainCode));
+  }
+
+  const countOf = (codes: readonly string[], code: string) =>
+    codes.filter((answer) => answer === code).length;
+
+  test("30 concurrent failed sign-ins from one IP: at most 20 reach the password check, the rest are RATE_LIMITED", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const attacker = await newBrowser("203.0.113.20");
+
+    // Different emails, so only the address limit can refuse; all race the same window start.
+    const codes = await domainCodesOf(
+      Array.from({ length: 30 }, () =>
+        attacker.client.account.signIn.mutate({ email: uniqueEmail(), password: PASSWORD }),
+      ),
+    );
+
+    expect([...new Set(codes)].sort()).toEqual(["INVALID_CREDENTIALS", "RATE_LIMITED"]);
+    expect(countOf(codes, "INVALID_CREDENTIALS")).toBeLessThanOrEqual(20);
+    // The races left no slot behind: the window is full and the next attempt is refused too.
+    expect(
+      (
+        await rejectionOf<AppRouter>(
+          attacker.client.account.signIn.mutate({ email: uniqueEmail(), password: PASSWORD }),
+        )
+      ).data?.domainCode,
+    ).toBe("RATE_LIMITED");
+  });
+
+  test("30 concurrent failed sign-ins for one email from different IPs: at most 5 reach the password check", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const email = await registered("198.51.100.1");
+    const browsers = await Promise.all(
+      Array.from({ length: 30 }, (_unused, index) => newBrowser(`203.0.113.${100 + index}`)),
+    );
+
+    const codes = await domainCodesOf(
+      browsers.map((browser) =>
+        browser.client.account.signIn.mutate({ email, password: `${PASSWORD}!` }),
+      ),
+    );
+
+    expect([...new Set(codes)].sort()).toEqual(["INVALID_CREDENTIALS", "RATE_LIMITED"]);
+    expect(countOf(codes, "INVALID_CREDENTIALS")).toBeLessThanOrEqual(5);
+  });
+
+  test("a sign-in that succeeds gives its reserved attempt back to the address", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const email = await registered("198.51.100.1");
+    const browser = await newBrowser("203.0.113.21");
+
+    // Twenty right passwords in a row: none of them is counted or held against the address.
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await browser.client.account.signIn.mutate({ email, password: PASSWORD });
+    }
+    for (let failure = 0; failure < 20; failure += 1) {
+      expect(
+        (
+          await rejectionOf<AppRouter>(
+            browser.client.account.signIn.mutate({ email: uniqueEmail(), password: PASSWORD }),
+          )
+        ).data?.domainCode,
+      ).toBe("INVALID_CREDENTIALS");
+    }
+  });
+
+  test("the 6th registration from one IP within an hour is RATE_LIMITED", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const browser = await newBrowser("203.0.113.11");
+    for (let registration = 0; registration < 5; registration += 1) {
+      at(registration * MINUTE_MS);
+      await browser.client.account.register.mutate({ email: uniqueEmail(), password: PASSWORD });
+    }
+
+    at(60 * MINUTE_MS - 1);
+    const limited = await rejectionOf<AppRouter>(
+      browser.client.account.register.mutate({ email: uniqueEmail(), password: PASSWORD }),
+    );
+
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+    await (await newBrowser("203.0.113.12")).client.account.register.mutate({
+      email: uniqueEmail(),
+      password: PASSWORD,
+    });
+    at(60 * MINUTE_MS);
+    await browser.client.account.register.mutate({ email: uniqueEmail(), password: PASSWORD });
+  });
+
+  test.each([
+    [
+      "unreachable",
+      async (): Promise<Env> => ({ ...deployed(), UPSTASH_REDIS_REST_URL: await refusedUrl() }),
+    ],
+    ["not configured", async (): Promise<Env> => ({ VERCEL: "1" })],
+  ])(
+    "while the rate-limit store is %s, sign-in and registration are refused and a signed-in session keeps working",
+    async (_outage, outageEnv) => {
+      const email = uniqueEmail();
+      const browser = await newBrowser("203.0.113.13");
+      const { userId } = await browser.client.account.register.mutate({
+        email,
+        password: PASSWORD,
+      });
+
+      createContext = contextFactory(await outageEnv(), rateLimitPrefix);
+      const stranger = await newBrowser("203.0.113.14");
+      const signIn = await rejectionOf<AppRouter>(
+        stranger.client.account.signIn.mutate({ email, password: PASSWORD }),
+      );
+      const register = await rejectionOf<AppRouter>(
+        stranger.client.account.register.mutate({ email: uniqueEmail(), password: PASSWORD }),
+      );
+
+      expect(signIn.data?.code).toBe("SERVICE_UNAVAILABLE");
+      expect(register.data?.code).toBe("SERVICE_UNAVAILABLE");
+      expect(stranger.authCookies).toEqual([]);
+      expect(await browser.client.session.whoami.query()).toMatchObject({
+        kind: "user",
+        userId,
+        email,
+      });
+    },
+  );
 });

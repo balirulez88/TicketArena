@@ -28,12 +28,14 @@ const inputClass = "rounded-md border px-3 py-2 aria-invalid:border-destructive"
 /** Which refusal to explain: only the codes the account procedures deliberately expose. */
 function refusal(
   error: TRPCClientErrorLike<AppRouter>,
-): "EMAIL_TAKEN" | "INVALID_CREDENTIALS" | "OTHER" {
+): "EMAIL_TAKEN" | "INVALID_CREDENTIALS" | "RATE_LIMITED" | "OTHER" {
   switch (error.data?.domainCode) {
     case "EMAIL_TAKEN":
       return "EMAIL_TAKEN";
     case "INVALID_CREDENTIALS":
       return "INVALID_CREDENTIALS";
+    case "RATE_LIMITED":
+      return "RATE_LIMITED";
     default:
       return "OTHER";
   }
@@ -161,7 +163,11 @@ export function RegisterForm() {
       </button>
       {failure === null ? null : (
         <p role="alert" className="text-destructive text-sm">
-          {failure === "EMAIL_TAKEN" ? t("emailTaken") : t("failed")}
+          {failure === "EMAIL_TAKEN"
+            ? t("emailTaken")
+            : failure === "RATE_LIMITED"
+              ? t("rateLimited")
+              : t("failed")}
         </p>
       )}
     </form>
@@ -207,7 +213,11 @@ export function SignInForm() {
       </button>
       {failure === null ? null : (
         <p role="alert" className="text-destructive text-sm">
-          {failure === "OTHER" ? t("failed") : t("invalidCredentials")}
+          {failure === "INVALID_CREDENTIALS"
+            ? t("invalidCredentials")
+            : failure === "RATE_LIMITED"
+              ? t("rateLimited")
+              : t("failed")}
         </p>
       )}
     </form>

@@ -24,6 +24,18 @@ async function expectSeatTransition(
   await expect(seat(page, status)).toHaveCSS("transition-duration", duration);
 }
 
+/**
+ * Waits for the page's running CSS transitions to end. Seats and the theme toggle fade their colours
+ * over 250 ms, so a screenshot taken right after the theme class flips catches them half-way.
+ * Only transitions: an endless animation (a spinner) would never settle. A string, because this
+ * package compiles without the DOM types.
+ */
+async function transitionsSettled(page: Page): Promise<void> {
+  await page.evaluate(
+    "Promise.allSettled(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished))",
+  );
+}
+
 async function openEventAndGetAdmitted(page: Page): Promise<void> {
   await page.goto("/en/events");
   await page.getByRole("link", { name: EVENT }).click();
@@ -95,6 +107,7 @@ test("a seat held in one browser shows as held in another over the live stream",
   await expect(watcher.page.getByRole("group", { name: "Section Stalls" })).toBeVisible();
   await watcher.page.getByRole("button", { name: "Light theme" }).click();
   await expect(root).not.toHaveClass(/\bdark\b/);
+  await transitionsSettled(watcher.page);
   await capture(
     watcher.page,
     "15-seat-map-light",
@@ -103,6 +116,7 @@ test("a seat held in one browser shows as held in another over the live stream",
   await watcher.page.getByRole("button", { name: "Dark theme" }).click();
   await expect(root).toHaveClass(/\bdark\b/);
   await expect(seat(watcher.page, "held")).toHaveAttribute("data-status", "held");
+  await transitionsSettled(watcher.page);
   await capture(
     watcher.page,
     "16-seat-map-dark",

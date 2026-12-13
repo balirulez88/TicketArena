@@ -16,8 +16,10 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Shared:** None
 
-**Status:** ready-for-human
+**Status:** done
 
-- [ ] In an E2E run, the web app's and the Playwright process's environments contain `MOCK_MAILBOX_ENABLED` equal to `true` and a `MOCK_MAILBOX_SECRET` of 64 hexadecimal characters
-- [ ] Two E2E runs get different `MOCK_MAILBOX_SECRET` values
-- [ ] `pnpm run verify:e2e` stays green
+**Completed:** 2026-12-13 on docs/accounts-orders-search-spec (by hand, protected file, PR #42)
+
+- [x] In an E2E run, the web app's and the Playwright process's environments contain `MOCK_MAILBOX_ENABLED` equal to `true` and a `MOCK_MAILBOX_SECRET` of 64 hexadecimal characters
+- [x] Two E2E runs get different `MOCK_MAILBOX_SECRET` values
+- [x] `pnpm run verify:e2e` stays green

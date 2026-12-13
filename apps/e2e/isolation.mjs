@@ -136,3 +136,15 @@ export function imageOf(compose, repository) {
   const escaped = repository.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   return new RegExp(`image:\\s*(${escaped}:\\S+)`).exec(compose)?.[1];
 }
+
+/**
+ * The mock mailbox settings of one run (ticket 86): the web app serves the mailbox, and the tests
+ * read it with the secret in the `x-mock-mailbox-key` header. The secret is made like the run's
+ * other throwaway secrets, new on every run and never written to a file.
+ */
+export function mockMailboxSettings(random) {
+  return {
+    MOCK_MAILBOX_ENABLED: "true",
+    MOCK_MAILBOX_SECRET: random(32).toString("hex"),
+  };
+}

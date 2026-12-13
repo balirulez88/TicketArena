@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
@@ -9,6 +10,7 @@ import {
   databaseName,
   imageOf,
   isStale,
+  mockMailboxSettings,
   ownership,
   ownerTag,
   redisOverride,
@@ -16,6 +18,25 @@ import {
 } from "../apps/e2e/isolation.mjs";
 
 const self = { hostname: "box", platform: "win32" };
+
+test("enables the mock mailbox with a throwaway secret of 32 random bytes in hex", () => {
+  const settings = mockMailboxSettings(randomBytes);
+  assert.equal(settings.MOCK_MAILBOX_ENABLED, "true");
+  assert.equal(typeof settings.MOCK_MAILBOX_SECRET, "string");
+  assert.match(settings.MOCK_MAILBOX_SECRET, /^[0-9a-f]{64}$/);
+});
+
+test("gives every run a different mock mailbox secret", () => {
+  assert.notEqual(
+    mockMailboxSettings(randomBytes).MOCK_MAILBOX_SECRET,
+    mockMailboxSettings(randomBytes).MOCK_MAILBOX_SECRET,
+  );
+});
+
+test("renders the mock mailbox secret from the bytes it is given", () => {
+  const settings = mockMailboxSettings((size) => Buffer.alloc(size, 0xab));
+  assert.equal(settings.MOCK_MAILBOX_SECRET, "ab".repeat(32));
+});
 
 test("names a run after its devflow run, plus a random suffix so reruns never collide", () => {
   assert.equal(

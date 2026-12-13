@@ -36,6 +36,7 @@ import {
   DATABASE_PREFIX,
   databaseName,
   imageOf,
+  mockMailboxSettings,
   OWNER_LABEL,
   ownership,
   ownerTag,
@@ -434,6 +435,7 @@ async function main() {
     SESSION_SECRET: randomBytes(32).toString("hex"),
     ADMISSION_SECRET: randomBytes(32).toString("hex"),
     ADMIN_PASSWORD: randomBytes(12).toString("hex"),
+    ...mockMailboxSettings(randomBytes),
     WORKER_HEALTH_URL: `http://localhost:${workerPort}/health`,
     NEXT_TELEMETRY_DISABLED: "1",
   };

@@ -7,6 +7,7 @@ import { NextRequest, type NextResponse } from "next/server";
 import superjson from "superjson";
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { proxy } from "../../proxy";
+import { SIGN_IN_RESERVATION_MS } from "../identity/account-limits";
 import { issueSessionCookieValue } from "../identity/identity";
 import { createWebLogger, logProcedureError } from "../logger";
 import { refusedUrl } from "../testing/fake-upstash";
@@ -516,6 +517,20 @@ describe("account logs", () => {
   });
 });
 
+/** Waits until a session of the test database waits on a lock. */
+async function waitForLockWaiter(): Promise<void> {
+  for (let tries = 0; tries < 200; tries += 1) {
+    const [row] = await booking.db().$queryRaw<{ waiting: number }[]>`
+      SELECT count(*)::int AS waiting FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    if ((row?.waiting ?? 0) > 0) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("no sign-in waited on the lock");
+}
+
 describe("rate limits", () => {
   const MINUTE_MS = 60_000;
   const START = new Date("2027-01-01T10:00:00.000Z");
@@ -675,6 +690,74 @@ describe("rate limits", () => {
       ).toBe("INVALID_CREDENTIALS");
     }
   });
+
+  test("a successful sign-in while throttled uses up the minute: the next attempt is RATE_LIMITED", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    at(0);
+    const email = await registered("198.51.100.1");
+    const browser = await newBrowser("203.0.113.22");
+    for (let failure = 0; failure < 5; failure += 1) {
+      at(failure * 1000);
+      await rejectionOf<AppRouter>(
+        browser.client.account.signIn.mutate({ email, password: `${PASSWORD}!` }),
+      );
+    }
+
+    at(4000 + MINUTE_MS);
+    await browser.client.account.signIn.mutate({ email, password: PASSWORD });
+    const next = await rejectionOf<AppRouter>(
+      browser.client.account.signIn.mutate({ email, password: PASSWORD }),
+    );
+
+    expect(next.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+    at(4000 + 2 * MINUTE_MS);
+    await browser.client.account.signIn.mutate({ email, password: PASSWORD });
+  });
+
+  test.each([
+    ["the right password", PASSWORD],
+    ["a wrong password", `${PASSWORD}!`],
+  ])(
+    "a sign-in with %s that outlives its reservation gets no verdict and no session",
+    async (_case, password) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      at(0);
+      const email = await registered("198.51.100.1");
+      const browser = await newBrowser("203.0.113.23");
+
+      // The password check waits on a lock past the reservation bound; meanwhile the reservation
+      // has expired and the limiter has let others take its place.
+      let unlock = (): void => undefined;
+      const released = new Promise<void>((resolve) => {
+        unlock = resolve;
+      });
+      let lockTaken = (): void => undefined;
+      const taken = new Promise<void>((resolve) => {
+        lockTaken = resolve;
+      });
+      const holding = booking.db().$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe('LOCK TABLE "identity"."users" IN ACCESS EXCLUSIVE MODE');
+          lockTaken();
+          await released;
+        },
+        { timeout: 60_000 },
+      );
+      await taken;
+      const attempt = rejectionOf<AppRouter>(
+        browser.client.account.signIn.mutate({ email, password }),
+      );
+      await waitForLockWaiter();
+      at(SIGN_IN_RESERVATION_MS);
+      unlock();
+      await holding;
+
+      const refusal = await attempt;
+      expect(refusal.data?.code).toBe("SERVICE_UNAVAILABLE");
+      expect(browser.authCookies).toEqual([]);
+      expect(await browser.client.session.whoami.query()).toMatchObject({ kind: "guest" });
+    },
+  );
 
   test("the 6th registration from one IP within an hour is RATE_LIMITED", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

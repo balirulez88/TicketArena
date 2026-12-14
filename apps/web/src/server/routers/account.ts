@@ -66,17 +66,31 @@ async function limitStep<T>(ctx: TRPCContext, step: () => Promise<T>): Promise<T
 }
 
 /**
- * Gives back an attempt that did not fail on credentials. Best effort: the sign-in's own outcome
- * stands, and a slot that cannot be released now expires with its reservation bound.
+ * Settles an attempt that did not fail on credentials. Best effort: the sign-in's own outcome
+ * stands, and a slot that cannot be settled now expires with its reservation bound.
  */
-async function releaseAttempt(ctx: TRPCContext, attempt: SignInAttempt): Promise<void> {
+async function settleBestEffort(ctx: TRPCContext, settle: () => Promise<void>): Promise<void> {
   try {
-    await attempt.release();
+    await settle();
   } catch (error) {
     ctx.logger.warn(
       { err: error instanceof Error ? error.message : String(error) },
       "sign-in attempt not released; its reservation expires on its own",
     );
+  }
+}
+
+/**
+ * The limits count an attempt only while its reservation lives. One that outlived it (the password
+ * check waited on the database) may have let further attempts in beside it, so its verdict is
+ * withheld: answered, the limit would no longer bound how many guesses reach the client.
+ */
+function refuseIfLapsed(ctx: TRPCContext, attempt: SignInAttempt): void {
+  if (ctx.now() >= attempt.expiresAt) {
+    throw new TRPCError({
+      code: "SERVICE_UNAVAILABLE",
+      message: "Sign-in took too long; try again",
+    });
   }
 }
 
@@ -109,18 +123,25 @@ export const accountRouter = createTRPCRouter({
       const attempt = await limitStep(ctx, () =>
         ctx.accountLimits.beforeSignIn(input.email, ctx.now()),
       );
+      const accounts = accountServiceFor(ctx);
       let result: SignedIn;
       try {
-        result = await accountServiceFor(ctx).signIn(input, ctx.authCookie.presented);
+        result = await accounts.signIn(input, ctx.authCookie.presented);
       } catch (error) {
         if (error instanceof InvalidCredentialsError) {
           await limitStep(ctx, () => attempt.failed(ctx.now()));
+          refuseIfLapsed(ctx, attempt);
           throw new TRPCError({ code: "UNAUTHORIZED", message: error.message, cause: error });
         }
-        await releaseAttempt(ctx, attempt);
+        await settleBestEffort(ctx, () => attempt.release());
         throw error;
       }
-      await releaseAttempt(ctx, attempt);
+      await settleBestEffort(ctx, () => attempt.succeeded());
+      if (ctx.now() >= attempt.expiresAt) {
+        // Too late to count: the new session is revoked before anyone learns the password was right.
+        await accounts.signOut(result.session.token);
+        refuseIfLapsed(ctx, attempt);
+      }
       return signedIn(ctx, result);
     }),
 

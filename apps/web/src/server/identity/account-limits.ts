@@ -29,9 +29,19 @@ export class RateLimitedError extends Error {
 
 /** One sign-in attempt that passed the limits and holds a reserved slot until it is settled. */
 export interface SignInAttempt {
+  /**
+   * When the reservation lapses. From then on the limits no longer count this attempt, so its
+   * verdict must not reach the client: an attempt settled this late is refused without one.
+   */
+  readonly expiresAt: Date;
   /** The password check failed with wrong credentials: the slot becomes a counted failure. */
   failed(at: Date): Promise<void>;
-  /** The attempt ended any other way (signed in, or an error): the slot is given back. */
+  /**
+   * The password was right. The address gets its reservation back, but a throttled email's spacing
+   * slot stays used: after five failures it is one attempt per minute, whatever its outcome.
+   */
+  succeeded(): Promise<void>;
+  /** The attempt ended before a password verdict (an error): everything it held is given back. */
   release(): Promise<void>;
 }
 
@@ -104,7 +114,8 @@ if last ~= nil and now - last < tonumber(ARGV[5]) then
   emailFailures = tonumber(email[1])
 end
 local emailPending = pending(KEYS[4])
-if emailFailures + emailPending >= tonumber(ARGV[4]) then
+local threshold = tonumber(ARGV[4])
+if emailFailures + emailPending >= threshold then
   -- Throttled: only the spacing's one slot is let through, and only once a failure set it.
   local slot = nil
   if emailFailures > 0 then
@@ -117,6 +128,10 @@ if emailFailures + emailPending >= tonumber(ARGV[4]) then
     return slot + tonumber(ARGV[6]) - now
   end
   -- This attempt takes the slot; the next waits a full spacing unless this one gives it back.
+  redis.call('HSET', KEYS[3], 'slot', ARGV[1], 'prevSlot', email[3], 'slotHolder', ARGV[8])
+elseif emailFailures > 0 and emailFailures + emailPending + 1 >= threshold then
+  -- This attempt reaches the threshold, so it takes the slot too: otherwise an attempt arriving
+  -- while it is unsettled would find the last failure's old slot free, and both would get through.
   redis.call('HSET', KEYS[3], 'slot', ARGV[1], 'prevSlot', email[3], 'slotHolder', ARGV[8])
 end
 redis.call('ZADD', KEYS[2], now, ARGV[8])
@@ -160,6 +175,17 @@ redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('ZREM', KEYS[4], ARGV[1])
 if redis.call('HGET', KEYS[3], 'slotHolder') == ARGV[1] then
   redis.call('HSET', KEYS[3], 'slot', redis.call('HGET', KEYS[3], 'prevSlot'))
+  redis.call('HDEL', KEYS[3], 'prevSlot', 'slotHolder')
+end
+return 0
+`;
+
+// KEYS as BEFORE_SIGN_IN. ARGV: reservation id.
+// A right password ends the reservations, but a spacing slot it took stays taken.
+const SIGN_IN_SUCCEEDED = `
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[4], ARGV[1])
+if redis.call('HGET', KEYS[3], 'slotHolder') == ARGV[1] then
   redis.call('HDEL', KEYS[3], 'prevSlot', 'slotHolder')
 end
 return 0
@@ -240,6 +266,7 @@ export function createAccountLimits({
           ]),
         );
         return {
+          expiresAt: new Date(at.getTime() + SIGN_IN_RESERVATION_MS),
           async failed(failedAt) {
             await run(SIGN_IN_FAILED, keys, [
               failedAt.getTime(),
@@ -247,6 +274,9 @@ export function createAccountLimits({
               SIGN_IN_EMAIL_QUIET_MS,
               reservation,
             ]);
+          },
+          async succeeded() {
+            await run(SIGN_IN_SUCCEEDED, keys, [reservation]);
           },
           async release() {
             await run(SIGN_IN_RELEASED, keys, [reservation]);

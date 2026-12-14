@@ -38,7 +38,7 @@ Kisebb döntések:
 - **Fail closed / fail open:** a limiter hibájakor elutasítunk, illetve beengedünk.
 - **Check-then-act race:** két lépés (ellenőrzés, módosítás) között más kérés is beléphet.
 - **Atomi Lua script:** a Redis egy scriptet megszakítás nélkül futtat, ezért az olvasás és írás egy lépés.
-- **Foglalás (reservation):** a próbálkozás előre lefoglalja a helyét, majd hibává alakul vagy visszaadja.
+- **Foglalás (reservation):** a próbálkozás előre lefoglalja a helyét, majd hibává alakul, sikerrel zárul vagy (verdikt előtti hibánál) visszaadja.
 - **Sorted set:** rendezett halmaz pontszámmal; itt a score a foglalás ideje, a `ZREMRANGEBYSCORE` a lejártakat törli.
 
 ## Mi romolhat el
@@ -49,6 +49,9 @@ Minden teszt az `apps/web/src/server/routers/account.test.ts` "rate limits" blok
 - **Fiókonkénti lassítás hibás:** "after 5 failures for one email: one attempt per minute from any IP, until 15 minutes pass without a failure".
 - **Párhuzamos kérések túllépik a határt:** "30 concurrent failed sign-ins from one IP: at most 20 reach the password check" és "...for one email from different IPs: at most 5".
 - **Sikeres belépés elhasznál egy helyet:** "a sign-in that succeeds gives its reserved attempt back to the address".
+- **A küszöböt elérő próbálkozás mellé egy másik is átcsúszik:** "after four failures and a quiet minute, of many concurrent attempts for one email only one reaches the password check" (`account-limits.test.ts`).
+- **Sikeres belépés visszaadja a percet:** "a successful sign-in while throttled uses up the minute: the next attempt is RATE_LIMITED".
+- **Lejárt foglalás mellett még válaszol a kérés:** "a sign-in with %s that outlives its reservation gets no verdict and no session" (a jelszó-ellenőrzés egy táblazáron vár 30 mp-en túl).
 - **Elveszett foglalás örökre blokkol:** "an attempt that is never settled holds its slot only for the reservation bound" (`account-limits.test.ts`).
 - **Regisztrációs limit:** "the 6th registration from one IP within an hour is RATE_LIMITED".
 - **Redis kiesése:** "while the rate-limit store is %s, sign-in and registration are refused and a signed-in session keeps working" (elérhetetlen és nem konfigurált esetre is).

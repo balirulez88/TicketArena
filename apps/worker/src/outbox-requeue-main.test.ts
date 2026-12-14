@@ -158,6 +158,13 @@ describe("parseRequeueCommand", () => {
     expect(() => parseRequeueCommand(valid.argv, {})).toThrow(/DATABASE_URL/);
   });
 
+  it("accepts the identity outbox", () => {
+    const argv = valid.argv.map((value, index) =>
+      valid.argv[index - 1] === "--service" ? "identity" : value,
+    );
+    expect(parseRequeueCommand(argv, valid.env)).toMatchObject({ service: "identity" });
+  });
+
   it("returns the validated command", () => {
     expect(parseRequeueCommand(valid.argv, valid.env)).toMatchObject({
       service: "payment",

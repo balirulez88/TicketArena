@@ -26,6 +26,7 @@ import {
 import { domainErrorData } from "./domain-error-data";
 import { parseAdmissionEnv, parseDatabaseEnv, parseSessionEnv } from "./env";
 import { ADMIN_COOKIE, verifyAdminCookieValue } from "./identity/admin-session";
+import { createResendLimit, type ResendLimit } from "./identity/confirmation-resend-limit";
 import { type CookieReader, createIdentityService, type Principal } from "./identity/identity";
 import {
   AUTH_COOKIE,
@@ -87,6 +88,12 @@ export interface TRPCContext {
    * directly; `createContextServices` always provides it.
    */
   readonly catalogCache?: CatalogCache | undefined;
+  /**
+   * Counts a user's confirmation-link resends (1 per 60 s, 5 per 24 h); rejects when its store
+   * cannot be used, and the resend is refused. Optional so a context built by hand need not have
+   * it; absent, resends are refused too (fail closed). `createContextServices` always provides it.
+   */
+  readonly confirmationResendLimit?: ResendLimit | undefined;
   /** Counts one catalog query of this request's client; never rejects. Used by `catalogProcedure`. */
   readonly catalogLimit: () => Promise<RateLimitDecision>;
   /**
@@ -216,6 +223,7 @@ export type ContextServices = Pick<
   | "workerHealth"
   | "queueStore"
   | "catalogCache"
+  | "confirmationResendLimit"
 > & {
   /** The context binds it to the request's headers. */
   readonly catalogLimit: CatalogLimit;
@@ -244,6 +252,7 @@ export function createContextServices({
     workerHealth: createLazyWorkerHealth({ readEnv, logger }),
     queueStore: createLazyQueueStore({ readEnv, logger, prefix: queuePrefix }),
     catalogCache: createCatalogCache({ readEnv, logger }),
+    confirmationResendLimit: createResendLimit({ readEnv, logger }),
   };
 }
 

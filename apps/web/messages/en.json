@@ -167,5 +167,18 @@
     "failed": "Something went wrong. Please try again.",
     "noAccount": "No account yet?",
     "haveAccount": "Already have an account?"
+  },
+  "EmailConfirmation": {
+    "title": "Confirm your email address",
+    "confirming": "Confirming your email address…",
+    "confirmed": "Your email address is confirmed.",
+    "toHome": "Go to the home page",
+    "tokenInvalid": "This link is invalid or has expired.",
+    "failed": "Something went wrong. Please try again.",
+    "reminderLabel": "Email confirmation",
+    "reminder": "Confirm your email address: we sent a link to {email}.",
+    "resend": "Send a new link",
+    "resent": "We sent a new link to {email}.",
+    "rateLimited": "You asked for a new link too recently. Please wait a little and try again."
   }
 }

@@ -32,7 +32,7 @@ describe("JetStream topology", () => {
       const days = (n: number) => n * 86_400_000 * 1_000_000;
 
       expect(main).toMatchObject({
-        subjects: ["seat", "hold", "order", "payment"].map((s) => `${root}.ta.${s}.>`),
+        subjects: ["seat", "hold", "order", "payment", "user"].map((s) => `${root}.ta.${s}.>`),
         retention: "limits",
         discard: "new",
         max_age: days(7),
@@ -167,7 +167,7 @@ describe("JetStream topology failures (TD-036)", () => {
     await bus.close();
 
     const main = await withManager((m) => m.streams.info(`${options.streamPrefix}TICKETARENA`));
-    expect(main.config.subjects).toHaveLength(4);
+    expect(main.config.subjects).toHaveLength(5);
     expect(main.config.max_bytes).toBe(1024 * 1024 * 1024);
   });
 

@@ -1,10 +1,10 @@
 import type { PrismaClient } from "@ticketarena/db";
 
 // The admin's read-only view over every service's outbox (ADR 0009: every integration event
-// starts as an outbox row, so the outboxes together are the event log). The three tables share
+// starts as an outbox row, so the outboxes together are the event log). The four tables share
 // one shape; the SQL runs against this closed list of names only, never against input.
 
-export const OUTBOX_SERVICES = ["booking", "payment", "notification"] as const;
+export const OUTBOX_SERVICES = ["booking", "payment", "notification", "identity"] as const;
 
 export type OutboxService = (typeof OUTBOX_SERVICES)[number];
 
@@ -12,6 +12,7 @@ const OUTBOX_TABLES: Readonly<Record<OutboxService, string>> = {
   booking: '"public"."outbox_events"',
   payment: '"payment"."outbox_events"',
   notification: '"notification"."outbox_events"',
+  identity: '"identity"."outbox_events"',
 };
 
 export interface FeedCursor {
@@ -46,7 +47,7 @@ export interface FeedQuery {
 
 /**
  * Entries in `(createdAt, id)` order, oldest first. Each branch reads its own index
- * `(createdAt, id)` up to `limit` rows, so the union never holds more than three pages.
+ * `(createdAt, id)` up to `limit` rows, so the union never holds more than four pages.
  *
  * `createdAt` is the writing transaction's start, so a row can commit after a later-stamped one
  * has been read: a poll that has moved its cursor past it does not show it. The feed is a view for
@@ -107,5 +108,10 @@ export async function measureOutboxLags(
     const oldest = rows.find((row) => row.service === service)?.oldest ?? null;
     return oldest === null ? 0 : Math.max(0, now.getTime() - oldest.getTime());
   };
-  return { booking: lag("booking"), payment: lag("payment"), notification: lag("notification") };
+  return {
+    booking: lag("booking"),
+    payment: lag("payment"),
+    notification: lag("notification"),
+    identity: lag("identity"),
+  };
 }

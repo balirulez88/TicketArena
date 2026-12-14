@@ -24,3 +24,7 @@ export {
 export { type PaymentRefundedPayload, paymentRefundedPayloadSchema } from "./payment-refunded";
 export { type PaymentSucceededPayload, paymentSucceededPayloadSchema } from "./payment-succeeded";
 export { type SeatHeldPayload, seatHeldPayloadSchema } from "./seat-held";
+export {
+  type UserVerificationRequestedPayload,
+  userVerificationRequestedPayloadSchema,
+} from "./user-verification-requested";

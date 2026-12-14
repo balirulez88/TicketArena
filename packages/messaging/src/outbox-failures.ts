@@ -221,10 +221,11 @@ export async function measureOutboxFailures(options: {
       failedTransitions: row?.transitions ?? 0,
     };
   };
-  const [booking, payment, notification] = await Promise.all([
+  const [booking, payment, notification, identity] = await Promise.all([
     measure("booking"),
     measure("payment"),
     measure("notification"),
+    measure("identity"),
   ]);
-  return { booking, payment, notification };
+  return { booking, payment, notification, identity };
 }

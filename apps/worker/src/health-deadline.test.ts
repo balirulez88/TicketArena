@@ -67,7 +67,10 @@ describe("worker /health probe deadlines", () => {
       expect(body).toEqual({
         status: "ok",
         redis: "ok",
-        outbox: { alert: false, services: { booking: zero, payment: zero, notification: zero } },
+        outbox: {
+          alert: false,
+          services: { booking: zero, payment: zero, notification: zero, identity: zero },
+        },
         delivery: "unavailable",
       });
       expect(elapsedMs).toBeLessThan(1000);

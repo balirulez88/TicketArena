@@ -182,6 +182,13 @@ describe("parseRepublishCommand", () => {
     expect(() => parseRepublishCommand(argv, {}, now)).toThrow(/DATABASE_URL/);
   });
 
+  it("accepts the identity outbox", () => {
+    const identity = argv.map((value, index) =>
+      argv[index - 1] === "--service" ? "identity" : value,
+    );
+    expect(parseRepublishCommand(identity, env, now)).toMatchObject({ service: "identity" });
+  });
+
   it("returns the validated command with the range as dates", () => {
     expect(parseRepublishCommand(argv, env, now)).toEqual({
       databaseUrl: env.DATABASE_URL,

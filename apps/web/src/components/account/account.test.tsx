@@ -228,7 +228,7 @@ describe("RegisterForm", () => {
 
     await waitFor(() => expect(navigation.pushed).toEqual(["/en"]));
     expect(callsTo("account.register")).toEqual([
-      { email: "alice@example.com", password: "correct horse battery" },
+      { email: "alice@example.com", password: "correct horse battery", locale: "en" },
     ]);
   });
 

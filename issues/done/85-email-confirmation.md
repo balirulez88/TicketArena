@@ -15,7 +15,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** 83
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-14 on devflow/run-202612132034-g85 (run 202612132034)
 
 - [ ] A registration yields exactly one `user.verification_requested` outbox row and, through the Notification consumer, exactly one mock email record for that address, also when the message is delivered twice
 - [ ] Redeeming a valid token confirms the email (`session.whoami` reports it confirmed)

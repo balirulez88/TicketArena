@@ -10,6 +10,7 @@ import {
   paymentRefundedPayloadSchema,
   paymentRefundRequestedPayloadSchema,
   paymentSucceededPayloadSchema,
+  userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import type { ConsumerRunnerOptions, MessageSchema } from "@ticketarena/messaging";
@@ -39,6 +40,7 @@ const ENVELOPE_SCHEMAS = {
   "ta.payment.failed": { 1: envelopeSchema(paymentFailedPayloadSchema) },
   "ta.payment.refund_requested": { 1: envelopeSchema(paymentRefundRequestedPayloadSchema) },
   "ta.payment.refunded": { 1: envelopeSchema(paymentRefundedPayloadSchema) },
+  "ta.user.verification_requested": { 1: envelopeSchema(userVerificationRequestedPayloadSchema) },
 } satisfies Record<string, Readonly<Record<number, MessageSchema>>>;
 
 type ConsumedSubject = keyof typeof ENVELOPE_SCHEMAS;
@@ -65,7 +67,8 @@ export interface ServiceConsumerDeps {
 /**
  * The durable consumers of the payment saga: mock Payment (captures and refunds), the booking saga
  * (payment results and refunds), then mock Notification for confirmations, cancellations,
- * expiries and refunds initiated and completed (spec: Messaging).
+ * expiries, refunds initiated and completed (spec: Messaging), and email confirmation links
+ * (identity's `user.verification_requested`).
  */
 export function createServiceConsumers(
   deps: ServiceConsumerDeps,
@@ -151,6 +154,12 @@ export function createServiceConsumers(
       service: "notification",
       consumer: "notification-refunded",
       ...subscribedTo("ta.payment.refunded"),
+      ...notificationSteps,
+    },
+    {
+      service: "notification",
+      consumer: "notification-verification",
+      ...subscribedTo("ta.user.verification_requested"),
       ...notificationSteps,
     },
   ];

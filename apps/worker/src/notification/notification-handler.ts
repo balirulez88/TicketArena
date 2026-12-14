@@ -7,6 +7,7 @@ import {
   paymentRefundedPayloadSchema,
   paymentRefundRequestedPayloadSchema,
   silentLogger,
+  userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
 import type { ConsumerRunnerOptions, ReceivedMessage } from "@ticketarena/messaging";
@@ -22,7 +23,7 @@ export interface NotificationHandlerDeps {
   readonly logger?: Logger;
 }
 
-/** The events this service tells the buyer about, each with the template it is sent with. */
+/** The events this service tells a buyer or user about, each with the template it is sent with. */
 const notifiedEnvelope = z.discriminatedUnion("type", [
   envelopeSchema(orderConfirmedPayloadSchema).extend({
     type: z.literal("order.confirmed"),
@@ -33,6 +34,9 @@ const notifiedEnvelope = z.discriminatedUnion("type", [
     type: z.literal("payment.refund_requested"),
   }),
   envelopeSchema(paymentRefundedPayloadSchema).extend({ type: z.literal("payment.refunded") }),
+  envelopeSchema(userVerificationRequestedPayloadSchema).extend({
+    type: z.literal("user.verification_requested"),
+  }),
 ]);
 const TEMPLATES = {
   "order.confirmed": "order-confirmation",
@@ -40,6 +44,7 @@ const TEMPLATES = {
   "order.cancelled": "order-cancellation",
   "payment.refund_requested": "refund-initiated",
   "payment.refunded": "refund-completed",
+  "user.verification_requested": "email-verification",
 } as const;
 
 /** One email always; an SMS only when the buyer gave a phone number. */
@@ -54,6 +59,25 @@ function deliveryTargets(contact: {
 }
 
 type NotifiedEnvelope = z.infer<typeof notifiedEnvelope>;
+
+/**
+ * Who hears about the event, or `undefined` when no one can: an order's buyer (email, plus SMS
+ * when they gave a phone), or the user whose address is to be confirmed (email only).
+ */
+function contactOf(
+  notified: NotifiedEnvelope,
+): { readonly email: string; readonly phone?: string | undefined } | undefined {
+  return notified.type === "user.verification_requested"
+    ? { email: notified.payload.email }
+    : notified.payload.contact;
+}
+
+/** Ids for the log line: never the address or the link, which carries a usable token. */
+function logFieldsOf(notified: NotifiedEnvelope): Record<string, string> {
+  return notified.type === "user.verification_requested"
+    ? { userId: notified.payload.userId }
+    : { orderId: notified.payload.orderId };
+}
 
 /**
  * What makes two events the same message to the buyer. A refund step is one message per payment:
@@ -81,8 +105,9 @@ export type NotificationConsumerSteps = Required<
 
 /**
  * The mock Notification service. It learns everything from `order.confirmed`,
- * `order.cancelled`, `order.expired`, `payment.refund_requested` (refund initiated) and
- * `payment.refunded` (refund completed) (ADR 0009). Spread the result into a consumer runner bound
+ * `order.cancelled`, `order.expired`, `payment.refund_requested` (refund initiated),
+ * `payment.refunded` (refund completed) and identity's `user.verification_requested` (the email
+ * confirmation link) (ADR 0009). No real email is sent: the provider is the delivery boundary. Spread the result into a consumer runner bound
  * to `service: "notification"`.
  *
  * Three steps, and the provider call is in none of the transactions (TD-051): awaited inside the
@@ -198,14 +223,11 @@ export function createNotificationHandler(
     const notified = notifiedEnvelope.parse(JSON.parse(message.data));
     const template = TEMPLATES[notified.type];
     const key = dedupeKey(notified);
-    const contact = notified.payload.contact;
+    const contact = contactOf(notified);
     // Only an `unknown_order` refund has no contact: the order and its buyer are gone, so there is
     // no one to tell. Acked, not retried; no redelivery could ever supply a recipient.
     if (contact === undefined) {
-      logger.info(
-        { orderId: notified.payload.orderId, template },
-        "notification skipped: no contact",
-      );
+      logger.info({ ...logFieldsOf(notified), template }, "notification skipped: no contact");
       return;
     }
     for (const { channel, recipient } of deliveryTargets(contact)) {
@@ -238,11 +260,7 @@ export function createNotificationHandler(
     });
     if (sent.count > 0) {
       logger.info(
-        {
-          orderId: notified.payload.orderId,
-          template: TEMPLATES[notified.type],
-          channels: sent.count,
-        },
+        { ...logFieldsOf(notified), template: TEMPLATES[notified.type], channels: sent.count },
         "notification sent",
       );
     }

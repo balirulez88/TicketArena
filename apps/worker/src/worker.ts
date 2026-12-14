@@ -263,7 +263,7 @@ async function startLoops(options: WorkerOptions, started: StartedLoops): Promis
   const loggerOption = options.logger === undefined ? {} : { logger: options.logger };
 
   // One relay per service outbox (ADR 0009).
-  for (const service of ["booking", "payment", "notification"] as const) {
+  for (const service of ["booking", "payment", "notification", "identity"] as const) {
     const relay = createOutboxRelay({
       bus: options.bus,
       prisma: options.prisma,

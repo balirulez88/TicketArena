@@ -1,5 +1,7 @@
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
+import type { Locale } from "../../i18n/routing";
+import { issueConfirmation } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
 import { createSession, type IssuedSession, revokeSession } from "./user-sessions";
 
@@ -36,6 +38,11 @@ export interface Credentials {
   readonly password: string;
 }
 
+/** A registration: the credentials, and the language its confirmation link opens in. */
+export interface Registration extends Credentials {
+  readonly locale: Locale;
+}
+
 export interface SignedIn {
   readonly userId: string;
   readonly email: string;
@@ -52,8 +59,11 @@ export interface SignedIn {
  * Nothing here logs a password, a token or a hash; log lines carry ids only.
  */
 export interface AccountService {
-  /** Creates an unconfirmed account and signs it in; `EmailTakenError` for a known address. */
-  register(credentials: Credentials, presentedToken: string | undefined): Promise<SignedIn>;
+  /**
+   * Creates an unconfirmed account, signs it in and issues its confirmation link, all in one
+   * transaction; `EmailTakenError` for a known address.
+   */
+  register(registration: Registration, presentedToken: string | undefined): Promise<SignedIn>;
   /** `InvalidCredentialsError` for an unknown email and a wrong password alike. */
   signIn(credentials: Credentials, presentedToken: string | undefined): Promise<SignedIn>;
   /** Revokes the presented session; a missing, unknown or ended one is a no-op. */
@@ -68,9 +78,9 @@ export interface AccountServiceConfig {
 
 export function createAccountService({ db, now, logger }: AccountServiceConfig): AccountService {
   return {
-    async register(credentials, presentedToken) {
-      const email = normalizeEmail(credentials.email);
-      const passwordHash = await hashPassword(credentials.password);
+    async register(registration, presentedToken) {
+      const email = normalizeEmail(registration.email);
+      const passwordHash = await hashPassword(registration.password);
       const at = now();
       const userId = crypto.randomUUID();
       const session = await db().$transaction(async (tx) => {
@@ -84,6 +94,7 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
           throw new EmailTakenError();
         }
         await revokeSession(tx, presentedToken, at);
+        await issueConfirmation(tx, { userId, email, locale: registration.locale, now: at });
         return createSession(tx, userId, at);
       });
       logger.info({ userId }, "account registered");

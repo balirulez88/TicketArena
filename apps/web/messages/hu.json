@@ -167,5 +167,18 @@
     "failed": "Valami hiba történt. Próbáld újra.",
     "noAccount": "Még nincs fiókod?",
     "haveAccount": "Van már fiókod?"
+  },
+  "EmailConfirmation": {
+    "title": "E-mail-cím megerősítése",
+    "confirming": "Az e-mail-címed megerősítése folyamatban…",
+    "confirmed": "Az e-mail-címedet megerősítetted.",
+    "toHome": "Tovább a főoldalra",
+    "tokenInvalid": "Ez a link érvénytelen vagy lejárt.",
+    "failed": "Valami hiba történt. Próbáld újra.",
+    "reminderLabel": "E-mail-cím megerősítése",
+    "reminder": "Erősítsd meg az e-mail-címedet: küldtünk egy linket ide: {email}.",
+    "resend": "Új link küldése",
+    "resent": "Új linket küldtünk ide: {email}.",
+    "rateLimited": "Túl nemrég kértél új linket. Várj egy kicsit, és próbáld újra."
   }
 }

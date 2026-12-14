@@ -11,7 +11,7 @@ and its history stay where the business transaction wrote them.
 
 - **Log line**, once per row, at `error`, from the worker's `outbox-relay` component:
   `outbox event FAILED: permanent publish failures reached the cap`, with `service`
-  (`booking`, `payment` or `notification`), `outboxId`, `aggregateType`, `aggregateId`, `eventType`,
+  (`booking`, `payment`, `notification` or `identity`), `outboxId`, `aggregateType`, `aggregateId`, `eventType`,
   `attempts` and `lastError`. The payload is never logged.
 - **Health flag**: the worker's `GET /health` has `outbox.alert: true` while any row is `FAILED`, and
   per service `failed` (rows now `FAILED`), `oldestFailedAgeMs` (how long the oldest has waited) and
@@ -20,7 +20,7 @@ and its history stay where the business transaction wrote them.
 ## 2. Find and inspect the row
 
 The outbox table is `outbox_events` in the service's schema (`public` for booking, `payment`,
-`notification`):
+`notification`, `identity`):
 
 ```sql
 SELECT "id", "aggregateType", "aggregateId", "eventType", "attempts", "permanentFailures",

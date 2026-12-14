@@ -62,7 +62,10 @@ describe("worker /health outbox failures", () => {
         status: 200,
         body: {
           status: "ok",
-          outbox: { alert: false, services: { booking: zero, payment: zero, notification: zero } },
+          outbox: {
+            alert: false,
+            services: { booking: zero, payment: zero, notification: zero, identity: zero },
+          },
         },
       });
     } finally {
@@ -93,6 +96,7 @@ describe("worker /health outbox failures", () => {
             booking: { failed: 1, failedTransitions: 1 },
             payment: zero,
             notification: zero,
+            identity: zero,
           },
         },
       });

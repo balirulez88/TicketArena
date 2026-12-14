@@ -4,7 +4,7 @@ import { z } from "zod";
 
 const republishSchema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
-  service: z.enum(["booking", "payment", "notification"]),
+  service: z.enum(["booking", "payment", "notification", "identity"]),
   from: z.iso.datetime({ offset: true }),
   to: z.iso.datetime({ offset: true }),
   operator: z.string().trim().min(1),
@@ -13,7 +13,7 @@ const republishSchema = z.object({
 
 export interface RepublishCommand {
   readonly databaseUrl: string;
-  readonly service: "booking" | "payment" | "notification";
+  readonly service: "booking" | "payment" | "notification" | "identity";
   readonly publishedFrom: Date;
   readonly publishedTo: Date;
   readonly operator: string;
@@ -21,7 +21,7 @@ export interface RepublishCommand {
 }
 
 /**
- * Validates `outbox:republish --service <booking|payment|notification> --from <ISO time>
+ * Validates `outbox:republish --service <booking|payment|notification|identity> --from <ISO time>
  * --to <ISO time> --operator <name> --reason <text>` and its `DATABASE_URL`, naming every bad
  * field at once. The range is on `publishedAt`, `from` inclusive and `to` exclusive.
  *
@@ -48,7 +48,7 @@ export function parseRepublishCommand(
   const result = republishSchema.safeParse({ ...values, DATABASE_URL: env["DATABASE_URL"] });
   if (!result.success) {
     throw new Error(
-      `Usage: outbox:republish --service <booking|payment|notification> --from <ISO time> --to <ISO time> --operator <name> --reason <text>\n${z.prettifyError(result.error)}`,
+      `Usage: outbox:republish --service <booking|payment|notification|identity> --from <ISO time> --to <ISO time> --operator <name> --reason <text>\n${z.prettifyError(result.error)}`,
     );
   }
   const publishedFrom = new Date(result.data.from);

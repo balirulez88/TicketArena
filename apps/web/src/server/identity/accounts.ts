@@ -28,6 +28,19 @@ export class InvalidCredentialsError extends Error {
   }
 }
 
+/**
+ * A sign-in whose password was right but whose deadline passed before its session was committed.
+ * Nothing was written: the presented session is still live and no new one exists.
+ */
+export class SignInLapsedError extends Error {
+  readonly code = "SIGN_IN_LAPSED";
+
+  constructor() {
+    super("SIGN_IN_LAPSED: the sign-in finished after its deadline");
+    this.name = "SignInLapsedError";
+  }
+}
+
 /** The stored form of an address: trimmed and lower-cased, so one address is one account. */
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -64,8 +77,16 @@ export interface AccountService {
    * transaction; `EmailTakenError` for a known address.
    */
   register(registration: Registration, presentedToken: string | undefined): Promise<SignedIn>;
-  /** `InvalidCredentialsError` for an unknown email and a wrong password alike. */
-  signIn(credentials: Credentials, presentedToken: string | undefined): Promise<SignedIn>;
+  /**
+   * `InvalidCredentialsError` for an unknown email and a wrong password alike. With a `deadline`,
+   * a right password whose session rotation would commit at or after it throws
+   * `SignInLapsedError` and changes nothing.
+   */
+  signIn(
+    credentials: Credentials,
+    presentedToken: string | undefined,
+    deadline?: Date,
+  ): Promise<SignedIn>;
   /** Revokes the presented session; a missing, unknown or ended one is a no-op. */
   signOut(presentedToken: string | undefined): Promise<void>;
 }
@@ -101,7 +122,7 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
       return { userId, email, emailVerified: false, session };
     },
 
-    async signIn(credentials, presentedToken) {
+    async signIn(credentials, presentedToken, deadline) {
       const user = await db().user.findUnique({
         where: { email: normalizeEmail(credentials.email) },
       });
@@ -112,7 +133,14 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
       const at = now();
       const session = await db().$transaction(async (tx) => {
         await revokeSession(tx, presentedToken, at);
-        return createSession(tx, user.id, at);
+        const issued = await createSession(tx, user.id, at);
+        // Checked last, inside the transaction: a rotation that commits did so before the
+        // deadline, and a late one rolls back, so a lapsed attempt leaves the presented session
+        // live and its outcome unobservable.
+        if (deadline !== undefined && now() >= deadline) {
+          throw new SignInLapsedError();
+        }
+        return issued;
       });
       logger.info({ userId: user.id }, "signed in");
       return {

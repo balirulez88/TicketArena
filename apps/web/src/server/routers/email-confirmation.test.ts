@@ -37,10 +37,13 @@ const logger: Logger = {
 };
 
 let prefix = "";
+/** The sign-in and registration limits' own namespace, so this file's many registrations never meet them. */
+let accountLimitPrefix = "";
 
 beforeEach(() => {
   vi.stubEnv("SESSION_SECRET", SESSION_SECRET);
   prefix = `${upstash.prefix}${randomUUID()}:`;
+  accountLimitPrefix = `${upstash.prefix}${randomUUID()}:`;
   logLines = [];
 });
 
@@ -65,7 +68,7 @@ function server(
   const { env = upstashEnv(), ...limits } = options;
   const config = { readEnv: () => env, logger };
   const services = {
-    ...createContextServices(config),
+    ...createContextServices({ ...config, rateLimitPrefix: accountLimitPrefix }),
     confirmationResendLimit: createResendLimit(config, { prefix, timeoutMs: 10_000, ...limits }),
   };
   const createContext = createTRPCContextFactory(booking, services);

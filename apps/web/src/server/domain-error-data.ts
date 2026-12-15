@@ -17,12 +17,9 @@ import {
 } from "@ticketarena/booking";
 import type { TRPCError } from "@trpc/server";
 import { CatalogRateLimitedError } from "./catalog-rate-limit";
+import { RateLimitedError } from "./identity/account-limits";
 import { EmailTakenError, InvalidCredentialsError } from "./identity/accounts";
-import {
-  AuthRequiredError,
-  RateLimitedError,
-  TokenInvalidError,
-} from "./identity/email-confirmation";
+import { AuthRequiredError, TokenInvalidError } from "./identity/email-confirmation";
 
 /**
  * The domain errors the routers map to a `TRPCError` (always as its `cause`). An explicit list on

@@ -13,6 +13,7 @@ import { SignJWT } from "jose";
 import { beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Principal } from "../identity/identity";
 import { createLazyQueueStore } from "../queue-store";
+import { noAccountLimits } from "../testing/account-limits";
 import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import { createCaller } from "./_app";
@@ -104,6 +105,7 @@ function caller(principal: Principal, now: Date = NOW) {
     queueStore: () => queueStore(),
     random: { next: () => 0.5 },
     authCookie: noAuthCookie,
+    accountLimits: noAccountLimits,
     admissionTokens: browser.admissionTokens(principal.sessionId, now),
   });
 }

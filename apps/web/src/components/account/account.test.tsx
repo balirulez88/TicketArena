@@ -260,6 +260,23 @@ describe("RegisterForm", () => {
     );
     expect(navigation.pushed).toEqual([]);
   });
+
+  test("says when there were too many registrations, in Hungarian on a Hungarian page", async () => {
+    answers["account.register"] = {
+      error: { code: "TOO_MANY_REQUESTS", httpStatus: 429, domainCode: "RATE_LIMITED" },
+    };
+    renderWithApi(<RegisterForm />, "hu");
+    const form = screen.getByRole("form", { name: "Fiók létrehozása" });
+
+    fill(form, /^E-mail-cím/, "alice@example.com");
+    fill(form, /^Jelszó/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Regisztráció" }));
+
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Túl sok próbálkozás. Várj egy kicsit, és próbáld újra később.",
+    );
+    expect(navigation.pushed).toEqual([]);
+  });
 });
 
 describe("SignInForm", () => {
@@ -293,5 +310,54 @@ describe("SignInForm", () => {
       "Hibás e-mail-cím vagy jelszó.",
     );
     expect(navigation.pushed).toEqual([]);
+  });
+
+  test("says when there were too many attempts", async () => {
+    answers["account.signIn"] = {
+      error: { code: "TOO_MANY_REQUESTS", httpStatus: 429, domainCode: "RATE_LIMITED" },
+    };
+    renderWithApi(<SignInForm />);
+    const form = screen.getByRole("form", { name: "Sign in" });
+
+    fill(form, /^Email/, "alice@example.com");
+    fill(form, /^Password/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Sign in" }));
+
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Too many attempts. Wait a little and try again later.",
+    );
+    expect(navigation.pushed).toEqual([]);
+  });
+
+  test("answers too many attempts in Hungarian on a Hungarian page", async () => {
+    answers["account.signIn"] = {
+      error: { code: "TOO_MANY_REQUESTS", httpStatus: 429, domainCode: "RATE_LIMITED" },
+    };
+    renderWithApi(<SignInForm />, "hu");
+    const form = screen.getByRole("form", { name: "Bejelentkezés" });
+
+    fill(form, /^E-mail-cím/, "alice@example.com");
+    fill(form, /^Jelszó/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Bejelentkezés" }));
+
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Túl sok próbálkozás. Várj egy kicsit, és próbáld újra később.",
+    );
+  });
+
+  test("says registration is rate limited in English too", async () => {
+    answers["account.register"] = {
+      error: { code: "TOO_MANY_REQUESTS", httpStatus: 429, domainCode: "RATE_LIMITED" },
+    };
+    renderWithApi(<RegisterForm />);
+    const form = screen.getByRole("form", { name: "Create an account" });
+
+    fill(form, /^Email/, "alice@example.com");
+    fill(form, /^Password/, "correct horse battery");
+    fireEvent.click(within(form).getByRole("button", { name: "Register" }));
+
+    expect((await within(form).findByRole("alert")).textContent).toBe(
+      "Too many attempts. Wait a little and try again later.",
+    );
   });
 });

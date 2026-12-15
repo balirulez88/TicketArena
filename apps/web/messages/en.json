@@ -164,6 +164,7 @@
     "passwordInvalid": "The password must be {min} to {max} characters long.",
     "emailTaken": "An account with this email already exists. Sign in instead.",
     "invalidCredentials": "Wrong email or password.",
+    "rateLimited": "Too many attempts. Wait a little and try again later.",
     "failed": "Something went wrong. Please try again.",
     "noAccount": "No account yet?",
     "haveAccount": "Already have an account?"

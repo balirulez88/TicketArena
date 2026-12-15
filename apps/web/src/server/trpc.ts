@@ -25,6 +25,11 @@ import {
 } from "./catalog-rate-limit";
 import { domainErrorData } from "./domain-error-data";
 import { parseAdmissionEnv, parseDatabaseEnv, parseSessionEnv } from "./env";
+import {
+  type AccountLimits,
+  type AccountLimitsFor,
+  createAccountLimits,
+} from "./identity/account-limits";
 import { ADMIN_COOKIE, verifyAdminCookieValue } from "./identity/admin-session";
 import { createResendLimit, type ResendLimit } from "./identity/confirmation-resend-limit";
 import { type CookieReader, createIdentityService, type Principal } from "./identity/identity";
@@ -115,6 +120,11 @@ export interface TRPCContext {
   readonly admissionTokens: AdmissionTokens;
   /** The request's `ta_auth` cookie, read and replaced only by the account procedures. */
   readonly authCookie: AuthCookie;
+  /**
+   * The sign-in and registration limits of this request's client address. They fail closed: a
+   * step rejects when the store is unavailable, and the account procedures then refuse.
+   */
+  readonly accountLimits: AccountLimits;
 }
 
 export interface BookingComposition {
@@ -227,6 +237,8 @@ export type ContextServices = Pick<
 > & {
   /** The context binds it to the request's headers. */
   readonly catalogLimit: CatalogLimit;
+  /** The context binds it to the request's headers. */
+  readonly accountLimits: AccountLimitsFor;
 };
 
 export interface ContextServicesConfig {
@@ -234,6 +246,8 @@ export interface ContextServicesConfig {
   readonly logger: Logger;
   /** Key prefix of the waiting-room keys; production uses none. */
   readonly queuePrefix?: string;
+  /** Key prefix of the sign-in and registration limits; production uses none. */
+  readonly rateLimitPrefix?: string;
 }
 
 /** The services one process shares across requests, over one environment and one logger. */
@@ -241,6 +255,7 @@ export function createContextServices({
   readEnv,
   logger,
   queuePrefix = "",
+  rateLimitPrefix = "",
 }: ContextServicesConfig): ContextServices {
   return {
     logger,
@@ -249,6 +264,7 @@ export function createContextServices({
     metricsReset: createLazyMetricsReset({ readEnv, logger }),
     rateLimiter: createLazyAdminRateLimiter({ readEnv, logger }),
     catalogLimit: createCatalogLimit({ readEnv, logger }),
+    accountLimits: createAccountLimits({ readEnv, logger, prefix: rateLimitPrefix }),
     workerHealth: createLazyWorkerHealth({ readEnv, logger }),
     queueStore: createLazyQueueStore({ readEnv, logger, prefix: queuePrefix }),
     catalogCache: createCatalogCache({ readEnv, logger }),
@@ -313,6 +329,7 @@ async function buildContext(
     bookingTimeouts: booking.timeouts,
     ...services,
     catalogLimit: () => services.catalogLimit(req.headers),
+    accountLimits: services.accountLimits(req.headers),
     random,
     admissionTokens: createAdmissionTokens({
       secret: () => parseAdmissionEnv(process.env).ADMISSION_SECRET,

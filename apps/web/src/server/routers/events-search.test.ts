@@ -8,6 +8,7 @@ import { createTRPCClient, httpBatchLink } from "@trpc/client";
 import { TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { beforeAll, describe, expect, test } from "vitest";
+import { noAccountLimits } from "../testing/account-limits";
 import { noAuthCookie } from "../testing/auth-cookie";
 import { rejectionOf, WIRE_URL, wireFetch } from "../testing/wire-client";
 import type { TRPCContext } from "../trpc";
@@ -24,6 +25,7 @@ function context(): TRPCContext {
     principal: { kind: "guest", sessionId: "0123456789abcdef0123456789abcdef" },
     isAdmin: false,
     authCookie: noAuthCookie,
+    accountLimits: noAccountLimits,
     bookingTimeouts: DEFAULT_BOOKING_TIMEOUTS,
     db,
     logger: silentLogger,

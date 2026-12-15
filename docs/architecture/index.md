@@ -87,6 +87,33 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   revokes the presented session (a missing or ended one is a no-op) and clears the cookie; the
   user's other sessions keep working. Procedures reach the cookie only through `ctx.authCookie`
   (`presented`, `issue`, `clear`); the token never appears in a response body.
+- **Sign-in and registration rate limits** (`identity/account-limits.ts`, `ctx.accountLimits`):
+  on the shared Upstash store, one atomic Lua script per step, decided by the app clock
+  (`ctx.now`; key expiry only collects ended windows). Sign-in: an address that failed 20 times in
+  a 15-minute window (fixed, from its first failure) is refused, even with the right password;
+  after 5 failures for one email, one attempt per minute for that email from any address, until
+  15 minutes pass without a failure (no hard lockout). Registration: 5 per address per hour
+  (fixed window; a taken email counts). The check runs before the password is verified or hashed;
+  only `INVALID_CREDENTIALS` is counted as a failure. So that concurrent attempts cannot all pass
+  the check before any is counted, the sign-in check also reserves the attempt in the same script
+  (a sorted set per address and per email, scored by the app clock) and counts failures plus open
+  reservations against each limit. Once an email is throttled, an attempt takes its one spacing
+  slot, and so does the attempt that reaches the threshold. After the password check the attempt
+  becomes a failure, succeeds (its reservations end, a spacing slot it took stays used), or is
+  released (an error before a verdict, which also hands back a spacing slot it took). A
+  reservation expires after `SIGN_IN_RESERVATION_MS` (30 s), whether the request died or still
+  runs; an attempt that settles after that gets no verdict (`SERVICE_UNAVAILABLE`), so a slow
+  database cannot let more guesses be answered than the limits allow. The reservation's end is the
+  sign-in's deadline: the session rotation checks it as its transaction's last step and rolls back
+  when late, so a lapsed right password neither revokes the presented `ta_auth` nor issues one.
+  A lapsed attempt counts as a failure whatever its password, so the limits' next refusal and its
+  `retryAfterMs` do not tell a right password from a wrong one either. A refusal is `TOO_MANY_REQUESTS` /
+  `RATE_LIMITED` with `retryAfterMs`; the forms show it in both languages. The address is the
+  catalog limit's trusted one (`x-vercel-forwarded-for`, only on Vercel); without it every client
+  shares one `unknown` bucket. Keys hold SHA-256 digests, never an address or an email. **Fail
+  closed**, like the admin login: when the store is unreachable or not configured, sign-in and
+  registration answer `SERVICE_UNAVAILABLE` (logged), while existing sessions, which live in
+  Postgres, keep resolving.
 - **Email confirmation** (`identity/email-confirmation.ts`, `identity/confirmation-resend-limit.ts`):
   registration takes an optional `locale` (`en` default) and, in its transaction, issues a
   confirmation token (random 256-bit, only its SHA-256 in `identity.email_verification_tokens`,
@@ -145,7 +172,8 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   and hand it to the booking service; they are the only booking procedures that do, and with the
   metrics unconfigured they book uncounted instead of failing
   ([database](../database/index.md)). The lazy dependencies (`metrics`, `metricsReader`,
-  `metricsReset`, `rateLimiter`, `catalogLimit`, `queueStore`, `confirmationResendLimit`) and the logger are one `ContextServices` per process
+  `metricsReset`, `rateLimiter`, `catalogLimit`, `accountLimits`, `queueStore`,
+  `confirmationResendLimit`) and the logger are one `ContextServices` per process
   (`createContextServices` over `process.env`); `createTRPCContextFactory(booking, services)` lets
   a test build the real context over its own environment.
 - **Admin access** (`identity/admin-session.ts`, `identity/admin-login.ts`): separate from the

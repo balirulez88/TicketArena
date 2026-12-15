@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
 import type { Locale } from "../../i18n/routing";
+import { RateLimitedError } from "./account-limits";
 import { type ResendLimit, ResendLimitUnavailableError } from "./confirmation-resend-limit";
 import { hashSessionToken, newSessionToken } from "./user-sessions";
 
@@ -23,16 +24,6 @@ export class TokenInvalidError extends Error {
   constructor() {
     super("TOKEN_INVALID: the link is invalid or has expired");
     this.name = "TokenInvalidError";
-  }
-}
-
-/** A refused resend; `retryAfterMs` is when the window that refused it ends. */
-export class RateLimitedError extends Error {
-  readonly code = "RATE_LIMITED";
-
-  constructor(readonly retryAfterMs: number) {
-    super(`RATE_LIMITED: too many requests; retry in ${retryAfterMs} ms`);
-    this.name = "RateLimitedError";
   }
 }
 

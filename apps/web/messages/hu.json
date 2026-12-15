@@ -164,6 +164,7 @@
     "passwordInvalid": "A jelszónak {min}–{max} karakter hosszúnak kell lennie.",
     "emailTaken": "Ezzel az e-mail-címmel már van fiók. Jelentkezz be inkább.",
     "invalidCredentials": "Hibás e-mail-cím vagy jelszó.",
+    "rateLimited": "Túl sok próbálkozás. Várj egy kicsit, és próbáld újra később.",
     "failed": "Valami hiba történt. Próbáld újra.",
     "noAccount": "Még nincs fiókod?",
     "haveAccount": "Van már fiókod?"

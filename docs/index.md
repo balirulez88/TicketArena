@@ -126,7 +126,10 @@ below shows what is built.
   (on several devices) and signs out. A sign-in issues a fresh `ta_auth` cookie (a random token
   whose SHA-256 is a row of `identity.user_sessions`, 30-day absolute expiry) and revokes the
   session the browser presented; `ta_session` alone authenticates nothing. A taken email is
-  refused as `EMAIL_TAKEN`, a failed sign-in is `INVALID_CREDENTIALS` either way. Pages
+  refused as `EMAIL_TAKEN`, a failed sign-in is `INVALID_CREDENTIALS` either way. Sign-in (20
+  failures per IP per 15 min; after 5 failures for an email, one attempt per minute for it) and
+  registration (5 per IP per hour) are rate-limited in Upstash (`RATE_LIMITED`) and fail closed
+  while it is unavailable; signed-in sessions keep working. Pages
   `/[locale]/sign-in` and `/[locale]/register`; the header shows sign-in / register or the user
   with sign-out. Email confirmation: registration issues a single-use confirmation token (only its
   hash stored, valid 24 hours) and writes `user.verification_requested` (address and site-relative

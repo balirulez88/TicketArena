@@ -144,8 +144,10 @@ export const accountRouter = createTRPCRouter({
           throw new TRPCError({ code: "UNAUTHORIZED", message: error.message, cause: error });
         }
         if (error instanceof SignInLapsedError) {
-          // The password was right, so the email's spacing slot stays used, as on a success.
-          await settleBestEffort(ctx, () => attempt.succeeded());
+          // Settled exactly as a lapsed wrong password is, so neither the answer nor the limits'
+          // next refusal and its retryAfterMs tell a right password from a wrong one. Counting
+          // it as a failure errs towards the limit, never past it.
+          await limitStep(ctx, () => attempt.failed(ctx.now()));
           throw lapsedRefusal();
         }
         await settleBestEffort(ctx, () => attempt.release());

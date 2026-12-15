@@ -772,6 +772,51 @@ describe("rate limits", () => {
     ["the right password", PASSWORD],
     ["a wrong password", `${PASSWORD}!`],
   ])(
+    "a throttled sign-in with %s that outlives its reservation leaves the limits as a wrong one would",
+    async (_case, password) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      at(0);
+      const email = await registered("198.51.100.1");
+      const browser = await newBrowser("203.0.113.27");
+      for (let failure = 0; failure < 5; failure += 1) {
+        at(failure * 1000);
+        await rejectionOf<AppRouter>(
+          browser.client.account.signIn.mutate({ email, password: `${PASSWORD}!` }),
+        );
+      }
+
+      // The minute's attempt starts at 64 s and its account read waits until 94 s.
+      at(4000 + MINUTE_MS);
+      const lock = lockUsersTable();
+      await lock.taken;
+      const attempt = rejectionOf<AppRouter>(
+        browser.client.account.signIn.mutate({ email, password }),
+      );
+      await waitForLockWaiter();
+      at(4000 + MINUTE_MS + SIGN_IN_RESERVATION_MS);
+      lock.release();
+      await lock.held;
+      expect((await attempt).data?.code).toBe("SERVICE_UNAVAILABLE");
+
+      // Whatever the password was, the next attempt meets the same limit and the same wait.
+      const next = await rejectionOf<AppRouter>(
+        browser.client.account.signIn.mutate({ email, password: PASSWORD }),
+      );
+      expect(next.data).toMatchObject({ domainCode: "RATE_LIMITED", retryAfterMs: MINUTE_MS });
+      at(4000 + 2 * MINUTE_MS + SIGN_IN_RESERVATION_MS - 1);
+      const stillLimited = await rejectionOf<AppRouter>(
+        browser.client.account.signIn.mutate({ email, password: PASSWORD }),
+      );
+      expect(stillLimited.data?.domainCode).toBe("RATE_LIMITED");
+      at(4000 + 2 * MINUTE_MS + SIGN_IN_RESERVATION_MS);
+      await browser.client.account.signIn.mutate({ email, password: PASSWORD });
+    },
+  );
+
+  test.each([
+    ["the right password", PASSWORD],
+    ["a wrong password", `${PASSWORD}!`],
+  ])(
     "a signed-in browser's sign-in with %s that outlives its reservation leaves its session as it was",
     async (_case, password) => {
       vi.useFakeTimers({ toFake: ["Date"] });

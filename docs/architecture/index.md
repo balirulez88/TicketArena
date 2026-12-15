@@ -102,9 +102,10 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   becomes a failure, succeeds (its reservations end, a spacing slot it took stays used), or is
   released (an error before a verdict, which also hands back a spacing slot it took). A
   reservation expires after `SIGN_IN_RESERVATION_MS` (30 s), whether the request died or still
-  runs; an attempt that settles after that gets no verdict (`SERVICE_UNAVAILABLE`, and a session
-  it created is revoked), so a slow database cannot let more guesses be answered than the limits
-  allow. A refusal is `TOO_MANY_REQUESTS` /
+  runs; an attempt that settles after that gets no verdict (`SERVICE_UNAVAILABLE`), so a slow
+  database cannot let more guesses be answered than the limits allow. The reservation's end is the
+  sign-in's deadline: the session rotation checks it as its transaction's last step and rolls back
+  when late, so a lapsed right password neither revokes the presented `ta_auth` nor issues one. A refusal is `TOO_MANY_REQUESTS` /
   `RATE_LIMITED` with `retryAfterMs`; the forms show it in both languages. The address is the
   catalog limit's trusted one (`x-vercel-forwarded-for`, only on Vercel); without it every client
   shares one `unknown` bucket. Keys hold SHA-256 digests, never an address or an email. **Fail

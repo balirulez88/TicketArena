@@ -7,6 +7,7 @@ import {
   EmailTakenError,
   InvalidCredentialsError,
   type SignedIn,
+  SignInLapsedError,
 } from "../identity/accounts";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "../identity/password";
 import { createTRPCRouter, publicProcedure, type TRPCContext } from "../trpc";
@@ -87,11 +88,15 @@ async function settleBestEffort(ctx: TRPCContext, settle: () => Promise<void>): 
  */
 function refuseIfLapsed(ctx: TRPCContext, attempt: SignInAttempt): void {
   if (ctx.now() >= attempt.expiresAt) {
-    throw new TRPCError({
-      code: "SERVICE_UNAVAILABLE",
-      message: "Sign-in took too long; try again",
-    });
+    throw lapsedRefusal();
   }
+}
+
+function lapsedRefusal(): TRPCError {
+  return new TRPCError({
+    code: "SERVICE_UNAVAILABLE",
+    message: "Sign-in took too long; try again",
+  });
 }
 
 export const accountRouter = createTRPCRouter({
@@ -123,25 +128,30 @@ export const accountRouter = createTRPCRouter({
       const attempt = await limitStep(ctx, () =>
         ctx.accountLimits.beforeSignIn(input.email, ctx.now()),
       );
-      const accounts = accountServiceFor(ctx);
       let result: SignedIn;
       try {
-        result = await accounts.signIn(input, ctx.authCookie.presented);
+        // The reservation's end is the sign-in's deadline: past it the limiter no longer counts
+        // this attempt, so its session rotation must not commit either.
+        result = await accountServiceFor(ctx).signIn(
+          input,
+          ctx.authCookie.presented,
+          attempt.expiresAt,
+        );
       } catch (error) {
         if (error instanceof InvalidCredentialsError) {
           await limitStep(ctx, () => attempt.failed(ctx.now()));
           refuseIfLapsed(ctx, attempt);
           throw new TRPCError({ code: "UNAUTHORIZED", message: error.message, cause: error });
         }
+        if (error instanceof SignInLapsedError) {
+          // The password was right, so the email's spacing slot stays used, as on a success.
+          await settleBestEffort(ctx, () => attempt.succeeded());
+          throw lapsedRefusal();
+        }
         await settleBestEffort(ctx, () => attempt.release());
         throw error;
       }
       await settleBestEffort(ctx, () => attempt.succeeded());
-      if (ctx.now() >= attempt.expiresAt) {
-        // Too late to count: the new session is revoked before anyone learns the password was right.
-        await accounts.signOut(result.session.token);
-        refuseIfLapsed(ctx, attempt);
-      }
       return signedIn(ctx, result);
     }),
 

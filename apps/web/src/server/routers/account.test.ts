@@ -517,6 +517,30 @@ describe("account logs", () => {
   });
 });
 
+/**
+ * Takes an ACCESS EXCLUSIVE lock on the users table, so any account read waits until `release`.
+ * `taken` settles once the lock is held; `held` once it is let go.
+ */
+function lockUsersTable(): { taken: Promise<void>; release: () => void; held: Promise<void> } {
+  let release = (): void => undefined;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let lockTaken = (): void => undefined;
+  const taken = new Promise<void>((resolve) => {
+    lockTaken = resolve;
+  });
+  const held = booking.db().$transaction(
+    async (tx) => {
+      await tx.$executeRawUnsafe('LOCK TABLE "identity"."users" IN ACCESS EXCLUSIVE MODE');
+      lockTaken();
+      await released;
+    },
+    { timeout: 60_000 },
+  );
+  return { taken, release, held };
+}
+
 /** Waits until a session of the test database waits on a lock. */
 async function waitForLockWaiter(): Promise<void> {
   for (let tries = 0; tries < 200; tries += 1) {
@@ -727,35 +751,80 @@ describe("rate limits", () => {
 
       // The password check waits on a lock past the reservation bound; meanwhile the reservation
       // has expired and the limiter has let others take its place.
-      let unlock = (): void => undefined;
-      const released = new Promise<void>((resolve) => {
-        unlock = resolve;
-      });
-      let lockTaken = (): void => undefined;
-      const taken = new Promise<void>((resolve) => {
-        lockTaken = resolve;
-      });
-      const holding = booking.db().$transaction(
-        async (tx) => {
-          await tx.$executeRawUnsafe('LOCK TABLE "identity"."users" IN ACCESS EXCLUSIVE MODE');
-          lockTaken();
-          await released;
-        },
-        { timeout: 60_000 },
-      );
-      await taken;
+      const lock = lockUsersTable();
+      await lock.taken;
       const attempt = rejectionOf<AppRouter>(
         browser.client.account.signIn.mutate({ email, password }),
       );
       await waitForLockWaiter();
       at(SIGN_IN_RESERVATION_MS);
-      unlock();
-      await holding;
+      lock.release();
+      await lock.held;
 
       const refusal = await attempt;
       expect(refusal.data?.code).toBe("SERVICE_UNAVAILABLE");
       expect(browser.authCookies).toEqual([]);
       expect(await browser.client.session.whoami.query()).toMatchObject({ kind: "guest" });
+    },
+  );
+
+  test.each([
+    ["the right password", PASSWORD],
+    ["a wrong password", `${PASSWORD}!`],
+  ])(
+    "a signed-in browser's sign-in with %s that outlives its reservation leaves its session as it was",
+    async (_case, password) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      at(0);
+      const email = await registered("198.51.100.1");
+      const browser = await newBrowser("203.0.113.25");
+      await browser.client.account.register.mutate({ email: uniqueEmail(), password: PASSWORD });
+      const before = await browser.client.session.whoami.query();
+      if (before.kind !== "user") {
+        throw new Error("the browser did not sign in");
+      }
+      const presented = browser.jar.get("ta_auth");
+
+      // The lock is taken once the request has resolved its principal and reserved its attempt,
+      // so it is the sign-in's own account read that waits past the reservation bound.
+      const app = createContext;
+      let lock: ReturnType<typeof lockUsersTable> | undefined;
+      createContext = async (request) => {
+        const ctx = await app(request);
+        const limits = ctx.accountLimits;
+        return {
+          ...ctx,
+          accountLimits: {
+            beforeRegistration: (when) => limits.beforeRegistration(when),
+            beforeSignIn: async (signInEmail, when) => {
+              const reserved = await limits.beforeSignIn(signInEmail, when);
+              lock = lockUsersTable();
+              await lock.taken;
+              return reserved;
+            },
+          },
+        };
+      };
+      const attempt = rejectionOf<AppRouter>(
+        browser.client.account.signIn.mutate({ email, password }),
+      );
+      await waitForLockWaiter();
+      at(SIGN_IN_RESERVATION_MS);
+      lock?.release();
+      await lock?.held;
+      const refusal = await attempt;
+      createContext = app;
+
+      expect(refusal.data?.code).toBe("SERVICE_UNAVAILABLE");
+      expect(browser.authCookies.length).toBe(1);
+      expect(browser.jar.get("ta_auth")).toBe(presented);
+      // A second client presenting the same cookie sees the session it had before.
+      const other = await newBrowser("203.0.113.26");
+      other.jar.set("ta_auth", presented ?? "");
+      expect(await other.client.session.whoami.query()).toMatchObject({
+        kind: "user",
+        userId: before.userId,
+      });
     },
   );
 

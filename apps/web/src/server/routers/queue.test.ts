@@ -14,6 +14,7 @@ import { jwtVerify } from "jose";
 import { createClient } from "redis";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { Principal } from "../identity/identity";
+import { noAccountLimits } from "../testing/account-limits";
 import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import { createCaller } from "./_app";
@@ -74,6 +75,7 @@ function caller(principal: Principal, now: Date, random: Random = { next: () => 
       createRedisQueueStore(redisClient, { prefix: `${redis.prefix}${queuePrefix}` }),
     random,
     authCookie: noAuthCookie,
+    accountLimits: noAccountLimits,
     admissionTokens: admissionTokensFor(principal, now),
   });
 }
@@ -374,6 +376,7 @@ describe("admission slots", () => {
         queueStore: () => Promise.reject(new Error("redis is down")),
         random: { next: () => 0.5 },
         authCookie: noAuthCookie,
+        accountLimits: noAccountLimits,
         admissionTokens: admissionTokensFor(alice, now),
       });
     await admitted(eventId, afterOnSale, alice);

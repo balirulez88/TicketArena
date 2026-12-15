@@ -22,11 +22,22 @@ export interface WindowCounter {
   ): Promise<{ readonly count: number; readonly remainingMs: number }>;
 }
 
+/** Runs a Lua script atomically: the account limits decide and record in one step each. */
+export interface ScriptClient {
+  /** Resolves to the script's integer reply. */
+  evalInteger(
+    script: string,
+    keys: readonly string[],
+    args: readonly (string | number)[],
+  ): Promise<number>;
+}
+
 type UpstashClient = RedisMetricsClient &
   RedisMetricsReadClient &
   RedisMetricsDeleteClient &
   RateLimitClient &
-  WindowCounter;
+  WindowCounter &
+  ScriptClient;
 
 // One script, so that a crash between counting and expiring can never leave a key that counts
 // forever and refuses its client for good.
@@ -113,6 +124,9 @@ export function createUpstashMetricsClient(config: UpstashClientConfig): Upstash
         remainingMs: integerResult("EVAL", remainingMs),
       };
     },
+    async evalInteger(script, keys, args) {
+      return integerResult("EVAL", await command(["EVAL", script, keys.length, ...keys, ...args]));
+    },
   };
 }
 
@@ -196,5 +210,10 @@ export function createLazyAdminRateLimiter(config: LazyMetricsConfig): () => Rat
 
 /** The counter behind the catalog limit, in the same shared store as the admin limiter. */
 export function createLazyWindowCounter(config: LazyMetricsConfig): () => WindowCounter {
+  return lazyFromUpstash(config, (client) => client);
+}
+
+/** The script runner behind the sign-in and registration limits, in the same shared store. */
+export function createLazyScriptClient(config: LazyMetricsConfig): () => ScriptClient {
   return lazyFromUpstash(config, (client) => client);
 }

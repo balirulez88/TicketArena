@@ -1,11 +1,13 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { RateLimitedError, type SignInAttempt } from "../identity/account-limits";
 import {
   type AccountService,
   createAccountService,
   EmailTakenError,
   InvalidCredentialsError,
   type SignedIn,
+  SignInLapsedError,
 } from "../identity/accounts";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "../identity/password";
 import { createTRPCRouter, publicProcedure, type TRPCContext } from "../trpc";
@@ -41,11 +43,69 @@ function signedIn(ctx: TRPCContext, result: SignedIn): z.output<typeof accountOu
   return { userId: result.userId, email: result.email, emailVerified: result.emailVerified };
 }
 
+/**
+ * Runs one rate-limit step. A refusal answers `RATE_LIMITED`; any other failure means the limiter
+ * cannot answer, and then the request is refused too (fail closed, like the admin login): without
+ * the limiter there is no guess limit. Sessions already issued live in Postgres and are unaffected.
+ */
+async function limitStep<T>(ctx: TRPCContext, step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof RateLimitedError) {
+      throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: error.message, cause: error });
+    }
+    ctx.logger.error(
+      { err: error instanceof Error ? error.message : String(error) },
+      "account request refused: the rate limiter is unavailable",
+    );
+    throw new TRPCError({
+      code: "SERVICE_UNAVAILABLE",
+      message: "Sign-in and registration are unavailable right now; try again later",
+    });
+  }
+}
+
+/**
+ * Settles an attempt that did not fail on credentials. Best effort: the sign-in's own outcome
+ * stands, and a slot that cannot be settled now expires with its reservation bound.
+ */
+async function settleBestEffort(ctx: TRPCContext, settle: () => Promise<void>): Promise<void> {
+  try {
+    await settle();
+  } catch (error) {
+    ctx.logger.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      "sign-in attempt not released; its reservation expires on its own",
+    );
+  }
+}
+
+/**
+ * The limits count an attempt only while its reservation lives. One that outlived it (the password
+ * check waited on the database) may have let further attempts in beside it, so its verdict is
+ * withheld: answered, the limit would no longer bound how many guesses reach the client.
+ */
+function refuseIfLapsed(ctx: TRPCContext, attempt: SignInAttempt): void {
+  if (ctx.now() >= attempt.expiresAt) {
+    throw lapsedRefusal();
+  }
+}
+
+function lapsedRefusal(): TRPCError {
+  return new TRPCError({
+    code: "SERVICE_UNAVAILABLE",
+    message: "Sign-in took too long; try again",
+  });
+}
+
 export const accountRouter = createTRPCRouter({
   register: publicProcedure
     .input(registerInput)
     .output(accountOutput)
     .mutation(async ({ ctx, input }) => {
+      // Counted before the password is hashed, so a refused registration costs no hashing work.
+      await limitStep(ctx, () => ctx.accountLimits.beforeRegistration(ctx.now()));
       try {
         return signedIn(
           ctx,
@@ -63,14 +123,38 @@ export const accountRouter = createTRPCRouter({
     .input(signInInput)
     .output(accountOutput)
     .mutation(async ({ ctx, input }) => {
+      // Checked before the password: a throttled attempt is refused even when it is right, so a
+      // guesser learns nothing from it. The check reserves the attempt, which is settled below.
+      const attempt = await limitStep(ctx, () =>
+        ctx.accountLimits.beforeSignIn(input.email, ctx.now()),
+      );
+      let result: SignedIn;
       try {
-        return signedIn(ctx, await accountServiceFor(ctx).signIn(input, ctx.authCookie.presented));
+        // The reservation's end is the sign-in's deadline: past it the limiter no longer counts
+        // this attempt, so its session rotation must not commit either.
+        result = await accountServiceFor(ctx).signIn(
+          input,
+          ctx.authCookie.presented,
+          attempt.expiresAt,
+        );
       } catch (error) {
         if (error instanceof InvalidCredentialsError) {
+          await limitStep(ctx, () => attempt.failed(ctx.now()));
+          refuseIfLapsed(ctx, attempt);
           throw new TRPCError({ code: "UNAUTHORIZED", message: error.message, cause: error });
         }
+        if (error instanceof SignInLapsedError) {
+          // Settled exactly as a lapsed wrong password is, so neither the answer nor the limits'
+          // next refusal and its retryAfterMs tell a right password from a wrong one. Counting
+          // it as a failure errs towards the limit, never past it.
+          await limitStep(ctx, () => attempt.failed(ctx.now()));
+          throw lapsedRefusal();
+        }
+        await settleBestEffort(ctx, () => attempt.release());
         throw error;
       }
+      await settleBestEffort(ctx, () => attempt.succeeded());
+      return signedIn(ctx, result);
     }),
 
   signOut: publicProcedure.mutation(async ({ ctx }) => {

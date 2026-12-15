@@ -13,6 +13,7 @@ import { TRPCError } from "@trpc/server";
 import { createClient } from "redis";
 import { beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { type CatalogCache, createCatalogCache } from "../catalog-cache";
+import { noAccountLimits } from "../testing/account-limits";
 import { noAuthCookie } from "../testing/auth-cookie";
 import type { TRPCContext } from "../trpc";
 import { createCaller } from "./_app";
@@ -52,6 +53,7 @@ function caller(
     queueStore: () => Promise.reject(new Error("the queue is not used here")),
     random: { next: () => 0 },
     authCookie: noAuthCookie,
+    accountLimits: noAccountLimits,
     admissionTokens: {
       issue: () => Promise.reject(new Error("admission is not used here")),
       read: () => Promise.reject(new Error("admission is not used here")),

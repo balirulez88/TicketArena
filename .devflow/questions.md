@@ -1506,3 +1506,59 @@ Database down with a ta_auth cookie?
 Assumed: The request fails rather than becoming a guest; guest requests never touch the DB
 
 Answer: (open)
+
+## 2026-12-13 20:11 ticket 84
+
+Client IP when no trusted address (off Vercel / missing x-vercel-forwarded-for)?
+
+Assumed: All such clients share one 'unknown' bucket (strict, unspoofable); local/E2E registering >5 accounts/hour will hit it
+
+Answer: (open)
+
+## 2026-12-13 20:11 ticket 84
+
+Answer to sign-in/registration while Redis is unavailable?
+
+Assumed: tRPC SERVICE_UNAVAILABLE without a domain code; forms show the generic failure text (as the queue does)
+
+Answer: (open)
+
+## 2026-12-13 20:11 ticket 84
+
+Whose clock decides the windows?
+
+Assumed: App clock (ctx.now) passed to Lua scripts; key TTL only cleans up
+
+Answer: (open)
+
+## 2026-12-13 20:11 ticket 84
+
+Does a successful sign-in clear the per-email throttle?
+
+Assumed: No; it lifts only after 15 minutes without a failure
+
+Answer: (open)
+
+## 2026-12-13 20:11 ticket 84
+
+What counts toward the limits?
+
+Assumed: Only INVALID_CREDENTIALS counts; rate-limited attempts do not; IP window fixed from first failure; email quiet period and one-per-minute restart at each failure; registration with a taken email counts, invalid input does not
+
+Answer: (open)
+
+## 2026-12-13 20:11 ticket 84
+
+Redis key contents?
+
+Assumed: SHA-256 digests of address and normalized email, never raw values
+
+Answer: (open)
+
+## 2026-12-13 20:18 ticket 84
+
+How long does an unsettled sign-in reservation hold its slot?
+
+Assumed: 30 s (SIGN_IN_RESERVATION_MS); a failed release after success is only logged; refusal by reservations reports time until the oldest expires
+
+Answer: (open)

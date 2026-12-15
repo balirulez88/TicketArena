@@ -19,6 +19,7 @@ import { createClient } from "redis";
 import superjson from "superjson";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Principal } from "../identity/identity";
+import { noAccountLimits } from "../testing/account-limits";
 import { noAuthCookie } from "../testing/auth-cookie";
 import { createBrowserCookies } from "../testing/browser-cookies";
 import { rejectionOf, WIRE_URL, wireFetch } from "../testing/wire-client";
@@ -68,6 +69,7 @@ function contextFor(principal: Principal, now: Date = NOW): TRPCContext {
     queueStore,
     random: { next: () => 0 },
     authCookie: noAuthCookie,
+    accountLimits: noAccountLimits,
     admissionTokens: admissionTokensFor(principal, now),
   };
 }
@@ -625,6 +627,7 @@ describe("booking.holdSeats saturation", () => {
           queueStore,
           random: { next: () => 0 },
           authCookie: noAuthCookie,
+          accountLimits: noAccountLimits,
           admissionTokens: admissionTokensFor(alice, NOW),
         }).booking.holdSeats({ eventId, seatIds: [seatId] }),
       ).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS", message: /BOOKING_BUSY/ });

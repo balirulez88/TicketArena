@@ -18,7 +18,7 @@ Három döntés számít (kód: `apps/web/src/server/identity/email-confirmation
 
 Apróbb döntések: a link relatív (`/<locale>/confirm-email?token=...`), mert a `Host` fejlécből épített abszolút URL-t hamisítani lehetne (`.devflow/questions.md`); az oldal a böngészőben váltja be a tokent, nem szerveroldali renderelésnél, így egy levélszkenner GET-je nem égeti el.
 
-**Egy zárolási sorrend:** a `confirm` és a `resend` is előbb a user sort zárolja (`FOR UPDATE`), és csak utána nyúl a tokenekhez. A `confirm` a tokenből zár nélkül kikeresi a `userId`-t, zárolja a usert, majd a feltételes `UPDATE` dönt a token sorsáról. Ha közben egy resend már érvénytelenítette a tokent, a link `TOKEN_INVALID`. Eredetileg a `confirm` előbb a tokent, aztán a usert zárolta, a `resend` fordítva, így egy átfedő kéréspár deadlockba futott, és az egyik kérés 500-as hibát kapott. A review ezt kiszúrta, és a javítás egységes sorrendet vezetett be.
+**Egy zárolási sorrend:** a `confirm` és a `resend` is előbb a user sort zárolja (`FOR UPDATE`), és csak utána nyúl a tokenekhez. A `confirm` a tokenből zár nélkül kikeresi a `userId`-t, zárolja a usert, csak ezután olvassa az órát (a várakozás alatt lejárt link már nem érvényes), majd a feltételes `UPDATE` dönt a token sorsáról. Ha közben egy resend már érvénytelenítette a tokent, a link `TOKEN_INVALID`. Eredetileg a `confirm` előbb a tokent, aztán a usert zárolta, a `resend` fordítva, így egy átfedő kéréspár deadlockba futott, és az egyik kérés 500-as hibát kapott. A review ezt kiszúrta, és a javítás egységes sorrendet vezetett be.
 
 ## Alternatívák
 
@@ -50,6 +50,7 @@ Apróbb döntések: a link relatív (`/<locale>/confirm-email?token=...`), mert 
 - **Token a logban:** "no token or link appears in a log line of registration, resend or confirmation".
 - **Az identity outbox láthatatlan az adminnak:** "shows the identity outbox's rows" (`admin.feed`).
 - **Confirm és resend deadlock:** "a confirmation that overlaps a resend for the same user waits for it, and the replaced link is TOKEN_INVALID" (a resend és a confirm egy zárolt user sorra vár, a zár elengedésekor pont az az átfedés jön létre, amely ellentétes sorrendnél deadlockot okozna).
+- **Zár alatt lejáró link:** "a link that expires while its confirmation waits for the user row is TOKEN_INVALID and stays unused" (az óra a user zár megszerzése után olvasódik, így a zárra várás alatt lejárt link nem váltható be).
 
 ## Interjúkérdések
 

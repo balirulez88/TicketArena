@@ -135,6 +135,38 @@ function lockUserRow(userId: string): {
   return { taken, release, held };
 }
 
+/** Starts a request and returns it once it waits on the locked user row. */
+type Enqueue = <T>(request: Promise<T>) => Promise<() => Promise<T>>;
+
+/**
+ * Locks the user's row, lets `queue` start requests that line up on it in order, runs
+ * `beforeRelease`, then lets the row go. The lock is released and every started request is awaited
+ * even when a wait fails, so the original failure is the one reported.
+ */
+async function whileUserRowLocked<R>(
+  userId: string,
+  queue: (enqueue: Enqueue) => Promise<R>,
+  beforeRelease: () => void = () => undefined,
+): Promise<R> {
+  const lock = lockUserRow(userId);
+  await lock.taken;
+  const started: Promise<unknown>[] = [];
+  const enqueue: Enqueue = async (request) => {
+    started.push(request);
+    await waitForLockWaiters(started.length);
+    return () => request;
+  };
+  try {
+    const queued = await queue(enqueue);
+    beforeRelease();
+    return queued;
+  } finally {
+    lock.release();
+    await lock.held;
+    await Promise.allSettled(started);
+  }
+}
+
 /** Waits until this many sessions of the test database wait on a lock. */
 async function waitForLockWaiters(count: number): Promise<void> {
   for (let tries = 0; tries < 200; tries += 1) {
@@ -247,23 +279,50 @@ describe("account.confirmEmail", () => {
     // The resend queues for the user row first and the confirmation second, so when the row is
     // let go the resend holds the user while the confirmation is mid-transaction: the overlap in
     // which locks taken in opposite orders would deadlock.
-    const lock = lockUserRow(userId);
-    await lock.taken;
-    const resend = browser.client.account.resendConfirmation.mutate({});
-    await waitForLockWaiters(1);
-    const confirm = rejectionOf<AppRouter>(elsewhere.client.account.confirmEmail.mutate({ token }));
-    await waitForLockWaiters(2);
-    lock.release();
-    await lock.held;
+    const { resend, confirm } = await whileUserRowLocked(userId, async (enqueue) => ({
+      resend: await enqueue(browser.client.account.resendConfirmation.mutate({})),
+      confirm: await enqueue(
+        rejectionOf<AppRouter>(elsewhere.client.account.confirmEmail.mutate({ token })),
+      ),
+    }));
 
-    expect(await resend).toEqual({ sent: true });
-    expect((await confirm).data).toMatchObject({
+    expect(await resend()).toEqual({ sent: true });
+    expect((await confirm()).data).toMatchObject({
       code: "BAD_REQUEST",
       domainCode: "TOKEN_INVALID",
     });
     expect(await browser.client.session.whoami.query()).toMatchObject({ emailVerified: false });
     await elsewhere.client.account.confirmEmail.mutate({ token: await latestToken(userId) });
     expect(await browser.client.session.whoami.query()).toMatchObject({ emailVerified: true });
+  });
+
+  test("a link that expires while its confirmation waits for the user row is TOKEN_INVALID and stays unused", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const issuedAt = new Date("2027-01-01T10:00:00.000Z");
+    vi.setSystemTime(issuedAt);
+    const { browser, userId } = await registered(server());
+    const token = await latestToken(userId);
+
+    // Sent a millisecond before the link expires; the row it waits for is let go only after.
+    vi.setSystemTime(issuedAt.getTime() + DAY_MS - 1);
+    const { confirm } = await whileUserRowLocked(
+      userId,
+      async (enqueue) => ({
+        confirm: await enqueue(
+          rejectionOf<AppRouter>(browser.client.account.confirmEmail.mutate({ token })),
+        ),
+      }),
+      () => vi.setSystemTime(issuedAt.getTime() + DAY_MS),
+    );
+
+    expect((await confirm()).data).toMatchObject({
+      code: "BAD_REQUEST",
+      domainCode: "TOKEN_INVALID",
+    });
+    expect(await db().emailVerificationToken.findMany({ where: { userId } })).toMatchObject([
+      { usedAt: null },
+    ]);
+    expect(await browser.client.session.whoami.query()).toMatchObject({ emailVerified: false });
   });
 
   test("two concurrent redemptions of an already used token are both TOKEN_INVALID", async () => {

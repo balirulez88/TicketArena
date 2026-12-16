@@ -124,7 +124,6 @@ export function createEmailConfirmationService({
         throw new TokenInvalidError();
       }
       const tokenHash = await hashSessionToken(token);
-      const at = now();
       const userId = await db().$transaction(async (tx) => {
         // Locks in the order a resend takes them, user row first and then the tokens, so a
         // confirmation and a resend of one user queue instead of deadlocking. The token is only
@@ -137,6 +136,8 @@ export function createEmailConfirmationService({
         }
         await tx.$queryRaw`
           SELECT 1 FROM "identity"."users" WHERE "id" = ${found.userId}::uuid FOR UPDATE`;
+        // Read after the lock: the wait for it may outlast the link, which must then be refused.
+        const at = now();
         // One conditional UPDATE is the whole decision: a concurrent redemption of the same token
         // waits for the user lock and then finds `usedAt` set, and a resend that committed first
         // has set `invalidatedAt`. So exactly one redemption wins, and never one of a replaced link.

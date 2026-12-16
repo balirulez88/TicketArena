@@ -110,7 +110,10 @@ async function registered(newBrowser: ReturnType<typeof server>, locale?: "en" |
   return { browser, email, userId };
 }
 
-/** Holds a FOR UPDATE lock on the user's row until `release`; `taken` settles once it is held. */
+/**
+ * Holds a FOR UPDATE lock on the user's row until `release`. `taken` settles once the lock is held
+ * and rejects if the holding transaction fails first; `held` settles when the transaction ends.
+ */
 function lockUserRow(userId: string): {
   taken: Promise<void>;
   release: () => void;
@@ -121,7 +124,7 @@ function lockUserRow(userId: string): {
     release = resolve;
   });
   let lockTaken = (): void => undefined;
-  const taken = new Promise<void>((resolve) => {
+  const signalled = new Promise<void>((resolve) => {
     lockTaken = resolve;
   });
   const held = db().$transaction(
@@ -132,16 +135,32 @@ function lockUserRow(userId: string): {
     },
     { timeout: 60_000 },
   );
-  return { taken, release, held };
+  const endedFirst = held.then(() => {
+    throw new Error("the user row lock ended before it was taken");
+  });
+  return { taken: Promise.race([signalled, endedFirst]), release, held };
 }
 
 /** Starts a request and returns it once it waits on the locked user row. */
 type Enqueue = <T>(request: Promise<T>) => Promise<() => Promise<T>>;
 
+/** Settles only if the request finishes, which a request queued on a held lock must not do. */
+function finishedEarly(request: Promise<unknown>): Promise<never> {
+  return request.then(
+    () => {
+      throw new Error("the request finished before it waited on the user row");
+    },
+    (error: unknown) => {
+      throw new Error("the request failed before it waited on the user row", { cause: error });
+    },
+  );
+}
+
 /**
  * Locks the user's row, lets `queue` start requests that line up on it in order, runs
- * `beforeRelease`, then lets the row go. The lock is released and every started request is awaited
- * even when a wait fails, so the original failure is the one reported.
+ * `beforeRelease`, then lets the row go. Every started request is watched from the moment it
+ * starts, and the lock's transaction and all started requests are awaited together after the
+ * release, so a failure in cleanup never hides the failure that ended the queue.
  */
 async function whileUserRowLocked<R>(
   userId: string,
@@ -153,18 +172,24 @@ async function whileUserRowLocked<R>(
   const started: Promise<unknown>[] = [];
   const enqueue: Enqueue = async (request) => {
     started.push(request);
-    await waitForLockWaiters(started.length);
+    await Promise.race([waitForLockWaiters(started.length), finishedEarly(request)]);
     return () => request;
   };
+  let queued: R;
   try {
-    const queued = await queue(enqueue);
+    queued = await queue(enqueue);
     beforeRelease();
-    return queued;
-  } finally {
+  } catch (error) {
     lock.release();
-    await lock.held;
-    await Promise.allSettled(started);
+    await Promise.allSettled([lock.held, ...started]);
+    throw error;
   }
+  lock.release();
+  const [held] = await Promise.allSettled([lock.held, ...started]);
+  if (held?.status === "rejected") {
+    throw held.reason;
+  }
+  return queued;
 }
 
 /** Waits until this many sessions of the test database wait on a lock. */

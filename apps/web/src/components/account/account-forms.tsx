@@ -7,6 +7,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { type FormEvent, useId, useState } from "react";
 import { z } from "zod";
 import { localizedPath } from "@/i18n/navigation";
+import { isLocale, routing } from "@/i18n/routing";
 import type { AppRouter } from "@/server/routers/_app";
 import { useTRPC } from "@/trpc/react";
 import { useForgetPreviousPrincipal } from "./auth-change";
@@ -114,6 +115,9 @@ export function RegisterForm() {
   const [password, setPassword] = useState("");
   const [errors, setErrors] = useState<FieldErrors>(NO_ERRORS);
   const register = useMutation(trpc.account.register.mutationOptions({ onSuccess: onSignedIn }));
+  const pageLocale = useLocale();
+  // The confirmation link opens in the language the visitor registered in.
+  const locale = isLocale(pageLocale) ? pageLocale : routing.defaultLocale;
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -124,7 +128,7 @@ export function RegisterForm() {
       return;
     }
     setErrors(NO_ERRORS);
-    register.mutate(parsed.data);
+    register.mutate({ ...parsed.data, locale });
   }
 
   const failure = register.isError ? refusal(register.error) : null;

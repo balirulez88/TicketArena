@@ -23,6 +23,8 @@ beforeEach(async () => {
   await prisma.processedMessage.deleteMany();
   await prisma.paymentProcessedMessage.deleteMany();
   await prisma.notificationProcessedMessage.deleteMany();
+  await prisma.identityOutboxEvent.deleteMany();
+  await prisma.identityProcessedMessage.deleteMany();
   await prisma.orphanRefundObligation.deleteMany();
 });
 
@@ -141,6 +143,8 @@ describe("pruneRetention", () => {
     await prisma.paymentOutboxEvent.create({ data: paymentOld });
     const notificationOld = outboxRow({ status: "PUBLISHED", createdAt: OLD, publishedAt: OLD });
     await prisma.notificationOutboxEvent.create({ data: notificationOld });
+    const identityOld = outboxRow({ status: "PUBLISHED", createdAt: OLD, publishedAt: OLD });
+    await prisma.identityOutboxEvent.create({ data: identityOld });
 
     const pruned = await pruneRetention({ prisma, now: NOW });
 
@@ -149,10 +153,12 @@ describe("pruneRetention", () => {
     );
     expect(await prisma.paymentOutboxEvent.count()).toBe(0);
     expect(await prisma.notificationOutboxEvent.count()).toBe(0);
+    expect(await prisma.identityOutboxEvent.count()).toBe(0);
     expect(pruned).toMatchObject({
       booking: { outbox: 1 },
       payment: { outbox: 1 },
       notification: { outbox: 1 },
+      identity: { outbox: 1 },
     });
   });
 
@@ -196,6 +202,7 @@ describe("pruneRetention", () => {
     await prisma.processedMessage.createMany({ data: [row(OLD), recent] });
     await prisma.paymentProcessedMessage.createMany({ data: [row(OLD), row(RECENT)] });
     await prisma.notificationProcessedMessage.createMany({ data: [row(OLD), row(OLD)] });
+    await prisma.identityProcessedMessage.createMany({ data: [row(OLD), row(RECENT)] });
 
     const pruned = await pruneRetention({ prisma, now: NOW, batchSize: 1 });
 
@@ -204,10 +211,12 @@ describe("pruneRetention", () => {
     ]);
     expect(await prisma.paymentProcessedMessage.count()).toBe(1);
     expect(await prisma.notificationProcessedMessage.count()).toBe(0);
+    expect(await prisma.identityProcessedMessage.count()).toBe(1);
     expect(pruned).toMatchObject({
       booking: { processed: 1 },
       payment: { processed: 1 },
       notification: { processed: 2 },
+      identity: { processed: 1 },
     });
   });
 

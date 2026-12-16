@@ -11,7 +11,7 @@ import {
 import { formatDuration } from "@/lib/format";
 import type { AdminSnapshot } from "@/server/routers/admin";
 
-const SERVICES = ["booking", "payment", "notification"] as const;
+const SERVICES = ["booking", "payment", "notification", "identity"] as const;
 
 function Figure({ label, value }: { readonly label: string; readonly value: string }) {
   return (

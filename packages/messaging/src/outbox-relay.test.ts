@@ -101,6 +101,29 @@ describe("outbox relay", () => {
     expect(row.publishedAt).toBeInstanceOf(Date);
   });
 
+  it("publishes the identity outbox's user events on ta.user.<event> (ADR 0009)", async () => {
+    const id = crypto.randomUUID();
+    await prisma.identityOutboxEvent.create({
+      data: {
+        id,
+        aggregateType: "user",
+        aggregateId: crypto.randomUUID(),
+        eventType: "user.verification_requested",
+        payload: { id, type: "user.verification_requested" },
+      },
+    });
+    const relay = createOutboxRelay({ bus, prisma, service: "identity" });
+
+    expect(await relay.tick()).toBe(1);
+
+    expect(await streamMessages()).toEqual([
+      { msgId: id, subject: `${nats.subjectPrefix}.ta.user.verification_requested` },
+    ]);
+    expect(await prisma.identityOutboxEvent.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      status: "PUBLISHED",
+    });
+  });
+
   it("publishes exactly one batch of 100 per tick", async () => {
     await seedPending(DEFAULT_RELAY_BATCH_SIZE + 20);
     const relay = createOutboxRelay({ bus, prisma });

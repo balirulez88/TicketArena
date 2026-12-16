@@ -90,7 +90,7 @@ disk loss), or a consumer is further behind than the 7-day `max_age`.
 
 ```bash
 pnpm --filter @ticketarena/worker outbox:republish \
-  --service <booking|payment|notification> --from <ISO time> --to <ISO time> \
+  --service <booking|payment|notification|identity> --from <ISO time> --to <ISO time> \
   --operator <your name> --reason "<what happened>"
 ```
 

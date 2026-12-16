@@ -115,7 +115,7 @@ below shows what is built.
   the `demo` event and are limited to 1 per 10 s globally. The snapshot also carries
   `deadlock_retry`, `late_delivery_refund`, outbox lag per service, the worker's consumer and DLQ
   figures (from its `/health` at the optional `WORKER_HEALTH_URL`) and `refund_pending_age_max`;
-  `admin.feed` is the live feed (every outbox by cursor `(createdAt, id)`, with status, groupable by
+  `admin.feed` is the live feed (every outbox, identity's included, by cursor `(createdAt, id)`, with status, groupable by
   correlation id) and `admin.stuckRefunds` / `admin.retryRefund` list open refund obligations with
   their age and retry one in manual review. See
   [architecture/](architecture/index.md#admin-api).
@@ -131,13 +131,22 @@ below shows what is built.
   registration (5 per IP per hour) are rate-limited in Upstash (`RATE_LIMITED`) and fail closed
   while it is unavailable; signed-in sessions keep working. Pages
   `/[locale]/sign-in` and `/[locale]/register`; the header shows sign-in / register or the user
-  with sign-out. See [architecture/](architecture/index.md#identity).
+  with sign-out. Email confirmation: registration issues a single-use confirmation token (only its
+  hash stored, valid 24 hours) and writes `user.verification_requested` (address and site-relative
+  link `/<locale>/confirm-email?token=...`) to the identity outbox in the same transaction; the
+  identity relay publishes it and the mock Notification service records exactly one email per
+  message, duplicates included. `/[locale]/confirm-email` redeems the token with one conditional
+  update (`account.confirmEmail`; of concurrent redemptions one wins, an invalid, expired, used or
+  replaced token is `TOKEN_INVALID`), and a banner under the header lets a signed-in, unconfirmed
+  user request a new link (`account.resendConfirmation`: invalidates earlier tokens, 1 per 60 s and
+  5 per 24 h per user, `RATE_LIMITED` past it, fails closed without Redis, a no-op once confirmed).
+  See [architecture/](architecture/index.md#identity).
 - `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues with a city and IANA time zone, sections, rows, events with a UTC `startsAt` and a category, per-event seats, over three cities and four categories; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
   `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it, and the seat map stream sends an event's seat map as it changes ([ADR 0027](adr/0027-live-seat-map-over-server-sent-events.md)). The `holds` table backs
   `booking.holdSeats` / `booking.getHold` / `booking.activeHold` / `booking.releaseHold` (`packages/booking`), which write
   `seat.held` and `hold.released` outbox events; the worker's sweeper expires abandoned holds every 15 s and writes `hold.expired`, and expires unpaid orders at `paymentDeadline + 60 s` (`order.expired`, seats freed); `orders` and `order_lines` back `booking.placeOrder` / `booking.getOrder`, which write
   `order.placed`; envelope schemas live in `packages/contracts`.
-- `packages/messaging` and `apps/worker`: the `MessageBus` port with its JetStream adapter, the outbox relay (250 ms, batch of 100; a full stream rejects publishes and the rows wait `PENDING`, measured as outbox lag; a row that fails permanently 5 times becomes `FAILED`, keeps its payload and history, releases its aggregate, raises the `/health` alert and is recovered by `outbox:requeue`, [ADR 0022](adr/0022-terminal-failed-outbox-events.md)), the consumer runner, consumer recovery (`consumer:recover` recreates a durable by ADR 0011's rules: ack floor, `processed_messages` checkpoint scan, earliest; `outbox:republish` re-sends `PUBLISHED` rows of a time range under their original ids; an hourly retention job deletes published outbox rows and `processed_messages` after 14 days; [runbook](messaging/consumer-recovery.md)), the sweeper, the waiting-room admission ticker and reaper, and the worker app with `/health` (Redis, `FAILED` outbox rows, and consumer lag, pending acks, redeliveries, DLQ size and oldest age).
+- `packages/messaging` and `apps/worker`: the `MessageBus` port with its JetStream adapter, the outbox relay (one per service outbox: booking, payment, notification, identity; 250 ms, batch of 100; a full stream rejects publishes and the rows wait `PENDING`, measured as outbox lag; a row that fails permanently 5 times becomes `FAILED`, keeps its payload and history, releases its aggregate, raises the `/health` alert and is recovered by `outbox:requeue`, [ADR 0022](adr/0022-terminal-failed-outbox-events.md)), the consumer runner, consumer recovery (`consumer:recover` recreates a durable by ADR 0011's rules: ack floor, `processed_messages` checkpoint scan, earliest; `outbox:republish` re-sends `PUBLISHED` rows of a time range under their original ids; an hourly retention job deletes published outbox rows and `processed_messages` after 14 days; [runbook](messaging/consumer-recovery.md)), the sweeper, the waiting-room admission ticker and reaper, and the worker app with `/health` (Redis, `FAILED` outbox rows, and consumer lag, pending acks, redeliveries, DLQ size and oldest age).
 - `packages/waiting-room`: `QueueService` with the `QueueStore` port, its node-redis and Upstash
   REST adapters (the same atomic Lua scripts and key layout, configurable key prefix, one shared
   contract suite run against both) and the schedule `AdmissionPolicy`; served as

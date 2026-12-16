@@ -97,7 +97,7 @@ interface StreamDefinition {
 const STREAMS: Readonly<Record<StreamKind, StreamDefinition>> = {
   main: {
     name: "TICKETARENA",
-    subjects: ["ta.seat.>", "ta.hold.>", "ta.order.>", "ta.payment.>"],
+    subjects: ["ta.seat.>", "ta.hold.>", "ta.order.>", "ta.payment.>", "ta.user.>"],
     maxAgeMs: 7 * DAY_MS,
     maxBytes: 1024 * MIB,
     // NATS default; the ticket pins the window only for the DLQ.

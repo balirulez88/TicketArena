@@ -152,6 +152,18 @@ describe("log redaction policy", () => {
     );
   });
 
+  it("redacts a confirmation link by key and its token inside any string", () => {
+    const token = "Ab_9-".repeat(8).slice(0, 43);
+    const link = `/en/confirm-email?token=${token}`;
+
+    expect(redacted({ payload: { link, userId: "u-1" } })).toEqual({
+      payload: { link: REDACTED, userId: "u-1" },
+    });
+    expect(redactLogLine(`${JSON.stringify({ msg: `fetch ${link} failed` })}\n`)).not.toContain(
+      token,
+    );
+  });
+
   it("redacts contact details even in a line that is not JSON", () => {
     const line = redactLogLine(`plain text for ${EMAIL} at ${PHONE}\n`);
 

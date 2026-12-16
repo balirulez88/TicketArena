@@ -120,7 +120,7 @@ describe("admin.snapshot message health", () => {
     const snapshot = await snapshotCaller().admin.snapshot();
 
     expect(snapshot.messageHealth).toEqual({
-      outboxLagMs: { booking: 30_000, payment: 5_000, notification: 0 },
+      outboxLagMs: { booking: 30_000, payment: 5_000, notification: 0, identity: 0 },
       delivery: DELIVERY,
     });
     expect(snapshot.refundPendingAgeMaxMs).toBe(120_000);
@@ -132,7 +132,7 @@ describe("admin.snapshot message health", () => {
     const snapshot = await snapshotCaller().admin.snapshot();
 
     expect(snapshot.messageHealth).toEqual({
-      outboxLagMs: { booking: 0, payment: 0, notification: 0 },
+      outboxLagMs: { booking: 0, payment: 0, notification: 0, identity: 0 },
       delivery: null,
     });
     expect(snapshot.refundPendingAgeMaxMs).toBe(0);

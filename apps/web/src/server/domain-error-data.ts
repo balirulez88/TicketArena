@@ -19,6 +19,7 @@ import type { TRPCError } from "@trpc/server";
 import { CatalogRateLimitedError } from "./catalog-rate-limit";
 import { RateLimitedError } from "./identity/account-limits";
 import { EmailTakenError, InvalidCredentialsError } from "./identity/accounts";
+import { AuthRequiredError, TokenInvalidError } from "./identity/email-confirmation";
 
 /**
  * The domain errors the routers map to a `TRPCError` (always as its `cause`). An explicit list on
@@ -43,7 +44,9 @@ const DOMAIN_ERRORS = [
   RefundNotInManualReviewError,
   EmailTakenError,
   InvalidCredentialsError,
+  TokenInvalidError,
   RateLimitedError,
+  AuthRequiredError,
 ] as const;
 
 type DomainError = InstanceType<(typeof DOMAIN_ERRORS)[number]>;
@@ -77,11 +80,11 @@ export function domainErrorData(error: TRPCError): DomainErrorData {
   if (error.code === "INTERNAL_SERVER_ERROR" || !isDomainError(error.cause)) {
     return {};
   }
-  if (error.cause instanceof SeatUnavailableError) {
-    return { domainCode: error.cause.code, seatIds: [...error.cause.seatIds] };
-  }
   if (error.cause instanceof RateLimitedError) {
     return { domainCode: error.cause.code, retryAfterMs: error.cause.retryAfterMs };
+  }
+  if (error.cause instanceof SeatUnavailableError) {
+    return { domainCode: error.cause.code, seatIds: [...error.cause.seatIds] };
   }
   return { domainCode: error.cause.code };
 }

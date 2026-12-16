@@ -46,6 +46,7 @@ beforeEach(async () => {
   await prisma.outboxEvent.deleteMany();
   await prisma.paymentOutboxEvent.deleteMany();
   await prisma.notificationOutboxEvent.deleteMany();
+  await prisma.identityOutboxEvent.deleteMany();
   const connection = await connect({ servers: nats.url });
   try {
     await (await jetstreamManager(connection)).streams.purge(MAIN_STREAM);
@@ -94,6 +95,9 @@ async function insert(service: ServiceName, rows: readonly Seed[]): Promise<void
     case "notification":
       await prisma.notificationOutboxEvent.createMany({ data });
       return;
+    case "identity":
+      await prisma.identityOutboxEvent.createMany({ data });
+      return;
   }
 }
 
@@ -101,6 +105,7 @@ const TABLES: Record<ServiceName, string> = {
   booking: '"public"."outbox_events"',
   payment: '"payment"."outbox_events"',
   notification: '"notification"."outbox_events"',
+  identity: '"identity"."outbox_events"',
 };
 
 /** Every column of the row, the payload as the exact text Postgres stores. */
@@ -414,6 +419,7 @@ describe("failure metrics", () => {
       booking: zero,
       payment: zero,
       notification: zero,
+      identity: zero,
     });
   });
 
@@ -429,6 +435,7 @@ describe("failure metrics", () => {
       booking: { failed: 1, oldestFailedAgeMs: 5000, failedTransitions: 1 },
       payment: zero,
       notification: zero,
+      identity: zero,
     });
   });
 
@@ -455,5 +462,20 @@ describe("failure metrics", () => {
     expect(metrics.booking).toEqual({ failed: 2, oldestFailedAgeMs: 60_000, failedTransitions: 2 });
     expect(metrics.payment).toMatchObject({ failed: 1, failedTransitions: 2 });
     expect(metrics.notification).toEqual(zero);
+    expect(metrics.identity).toEqual(zero);
+  });
+
+  it("reports a FAILED row of the identity outbox under identity", async () => {
+    const row = seed(UNROUTED);
+    await insert("identity", [row]);
+    await ticks(
+      createOutboxRelay({ bus, prisma, service: "identity", maxPermanentFailures: 1 }),
+      1,
+    );
+
+    const metrics = await measureOutboxFailures({ prisma, now: new Date() });
+
+    expect(metrics.identity).toMatchObject({ failed: 1, failedTransitions: 1 });
+    expect(metrics.booking).toEqual(zero);
   });
 });

@@ -114,6 +114,8 @@ const PROCESSED: Record<ServiceName, (consumer: string, messageId: string) => Pr
     prisma.paymentProcessedMessage.count({ where: { consumer, messageId } }),
   notification: (consumer, messageId) =>
     prisma.notificationProcessedMessage.count({ where: { consumer, messageId } }),
+  identity: (consumer, messageId) =>
+    prisma.identityProcessedMessage.count({ where: { consumer, messageId } }),
 };
 
 /** Polls the runner until it has processed `messageId` (its `processed_messages` row exists). */

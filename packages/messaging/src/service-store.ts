@@ -5,7 +5,7 @@ import type { TransactionClient } from "@ticketarena/db";
  * relay and the consumer runner are shared code, so they reach those tables only through this
  * binding; nothing else in them knows which schema they run against.
  */
-export type ServiceName = "booking" | "payment" | "notification";
+export type ServiceName = "booking" | "payment" | "notification" | "identity";
 
 export interface OutboxRowInput {
   readonly id: string;
@@ -132,10 +132,43 @@ const notificationStore: ServiceStore = {
   },
 };
 
+const identityStore: ServiceStore = {
+  outboxTable: '"identity"."outbox_events"',
+  historyTable: '"identity"."outbox_event_history"',
+  processedTable: '"identity"."processed_messages"',
+  async insertOutbox(tx, data) {
+    await tx.identityOutboxEvent.create({ data });
+  },
+  async markPublished(tx, id) {
+    await tx.identityOutboxEvent.update({
+      where: { id },
+      data: { status: "PUBLISHED", publishedAt: new Date() },
+    });
+  },
+  async recordPublishFailure(tx, id, error) {
+    await tx.identityOutboxEvent.update({
+      where: { id },
+      data: { attempts: { increment: 1 }, lastError: error },
+    });
+  },
+  async insertProcessed(tx, data) {
+    await tx.identityProcessedMessage.create({ data });
+  },
+  async oldestPendingCreatedAt(db) {
+    const oldest = await db.identityOutboxEvent.findFirst({
+      where: { status: "PENDING" },
+      orderBy: { createdAt: "asc" },
+      select: { createdAt: true },
+    });
+    return oldest?.createdAt ?? null;
+  },
+};
+
 const stores: Record<ServiceName, ServiceStore> = {
   booking: bookingStore,
   payment: paymentStore,
   notification: notificationStore,
+  identity: identityStore,
 };
 
 export function serviceStore(service: ServiceName): ServiceStore {

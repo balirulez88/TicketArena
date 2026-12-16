@@ -17,12 +17,15 @@ export const SIGN_IN_EMAIL_QUIET_MS = 15 * MINUTE_MS;
 export const REGISTRATIONS_PER_ADDRESS = 5;
 export const REGISTRATION_WINDOW_MS = 60 * MINUTE_MS;
 
-/** A sign-in or registration refused by its rate limit. */
+/**
+ * A sign-in, registration or confirmation resend refused by its rate limit; `retryAfterMs` is when
+ * the window that refused it ends.
+ */
 export class RateLimitedError extends Error {
   readonly code = "RATE_LIMITED";
 
   constructor(readonly retryAfterMs: number) {
-    super(`RATE_LIMITED: too many attempts; retry in ${retryAfterMs} ms`);
+    super(`RATE_LIMITED: too many requests; retry in ${retryAfterMs} ms`);
     this.name = "RateLimitedError";
   }
 }

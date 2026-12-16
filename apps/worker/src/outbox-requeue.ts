@@ -3,7 +3,7 @@ import { z } from "zod";
 
 const requeueSchema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
-  service: z.enum(["booking", "payment", "notification"]),
+  service: z.enum(["booking", "payment", "notification", "identity"]),
   id: z.uuid(),
   operator: z.string().trim().min(1),
   reason: z.string().trim().min(1),
@@ -11,14 +11,14 @@ const requeueSchema = z.object({
 
 export interface RequeueCommand {
   readonly databaseUrl: string;
-  readonly service: "booking" | "payment" | "notification";
+  readonly service: "booking" | "payment" | "notification" | "identity";
   readonly outboxId: string;
   readonly operator: string;
   readonly reason: string;
 }
 
 /**
- * Validates `outbox:requeue --service <booking|payment|notification> --id <outbox id>
+ * Validates `outbox:requeue --service <booking|payment|notification|identity> --id <outbox id>
  * --operator <name> --reason <text>` and its `DATABASE_URL`, naming every bad field at once.
  */
 export function parseRequeueCommand(
@@ -38,7 +38,7 @@ export function parseRequeueCommand(
   const result = requeueSchema.safeParse({ ...values, DATABASE_URL: env["DATABASE_URL"] });
   if (!result.success) {
     throw new Error(
-      `Usage: outbox:requeue --service <booking|payment|notification> --id <outbox id> --operator <name> --reason <text>\n${z.prettifyError(result.error)}`,
+      `Usage: outbox:requeue --service <booking|payment|notification|identity> --id <outbox id> --operator <name> --reason <text>\n${z.prettifyError(result.error)}`,
     );
   }
   return {

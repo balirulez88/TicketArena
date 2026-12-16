@@ -25,12 +25,14 @@ export interface PrunedRows {
 }
 
 // `publishedAt` (every outbox) and the payment and notification `processedAt` are `timestamp`
-// columns that Prisma fills with UTC wall time; booking's `processedAt` is `timestamptz`. The
-// cutoff ($1) is a `timestamptz`, converted to UTC wall time where the column has no zone.
+// columns that Prisma fills with UTC wall time; booking's and identity's `processedAt` are
+// `timestamptz`. The cutoff ($1) is a `timestamptz`, converted to UTC wall time where the column
+// has no zone.
 const PROCESSED_AT_IS_TIMESTAMPTZ: Readonly<Record<ServiceName, boolean>> = {
   booking: true,
   payment: false,
   notification: false,
+  identity: true,
 };
 
 /**
@@ -102,6 +104,7 @@ export async function pruneRetention(
     booking: await prune("booking"),
     payment: await prune("payment"),
     notification: await prune("notification"),
+    identity: await prune("identity"),
   };
 }
 

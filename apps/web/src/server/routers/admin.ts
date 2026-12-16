@@ -47,7 +47,12 @@ const bookingMetrics = z.object({
   late_delivery_refund: count,
 });
 
-const perService = z.object({ booking: count, payment: count, notification: count });
+const perService = z.object({
+  booking: count,
+  payment: count,
+  notification: count,
+  identity: count,
+});
 
 const snapshotOutput = z.object({
   takenAt: z.date(),

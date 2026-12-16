@@ -1,7 +1,8 @@
 // Domain models arrive slice by slice under TDD. `public` is booking; `payment` is the mock
 // Payment service, which owns its own outbox and processed_messages (ADR 0009); `notification` is the
-// mock Notification service, same rule; `identity` holds accounts and their sign-in sessions, read
-// only by the web app's identity module (ADR 0009, ADR 0032).
+// mock Notification service, same rule; `identity` holds accounts, their sign-in sessions and email
+// confirmation tokens, read only by the web app's identity module, and the Identity service's own
+// outbox (ADR 0009, ADR 0032).
 
 generator client {
   provider = "prisma-client"
@@ -585,9 +586,10 @@ model User {
   email           String        @unique
   passwordHash    String
   /// Null until the user confirms the address.
-  emailVerifiedAt DateTime?     @db.Timestamptz(3)
-  createdAt       DateTime      @db.Timestamptz(3)
-  sessions        UserSession[]
+  emailVerifiedAt         DateTime?                @db.Timestamptz(3)
+  createdAt               DateTime                 @db.Timestamptz(3)
+  sessions                UserSession[]
+  emailVerificationTokens EmailVerificationToken[]
 
   @@map("users")
   @@schema("identity")
@@ -608,5 +610,95 @@ model UserSession {
 
   @@index([userId])
   @@map("user_sessions")
+  @@schema("identity")
+}
+
+/// A link that confirms a user's email. Only the SHA-256 of its random token is stored. Usable once,
+/// until `expiresAt` (24 hours after it was issued), and only while neither `usedAt` (redeemed) nor
+/// `invalidatedAt` (a later resend replaced it) is set; redemption is one conditional UPDATE on
+/// exactly those columns, so of concurrent redemptions one wins.
+model EmailVerificationToken {
+  id            String    @id @db.Uuid
+  userId        String    @db.Uuid
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Hex SHA-256 of the link's token.
+  tokenHash     String    @unique
+  createdAt     DateTime  @db.Timestamptz(3)
+  expiresAt     DateTime  @db.Timestamptz(3)
+  usedAt        DateTime? @db.Timestamptz(3)
+  invalidatedAt DateTime? @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("email_verification_tokens")
+  @@schema("identity")
+}
+
+enum IdentityOutboxStatus {
+  PENDING
+  PUBLISHED
+  FAILED
+
+  @@map("OutboxStatus")
+  @@schema("identity")
+}
+
+/// The Identity service's own outbox: same shape and rules as the booking one, separate table.
+model IdentityOutboxEvent {
+  id                String                       @id @default(uuid()) @db.Uuid
+  aggregateType     String
+  aggregateId       String
+  eventType         String
+  payload           Json
+  status            IdentityOutboxStatus         @default(PENDING)
+  attempts          Int                          @default(0)
+  lastError         String?
+  createdAt         DateTime                     @default(now())
+  publishedAt       DateTime?
+  /// As on the booking outbox: permanent failures towards the FAILED cap, and when it was reached.
+  permanentFailures Int                          @default(0)
+  failedAt          DateTime?                    @db.Timestamptz(3)
+  history           IdentityOutboxEventHistory[]
+
+  @@index([status, createdAt])
+  @@index([aggregateType, aggregateId])
+  /// The admin live feed's cursor order (ADR 0009).
+  @@index([createdAt, id])
+  @@map("outbox_events")
+  @@schema("identity")
+}
+
+/// The same append-only audit as `outbox_event_history` in `public`, for this service's outbox.
+model IdentityOutboxEventHistory {
+  id         BigInt              @id @default(autoincrement())
+  outboxId   String              @db.Uuid
+  outbox     IdentityOutboxEvent @relation(fields: [outboxId], references: [id], onDelete: Cascade)
+  /// `PUBLISH_FAILED` (a permanent publish failure) or `STATUS_CHANGED` (CHECK in the migration).
+  kind       String
+  /// Set for `STATUS_CHANGED` only: `PENDING` -> `FAILED` by the relay, `FAILED` -> `PENDING` by a requeue.
+  fromStatus String?
+  toStatus   String?
+  /// The row's `attempts` when the entry was written.
+  attempt    Int
+  error      String?
+  /// Who requeued the row and why; set only on a requeue.
+  operator   String?
+  reason     String?
+  at         DateTime            @db.Timestamptz(3)
+
+  @@index([outboxId, id])
+  @@map("outbox_event_history")
+  @@schema("identity")
+}
+
+/// The Identity service's consumer checkpoint (ADR 0007, ADR 0009). Identity consumes nothing yet;
+/// the table keeps its schema the same shape as every other service's for the shared relay code.
+model IdentityProcessedMessage {
+  consumer    String
+  messageId   String
+  streamSeq   BigInt
+  processedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([consumer, messageId])
+  @@map("processed_messages")
   @@schema("identity")
 }

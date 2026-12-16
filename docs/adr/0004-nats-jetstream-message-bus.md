@@ -49,3 +49,9 @@ The subject sets do not overlap. The server runs with `sync_interval: always`.
   it (default vs `always`); the setting stays unless the numbers say otherwise.
 - Single-node JetStream on one Fly volume: losing the disk loses in-flight messages. The outbox is
   the recovery source (ADR 0011).
+
+## Amendments
+
+- **2026-12-14, identity events (ticket 85):** `TICKETARENA` also captures `ta.user.>`, the
+  Identity service's events (`ta.user.verification_requested`). The subject sets still do not
+  overlap; `ensureTopology()` updates an existing stream in place, keeping its messages.

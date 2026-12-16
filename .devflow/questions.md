@@ -1562,3 +1562,19 @@ How long does an unsettled sign-in reservation hold its slot?
 Assumed: 30 s (SIGN_IN_RESERVATION_MS); a failed release after success is only logged; refusal by reservations reports time until the oldest expires
 
 Answer: (open)
+
+## 2026-12-13 20:40 ticket 85
+
+The web app has no configured public origin; what form does the confirmation link in user.verification_requested take?
+
+Assumed: A site-relative path /<locale>/confirm-email?token=<token> (locale from the register/resend input, default en). Building an absolute URL from the request's Host header would let a forged Host poison the emailed link; an origin setting can be added when real email is sent.
+
+Answer: (open)
+
+## 2026-12-13 20:40 ticket 85
+
+The identity service consumes no messages; does its schema get a processed_messages table?
+
+Assumed: Yes: identity gets outbox_events, outbox_event_history and processed_messages like every other service (ADR 0009), so the shared relay, retention, requeue and republish code binds to it unchanged.
+
+Answer: (open)

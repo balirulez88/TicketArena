@@ -114,13 +114,38 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   closed**, like the admin login: when the store is unreachable or not configured, sign-in and
   registration answer `SERVICE_UNAVAILABLE` (logged), while existing sessions, which live in
   Postgres, keep resolving.
+- **Email confirmation** (`identity/email-confirmation.ts`, `identity/confirmation-resend-limit.ts`):
+  registration takes an optional `locale` (`en` default) and, in its transaction, issues a
+  confirmation token (random 256-bit, only its SHA-256 in `identity.email_verification_tokens`,
+  single-use, valid 24 hours) and writes `user.verification_requested` (`userId`, `email`, `link`)
+  to the identity outbox. The link is site-relative, `/<locale>/confirm-email?token=<token>`: the app
+  has no configured public origin, and one taken from the request's Host header could be forged into
+  the mail. `account.confirmEmail({ token })` (no sign-in needed: the link may open in any browser)
+  redeems it with one conditional UPDATE in the same transaction as setting `emailVerifiedAt`; an
+  unknown, malformed, expired, used or replaced token answers `BAD_REQUEST` / `TOKEN_INVALID`, and of
+  concurrent redemptions of one token exactly one succeeds. Confirmation and resend take their locks
+  in one order, the user row first and then the tokens (confirmation finds the token's user without
+  a lock), so an overlapping pair queues instead of deadlocking. `account.resendConfirmation({ locale })`
+  needs a user (`UNAUTHORIZED` / `AUTH_REQUIRED`); for a confirmed user it is a successful no-op
+  (`{ sent: false }`, checked before the limit, so it uses none). Otherwise it takes the resend limit
+  (`ctx.confirmationResendLimit`: 1 per 60 s and 5 per 24 h per user, two fixed windows in the
+  Upstash store; the day window counts only resends the minute window admitted), then locks the user
+  row, invalidates every earlier unused token and issues a new one (`{ sent: true }`). Past the limit
+  it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with `retryAfterMs`; the limit **fails closed** like the
+  admin login: an unconfigured or unreachable store refuses the resend with `SERVICE_UNAVAILABLE`
+  while signed-in requests keep working. Tokens, their hashes and links are never logged.
 - **`ta_auth` cookie:** the session token, `Path=/; HttpOnly; Secure; SameSite=Lax`, `Max-Age` of
   the session's 30 days; cleared with `Max-Age=0`.
 - **Pages:** `/[locale]/sign-in` and `/[locale]/register` (forms in
   `components/account/account-forms.tsx`; after success the cached queries are invalidated and the
   browser goes home). The header's account corner (`components/account/account-menu.tsx`) reads
   `session.whoami`: sign-in and registration links for a guest, the user's email and a sign-out
-  button otherwise.
+  button otherwise. `/[locale]/confirm-email?token=...` redeems the link's token in the browser
+  once (`components/account/email-confirmation.tsx`, `ConfirmEmail`; not while rendering on the
+  server, so a mail scanner fetching the URL does not spend it) and says whether the address is
+  confirmed. Below the header, `ConfirmationReminder` asks a signed-in, unconfirmed user to confirm
+  and offers "Send a new link" (in the page's language), with distinct sent and rate-limited
+  messages; it disappears once `session.whoami` reports the address confirmed.
 - **Context seam:** `createTRPCContext` gives the request an `identify()` that resolves the
   `Principal` at most once; `publicProcedure` (and so `admittedProcedure`) puts it on
   `ctx.principal`, while `catalogProcedure` and `adminProcedure` never resolve it, so a catalog
@@ -149,7 +174,8 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   and hand it to the booking service; they are the only booking procedures that do, and with the
   metrics unconfigured they book uncounted instead of failing
   ([database](../database/index.md)). The lazy dependencies (`metrics`, `metricsReader`,
-  `metricsReset`, `rateLimiter`, `catalogLimit`, `accountLimits`, `queueStore`) and the logger are one `ContextServices` per process
+  `metricsReset`, `rateLimiter`, `catalogLimit`, `accountLimits`, `queueStore`,
+  `confirmationResendLimit`) and the logger are one `ContextServices` per process
   (`createContextServices` over `process.env`); `createTRPCContextFactory(booking, services)` lets
   a test build the real context over its own environment.
 - **Admin access** (`identity/admin-session.ts`, `identity/admin-login.ts`): separate from the
@@ -195,7 +221,7 @@ ADR 0009), and per event (all events, by `onSaleAt`) seats by stored status, `qu
 `late_delivery_refund`) read through `ctx.metricsReader()` (`createRedisBookingMetricsReader` over
 the Upstash client's `HGETALL`). Counters are best-effort: when they cannot be read the event's
 `metrics` is `null` and the rest is still returned. A `HELD` seat whose hold lapsed counts as held
-until the sweeper expires it. `messageHealth.outboxLagMs` is each service outbox's oldest `PENDING`
+until the sweeper expires it. `messageHealth.outboxLagMs` is each service outbox's (identity's included) oldest `PENDING`
 age, read from Postgres (`admin/outbox-feed.ts`, `measureOutboxLags`); `messageHealth.delivery` is
 the worker's `/health` `delivery` block (consumer lag, pending acks, redeliveries, DLQ size and
 oldest age), read through `ctx.workerHealth()` (`worker-health.ts`: GET `WORKER_HEALTH_URL` with an
@@ -204,7 +230,8 @@ it reports `unavailable`; `refundPendingAgeMaxMs` is `BookingService.refundPendi
 figures are separate reads, not one transaction.
 
 **Live feed.** `admin.feed({ cursor?, limit = 50 (1 to 200), correlationId? })` reads the union of
-the three service outboxes (`readOutboxFeed`, one indexed branch per table, ADR 0009) in
+the four service outboxes (booking, payment, notification and identity; `readOutboxFeed`, one
+indexed branch per table, ADR 0009) in
 `(createdAt, id)` order, oldest first. Without a cursor it returns the newest `limit` entries; with
 one, only the entries strictly after it. `nextCursor` is the last entry's `(createdAt, id)`, or the
 input cursor when nothing new came (`null` for an empty log). Each entry carries `id`, `service`,
@@ -485,7 +512,7 @@ Code: `apps/web/src/app/` (routes) and `apps/web/src/components/` (client compon
 ## Worker
 
 Code: `apps/worker/src/`; decision: [ADR 0013](../adr/0013-deployment-topology.md). `startWorker` ensures
-the JetStream topology first, binds the `/health` port (a port in use rejects naming the port, before anything has started), then starts the outbox **relay** (polls every 250 ms, batch of 100) and one
+the JetStream topology first, binds the `/health` port (a port in use rejects naming the port, before anything has started), then starts one outbox **relay** per service outbox (booking, payment, notification, identity; each polls every 250 ms, batch of 100) and one
 **consumer runner** per registered consumer, and the **sweeper** (`sweeper.ts`: calls
 `BookingService.sweepExpired()`, which expires holds and then overdue orders, at start and then 15 s after each sweep ends, `SWEEP_INTERVAL_MS`; a
 failed sweep is logged and retried next time; `stop()` cancels the wait at once), the **refund reconciler** (`BookingService.reconcileRefunds()` at start and then 5 min after each pass ends, `RECONCILE_INTERVAL_MS`, on `periodic-loop.ts`; see [database](../database/index.md#refund-reconciler)), the waiting-room **admission ticker** (every 1 s, `ADMIT_INTERVAL_MS`) and **slot reaper** (every 15 s, `REAP_INTERVAL_MS`) in `admission.ts` on the generic `periodic-loop.ts` (same run-then-wait, log-and-retry, prompt-stop behaviour), each a pass over every event (see [waiting room](waiting-room.md#admission-and-slots)), and serves `GET /health` (`{ status: "ok", redis: "ok" | "unavailable" }`, Redis probed with a bounded `PING`, plus the outbox `FAILED` metrics and the broker's delivery figures, see [messaging](../messaging/index.md)). Redis is never awaited at start: its client (`redis.ts`, `createWorkerRedis`) connects on first use with bounded connects and commands, so an outage pauses only the ticker and reaper ([waiting room](waiting-room.md#redis-outage)). Configuration is validated once in
@@ -549,8 +576,11 @@ exits, so its rows stay `PENDING` for the next start.
   Credentials: the account procedures log ids only (`userId`), never a password, token or hash
   (`account.test.ts` scans every line of a register, refused registration, failed sign-in,
   sign-in and sign-out); as a safety net the value of any key matching `password`, `token`,
-  `secret` or `hash` (`CREDENTIAL_KEY`: `newPassword`, `tokenHash`, `sessionSecret`) is
-  `[Redacted]`, and an argon2 hash in PHC form (`$argon2id$...`) inside any string is masked.
+  `secret`, `hash` or `link` (`CREDENTIAL_KEY`: `newPassword`, `tokenHash`, `sessionSecret`, a
+  confirmation event's `link`) is `[Redacted]`, an argon2 hash in PHC form (`$argon2id$...`) inside
+  any string is masked, and so is a URL query's token (`?token=...` becomes `?token=[Redacted]`).
+  `email-confirmation.test.ts` scans every line of a registration, resends and confirmations for the
+  tokens and their hashes.
 
 ## Children
 

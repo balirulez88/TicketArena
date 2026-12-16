@@ -18,8 +18,11 @@ export const REDACTED = "[Redacted]";
 // contactEmail, buyerEmail, e-mail, contactPhone, phoneNumber, recipient (an email or a phone).
 const CONTACT_KEY = /e-?mail|phone|recipient/i;
 // password, newPassword, passwordHash, token, tokenHash, authToken, sessionSecret. Code never logs
-// these on purpose (the account procedures log ids only); the key rule catches a mistake.
-const CREDENTIAL_KEY = /password|token|secret|hash/i;
+// these on purpose (the account procedures log ids only); the key rule catches a mistake. `link` is
+// an email confirmation link, whose query carries a usable token.
+const CREDENTIAL_KEY = /password|token|secret|hash|link/i;
+// A token in a URL's query (`?token=...`), e.g. a confirmation link inside an error message.
+const TOKEN_IN_TEXT = /([?&]token=)[A-Za-z0-9_-]+/g;
 // An argon2 hash in PHC form (`$argon2id$v=19$m=...$salt$hash`), e.g. inside an error message.
 const ARGON2_IN_TEXT = /\$argon2(?:id|i|d)\$[A-Za-z0-9+/=,$.-]+/g;
 // The local part takes every character `z.email()` (the checkout's email rule) accepts, so no
@@ -38,6 +41,7 @@ const PHONE_IN_TEXT = new RegExp(
 function redactText(text: string): string {
   return text
     .replace(ARGON2_IN_TEXT, REDACTED)
+    .replace(TOKEN_IN_TEXT, `$1${REDACTED}`)
     .replace(EMAIL_IN_TEXT, REDACTED)
     .replace(PHONE_IN_TEXT, REDACTED);
 }

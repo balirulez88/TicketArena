@@ -45,7 +45,7 @@ function snapshotWith(holdOk: number): AdminSnapshot {
       },
     ],
     messageHealth: {
-      outboxLagMs: { booking: 1500, payment: 0, notification: 250 },
+      outboxLagMs: { booking: 1500, payment: 0, notification: 250, identity: 0 },
       delivery: deliveryFigures,
     },
     refundPendingAgeMaxMs: 125_000,

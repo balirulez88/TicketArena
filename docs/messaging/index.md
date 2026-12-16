@@ -41,7 +41,7 @@ update is attempted (TD-036). The two streams' subjects are disjoint, so every m
 exactly one of them. It never waits for Redis: the relay, the consumers and the sweeper
 run during a Redis outage (see [waiting room](../architecture/waiting-room.md#redis-outage)). It serves
 `GET /health`, which reports Redis separately (`"redis": "ok" | "unavailable"`) and the outbox's
-`FAILED` rows (`"outbox": { "alert": boolean, "services": { booking, payment, notification } }`, each
+`FAILED` rows (`"outbox": { "alert": boolean, "services": { booking, payment, notification, identity } }`, each
 `{ failed, oldestFailedAgeMs, failedTransitions }`, or `"unavailable"` when the database cannot be read)
 and the broker's delivery figures for the admin dashboard (`"delivery": { "consumers": { <durable>:
 { lag, pendingAcks, redeliveries } | null }, "dlq": { size, oldestAgeMs } }`, or `"unavailable"` when
@@ -60,7 +60,9 @@ JetStream API call alone may wait the client's 5 s default) costs at most one de
 check. The web dashboard reads `/health` with an 800 ms timeout, so while a probe hangs it shows the
 NATS figures as unavailable.
 
-- **Relay** (`packages/messaging/src/outbox-relay.ts`): every 250 ms interval it claims a batch of 100 `PENDING`
+- **Relay** (`packages/messaging/src/outbox-relay.ts`): the worker runs one per service outbox
+  (`booking`, `payment`, `notification`, `identity`; ADR 0009), each bound to its schema through
+  `service-store.ts`. Every 250 ms interval it claims a batch of 100 `PENDING`
   rows with `FOR UPDATE SKIP LOCKED` in one transaction, publishes each to `ta.<eventType>` with
   `Nats-Msg-Id = outbox id`, awaits the PubAck and marks the row `PUBLISHED`. A failed publish increments
   `attempts`, stores `lastError` and leaves the row `PENDING`. Only the oldest `PENDING` row of an aggregate is
@@ -219,19 +221,20 @@ Each slice that emits an event adds a row here. Every event travels in the envel
 `packages/contracts` (`id`, `type`, `version`, `occurredAt`, `correlationId`, `causationId`,
 optional `holdId`/`orderId`, `payload`); the full envelope is stored as the outbox row payload.
 
-| Event type                 | Producer                                                                | Consumers                                         | Payload version |
-| -------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------- | --------------- |
-| `seat.held`                | `BookingService.holdSeats` (same TX)                                    | none yet                                          | 1               |
-| `hold.released`            | `BookingService.releaseHold` (same TX)                                  | none yet                                          | 1               |
-| `hold.expired`             | `BookingService.sweepExpired` (same TX)                                 | none yet                                          | 1               |
-| `order.placed`             | `BookingService.placeOrder` (same TX)                                   | `payment`                                         | 1               |
-| `payment.succeeded`        | mock Payment handler (same TX, `payment` outbox)                        | `booking-saga`                                    | 1               |
-| `payment.failed`           | mock Payment handler (same TX, `payment` outbox)                        | `booking-saga-failed`                             | 1               |
-| `order.confirmed`          | booking saga handler (same TX)                                          | `notification`                                    | 1               |
-| `order.cancelled`          | booking saga handler (same TX)                                          | `notification-cancelled`                          | 1               |
-| `order.expired`            | `BookingService.sweepExpired`; booking saga on a late capture (same TX) | `notification-expired`                            | 1               |
-| `payment.refund_requested` | booking saga handler; reconciler re-emit and `retryRefund` (same TX)    | `payment-refund`, `notification-refund-requested` | 1               |
-| `payment.refunded`         | mock Payment refund handler (same TX, `payment` outbox)                 | `booking-saga-refunded`, `notification-refunded`  | 1               |
+| Event type                    | Producer                                                                         | Consumers                                         | Payload version |
+| ----------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------- | --------------- |
+| `seat.held`                   | `BookingService.holdSeats` (same TX)                                             | none yet                                          | 1               |
+| `hold.released`               | `BookingService.releaseHold` (same TX)                                           | none yet                                          | 1               |
+| `hold.expired`                | `BookingService.sweepExpired` (same TX)                                          | none yet                                          | 1               |
+| `order.placed`                | `BookingService.placeOrder` (same TX)                                            | `payment`                                         | 1               |
+| `payment.succeeded`           | mock Payment handler (same TX, `payment` outbox)                                 | `booking-saga`                                    | 1               |
+| `payment.failed`              | mock Payment handler (same TX, `payment` outbox)                                 | `booking-saga-failed`                             | 1               |
+| `order.confirmed`             | booking saga handler (same TX)                                                   | `notification`                                    | 1               |
+| `order.cancelled`             | booking saga handler (same TX)                                                   | `notification-cancelled`                          | 1               |
+| `order.expired`               | `BookingService.sweepExpired`; booking saga on a late capture (same TX)          | `notification-expired`                            | 1               |
+| `payment.refund_requested`    | booking saga handler; reconciler re-emit and `retryRefund` (same TX)             | `payment-refund`, `notification-refund-requested` | 1               |
+| `payment.refunded`            | mock Payment refund handler (same TX, `payment` outbox)                          | `booking-saga-refunded`, `notification-refunded`  | 1               |
+| `user.verification_requested` | `account.register` and `account.resendConfirmation` (same TX, `identity` outbox) | `notification-verification`                       | 1               |
 
 `seat.held` payload: `holdId`, `eventId`, `seatIds`, `holdExpiresAt`. Its `correlationId` is
 minted here and reused by every later event of the booking.
@@ -273,14 +276,23 @@ Notification tells the buyer the refund completed (`notification-refunded`).
 a failed attempt, not a failed checkout. `order.cancelled` payload: `orderId`, `reason`
 (`payment_failed`), `contact`; it carries the order's `holdId`, `orderId` and correlation.
 
+`user.verification_requested` payload (`userVerificationRequestedPayloadSchema` in
+`packages/contracts`): `userId`, `email` (the normalized address) and `link`, the site-relative
+confirmation link `/<locale>/confirm-email?token=<token>` (the only place the raw token exists; it is
+useless once used, replaced by a resend or 24 hours old). Its aggregate is `user` / `userId`; each
+one starts its own chain (a fresh `correlationId`, `causationId: null`, no `holdId` or `orderId`). It
+is published on `ta.user.verification_requested`.
+
 ## Notification
 
 `notification` (`service: "notification"`, `apps/worker/src/notification/`) consumes `order.confirmed`
 (template `order-confirmation`); the durable consumer `notification-expired` runs the same handler on
 `order.expired` (template `order-expiry`) and `notification-cancelled` on `order.cancelled` (template
 `order-cancellation`), `notification-refund-requested` on `payment.refund_requested` (template
-`refund-initiated`) and `notification-refunded` on `payment.refunded` (template `refund-completed`),
-because a durable consumer takes one filter subject. A refund event without a contact (only an
+`refund-initiated`), `notification-refunded` on `payment.refunded` (template `refund-completed`)
+and `notification-verification` on identity's `user.verification_requested` (template
+`email-verification`, EMAIL only, to the payload's `email`; the provider gets the template, and the
+link is not stored in the record), because a durable consumer takes one filter subject. A refund event without a contact (only an
 `unknown_order` refund: the order and its buyer are gone) is logged and acked with no record. It
 runs in three steps, spread into the runner as `beforeTransaction` + `handler`:
 

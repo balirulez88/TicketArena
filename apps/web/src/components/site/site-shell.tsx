@@ -2,6 +2,7 @@ import { Ticket } from "lucide-react";
 import { useTranslations } from "next-intl";
 import type { ReactNode } from "react";
 import { AccountMenu } from "@/components/account/account-menu";
+import { ConfirmationReminder } from "@/components/account/email-confirmation";
 import { ThemeProvider } from "@/components/theme/theme-provider";
 import { ThemeSwitch } from "@/components/theme/theme-switch";
 import { buttonVariants } from "@/components/ui/button";
@@ -17,6 +18,7 @@ export function SiteShell({ children }: { readonly children: ReactNode }) {
     <ThemeProvider>
       <div className="flex min-h-dvh flex-col">
         <SiteHeader />
+        <ConfirmationReminder />
         <div className="flex-1">{children}</div>
         <SiteFooter />
       </div>

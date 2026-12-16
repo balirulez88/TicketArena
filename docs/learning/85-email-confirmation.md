@@ -18,7 +18,7 @@ Három döntés számít (kód: `apps/web/src/server/identity/email-confirmation
 
 Apróbb döntések: a link relatív (`/<locale>/confirm-email?token=...`), mert a `Host` fejlécből épített abszolút URL-t hamisítani lehetne (`.devflow/questions.md`); az oldal a böngészőben váltja be a tokent, nem szerveroldali renderelésnél, így egy levélszkenner GET-je nem égeti el.
 
-**Ismert korlát:** a `confirm` előbb a token sort, majd a user sort módosítja; a `resend` előbb a user sort zárolja (`FOR UPDATE`), aztán a tokeneket érvényteleníti. A zárolási sorrend tehát ellentétes, ezért egy átfedő confirm és resend deadlockba futhat. Ilyenkor a Postgres az egyik kérést megszakítja (az hibával tér vissza), adat nem sérül. Ezt nem kezeli újrapróbálás, és nincs rá teszt.
+**Egy zárolási sorrend:** a `confirm` és a `resend` is előbb a user sort zárolja (`FOR UPDATE`), és csak utána nyúl a tokenekhez. A `confirm` a tokenből zár nélkül kikeresi a `userId`-t, zárolja a usert, majd a feltételes `UPDATE` dönt a token sorsáról. Ha közben egy resend már érvénytelenítette a tokent, a link `TOKEN_INVALID`. Eredetileg a `confirm` előbb a tokent, aztán a usert zárolta, a `resend` fordítva, így egy átfedő kéréspár deadlockba futott, és az egyik kérés 500-as hibát kapott. A review ezt kiszúrta, és a javítás egységes sorrendet vezetett be.
 
 ## Alternatívák
 
@@ -49,7 +49,7 @@ Apróbb döntések: a link relatív (`/<locale>/confirm-email?token=...`), mert 
 - **Dupla kézbesítés, dupla levél:** `apps/worker/src/email-verification-flow.test.ts`, "records exactly one confirmation email ..., also when the message is delivered twice".
 - **Token a logban:** "no token or link appears in a log line of registration, resend or confirmation".
 - **Az identity outbox láthatatlan az adminnak:** "shows the identity outbox's rows" (`admin.feed`).
-- **Confirm és resend deadlock:** nincs védve, lásd az ismert korlátot.
+- **Confirm és resend deadlock:** "a confirmation that overlaps a resend for the same user waits for it, and the replaced link is TOKEN_INVALID" (a resend és a confirm egy zárolt user sorra vár, a zár elengedésekor pont az az átfedés jön létre, amely ellentétes sorrendnél deadlockot okozna).
 
 ## Interjúkérdések
 
@@ -57,4 +57,4 @@ Apróbb döntések: a link relatív (`/<locale>/confirm-email?token=...`), mert 
 2. **Hogyan lesz pontosan egy sikeres beváltás párhuzamosan?** Egy feltételes `UPDATE ... RETURNING`; a vesztes megvárja a sorzárat, és a commitolt `usedAt` miatt nem talál sort, ezért `TOKEN_INVALID`.
 3. **Miért csak a hash van az adatbázisban?** Szivárgó tábla nem ad használható linket. A token véletlen 256 bit, ezért sima SHA-256 elég.
 4. **Miért fail closed a limit, és mi az ára?** Limit nélkül a Notification korlátlanul küldene. Ára, hogy a tár kiesésekor senki nem kap új linket.
-5. **Mi a gyenge pont a zárolásban?** A confirm és a resend ellentétes sorrendben zárol, ezért átfedésnél deadlock lehetséges: az egyik kérés hibázik, adat nem sérül. Javítás: azonos sorrend (mindkettő előbb a user sort zárolja).
+5. **Hogyan kerüli el a confirm és a resend a deadlockot?** Mindkettő ugyanabban a sorrendben zárol: előbb a user sort, aztán a tokeneket. A confirm a tokenből csak olvasással keresi ki a usert, és a beváltásról a zár után dönt. Ellentétes sorrendnél egy átfedő pár egyik kérését a Postgres megszakította volna (500-as hiba, és a resend Redis-kerete is elfogyott volna).

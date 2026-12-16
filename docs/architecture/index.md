@@ -123,7 +123,9 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   the mail. `account.confirmEmail({ token })` (no sign-in needed: the link may open in any browser)
   redeems it with one conditional UPDATE in the same transaction as setting `emailVerifiedAt`; an
   unknown, malformed, expired, used or replaced token answers `BAD_REQUEST` / `TOKEN_INVALID`, and of
-  concurrent redemptions of one token exactly one succeeds. `account.resendConfirmation({ locale })`
+  concurrent redemptions of one token exactly one succeeds. Confirmation and resend take their locks
+  in one order, the user row first and then the tokens (confirmation finds the token's user without
+  a lock), so an overlapping pair queues instead of deadlocking. `account.resendConfirmation({ locale })`
   needs a user (`UNAUTHORIZED` / `AUTH_REQUIRED`); for a confirmed user it is a successful no-op
   (`{ sent: false }`, checked before the limit, so it uses none). Otherwise it takes the resend limit
   (`ctx.confirmationResendLimit`: 1 per 60 s and 5 per 24 h per user, two fixed windows in the

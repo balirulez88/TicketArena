@@ -126,9 +126,20 @@ export function createEmailConfirmationService({
       const tokenHash = await hashSessionToken(token);
       const at = now();
       const userId = await db().$transaction(async (tx) => {
+        // Locks in the order a resend takes them, user row first and then the tokens, so a
+        // confirmation and a resend of one user queue instead of deadlocking. The token is only
+        // looked up here; whether it can be redeemed is decided below, after the user lock.
+        const [found] = await tx.$queryRaw<{ userId: string }[]>`
+          SELECT "userId"::text AS "userId" FROM "identity"."email_verification_tokens"
+          WHERE "tokenHash" = ${tokenHash}`;
+        if (found === undefined) {
+          throw new TokenInvalidError();
+        }
+        await tx.$queryRaw`
+          SELECT 1 FROM "identity"."users" WHERE "id" = ${found.userId}::uuid FOR UPDATE`;
         // One conditional UPDATE is the whole decision: a concurrent redemption of the same token
-        // waits for this row lock and then re-checks the WHERE against the committed row (READ
-        // COMMITTED), finds `usedAt` set and updates nothing. So exactly one redemption wins.
+        // waits for the user lock and then finds `usedAt` set, and a resend that committed first
+        // has set `invalidatedAt`. So exactly one redemption wins, and never one of a replaced link.
         const [redeemed] = await tx.$queryRaw<{ userId: string }[]>`
           UPDATE "identity"."email_verification_tokens"
           SET "usedAt" = ${at}
@@ -167,8 +178,9 @@ export function createEmailConfirmationService({
         throw new RateLimitedError(decision.retryAfterMs);
       }
       const sent = await db().$transaction(async (tx) => {
-        // The user row lock orders this resend against a concurrent confirmation, which updates
-        // the same row: a confirmation that committed first is seen here and nothing is sent.
+        // The user row lock orders this resend against a concurrent confirmation, which takes the
+        // same lock first (one lock order, so no deadlock): a confirmation that committed first is
+        // seen here and nothing is sent.
         const [locked] = await tx.$queryRaw<{ verified: boolean }[]>`
           SELECT "emailVerifiedAt" IS NOT NULL AS "verified"
           FROM "identity"."users" WHERE "id" = ${userId}::uuid FOR UPDATE`;

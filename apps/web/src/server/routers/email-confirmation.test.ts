@@ -110,6 +110,45 @@ async function registered(newBrowser: ReturnType<typeof server>, locale?: "en" |
   return { browser, email, userId };
 }
 
+/** Holds a FOR UPDATE lock on the user's row until `release`; `taken` settles once it is held. */
+function lockUserRow(userId: string): {
+  taken: Promise<void>;
+  release: () => void;
+  held: Promise<void>;
+} {
+  let release = (): void => undefined;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let lockTaken = (): void => undefined;
+  const taken = new Promise<void>((resolve) => {
+    lockTaken = resolve;
+  });
+  const held = db().$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "identity"."users" WHERE "id" = ${userId}::uuid FOR UPDATE`;
+      lockTaken();
+      await released;
+    },
+    { timeout: 60_000 },
+  );
+  return { taken, release, held };
+}
+
+/** Waits until this many sessions of the test database wait on a lock. */
+async function waitForLockWaiters(count: number): Promise<void> {
+  for (let tries = 0; tries < 200; tries += 1) {
+    const [row] = await db().$queryRaw<{ waiting: number }[]>`
+      SELECT count(*)::int AS waiting FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    if ((row?.waiting ?? 0) >= count) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`fewer than ${count} requests waited on a lock`);
+}
+
 describe("registration issues a confirmation link", () => {
   test("writes exactly one user.verification_requested to the identity outbox, with the address and the link, and stores only the token's hash, valid 24 hours", async () => {
     const { userId, email } = await registered(server());
@@ -196,6 +235,34 @@ describe("account.confirmEmail", () => {
     expect(await rejectionOf<AppRouter>(Promise.reject(refused?.reason))).toMatchObject({
       data: { code: "BAD_REQUEST", domainCode: "TOKEN_INVALID" },
     });
+    expect(await browser.client.session.whoami.query()).toMatchObject({ emailVerified: true });
+  });
+
+  test("a confirmation that overlaps a resend for the same user waits for it, and the replaced link is TOKEN_INVALID", async () => {
+    const newBrowser = server();
+    const { browser, userId } = await registered(newBrowser);
+    const token = await latestToken(userId);
+    const elsewhere = await newBrowser();
+
+    // The resend queues for the user row first and the confirmation second, so when the row is
+    // let go the resend holds the user while the confirmation is mid-transaction: the overlap in
+    // which locks taken in opposite orders would deadlock.
+    const lock = lockUserRow(userId);
+    await lock.taken;
+    const resend = browser.client.account.resendConfirmation.mutate({});
+    await waitForLockWaiters(1);
+    const confirm = rejectionOf<AppRouter>(elsewhere.client.account.confirmEmail.mutate({ token }));
+    await waitForLockWaiters(2);
+    lock.release();
+    await lock.held;
+
+    expect(await resend).toEqual({ sent: true });
+    expect((await confirm).data).toMatchObject({
+      code: "BAD_REQUEST",
+      domainCode: "TOKEN_INVALID",
+    });
+    expect(await browser.client.session.whoami.query()).toMatchObject({ emailVerified: false });
+    await elsewhere.client.account.confirmEmail.mutate({ token: await latestToken(userId) });
     expect(await browser.client.session.whoami.query()).toMatchObject({ emailVerified: true });
   });
 

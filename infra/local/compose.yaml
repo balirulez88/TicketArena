@@ -102,6 +102,10 @@ services:
       ADMISSION_SECRET: local-stack-admission-secret-0123456789abcdef
       ADMIN_PASSWORD: local-stack-admin-password
       WORKER_HEALTH_URL: http://worker:8080/health
+      # The mock mailbox (/en/mock-mailbox, GET /api/mock-mailbox with x-mock-mailbox-key): the
+      # emails the worker's mock Notification service recorded, confirmation links included.
+      MOCK_MAILBOX_ENABLED: "true"
+      MOCK_MAILBOX_SECRET: local-stack-mock-mailbox-secret-0123456789abcdef
     depends_on:
       migrate:
         condition: service_completed_successfully

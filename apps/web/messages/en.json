@@ -181,5 +181,17 @@
     "resend": "Send a new link",
     "resent": "We sent a new link to {email}.",
     "rateLimited": "You asked for a new link too recently. Please wait a little and try again."
+  },
+  "MockMailbox": {
+    "title": "Mock mailbox",
+    "intro": "The emails the mock Notification service recorded. No real email is sent; this page exists only in development and tests.",
+    "keyLabel": "Mailbox key",
+    "unlock": "Open the mailbox",
+    "keyInvalid": "Wrong key. Try again.",
+    "listLabel": "Recorded emails",
+    "empty": "No emails recorded yet.",
+    "to": "To: {address}",
+    "recordedAt": "recorded {time}",
+    "openLink": "Open the link"
   }
 }

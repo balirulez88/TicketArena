@@ -126,9 +126,12 @@ so a visitor cannot search or filter.
 
 - A development view of the Notification service's recorded emails, like the live feed is an
   operator view of the outboxes: a page and a data endpoint.
-- Off unless `MOCK_MAILBOX_ENABLED=true`; enabling it requires `MOCK_MAILBOX_SECRET` (at least 32
-  bytes). `parseServerEnv` refuses to start with it enabled under **any** `VERCEL_ENV` (production,
-  preview, development). Enabled only in the local stack, `.env.test` and the isolated E2E build.
+- Off unless `MOCK_MAILBOX_ENABLED=true`; enabling it requires `MOCK_MAILBOX_SECRET` in the mailbox
+  key format (32 to 256 visible ASCII characters, no whitespace; the same format the header and the
+  form accept). `parseServerEnv` refuses to start with it enabled under **any** `VERCEL_ENV`
+  (production, preview, development) or with `VERCEL` set, and the Vercel build fails with it
+  enabled. A leftover secret is not checked while the mailbox is off. Enabled only in the local
+  stack, `.env.test` and the isolated E2E build.
 - Disabled: page and endpoint answer 404. Enabled: both serve only with the secret, compared in
   constant time; Playwright sends it as the `x-mock-mailbox-key` header, a person enters it once in
   a form that sets an httpOnly cookie. Not behind the admin login (its global 1 per 10 s limit

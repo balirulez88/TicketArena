@@ -13,7 +13,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** 85, 86
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-17 on devflow/run-202612170949-g87 (run 202612170949)
 
 - [ ] With the switch off, the page and the endpoint answer 404, with or without a secret
 - [ ] With the switch on, a request without the secret or with a wrong one is refused, and one with the right secret (header for the endpoint, cookie for the page) lists the recorded confirmation emails with their links

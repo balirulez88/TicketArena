@@ -140,6 +140,12 @@ below shows what is built.
   replaced token is `TOKEN_INVALID`), and a banner under the header lets a signed-in, unconfirmed
   user request a new link (`account.resendConfirmation`: invalidates earlier tokens, 1 per 60 s and
   5 per 24 h per user, `RATE_LIMITED` past it, fails closed without Redis, a no-op once confirmed).
+  The mock mailbox (`/[locale]/mock-mailbox`, `GET /api/mock-mailbox`) lists the recorded emails
+  with their confirmation links for the holder of `MOCK_MAILBOX_SECRET` (header
+  `x-mock-mailbox-key`, or a form that sets an httpOnly cookie); off (404) unless
+  `MOCK_MAILBOX_ENABLED=true`, refused at start-up under any `VERCEL_ENV` or `VERCEL` and by the
+  Vercel build, the key 32 to 256 visible ASCII characters, on only in the local
+  stack, `.env.test` and the E2E build.
   See [architecture/](architecture/index.md#identity).
 - `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues with a city and IANA time zone, sections, rows, events with a UTC `startsAt` and a category, per-event seats, over three cities and four categories; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's
   `db:seed` command, and a migration merges duplicate venue names before `venues.name` became unique). `events.list`, `events.get` and `seats.map` serve it, and the seat map stream sends an event's seat map as it changes ([ADR 0027](adr/0027-live-seat-map-over-server-sent-events.md)). The `holds` table backs

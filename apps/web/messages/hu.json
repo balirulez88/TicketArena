@@ -181,5 +181,17 @@
     "resend": "Új link küldése",
     "resent": "Új linket küldtünk ide: {email}.",
     "rateLimited": "Túl nemrég kértél új linket. Várj egy kicsit, és próbáld újra."
+  },
+  "MockMailbox": {
+    "title": "Teszt postafiók",
+    "intro": "A teszt értesítési szolgáltatás által rögzített levelek. Valódi levél nem megy ki; ez az oldal csak fejlesztéshez és tesztekhez létezik.",
+    "keyLabel": "Postafiók kulcsa",
+    "unlock": "Postafiók megnyitása",
+    "keyInvalid": "Hibás kulcs. Próbáld újra.",
+    "listLabel": "Rögzített levelek",
+    "empty": "Még nincs rögzített levél.",
+    "to": "Címzett: {address}",
+    "recordedAt": "rögzítve: {time}",
+    "openLink": "Link megnyitása"
   }
 }

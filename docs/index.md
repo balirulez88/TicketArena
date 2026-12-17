@@ -140,8 +140,21 @@ below shows what is built.
   replaced token is `TOKEN_INVALID`), and a banner under the header lets a signed-in, unconfirmed
   user request a new link (`account.resendConfirmation`: invalidates earlier tokens, 1 per 60 s and
   5 per 24 h per user, `RATE_LIMITED` past it, fails closed without Redis, a no-op once confirmed).
+  Password reset (ticket 88): `/[locale]/forgot-password` asks for a link
+  (`account.requestPasswordReset`: the same answer whether or not the email has an account, 3 per
+  email and 10 per IP per hour, `RATE_LIMITED` past it, fails closed); a known address gets a
+  single-use reset token (only its hash in `identity.password_reset_tokens`, valid 30 minutes) and
+  `user.password_reset_requested` (link `/<locale>/reset-password?token=...`) in the identity outbox
+  in one transaction, mailed by the mock Notification service like a confirmation.
+  `/[locale]/reset-password` redeems it (`account.resetPassword`) with the same conditional update,
+  under the user's row lock, in one transaction that sets the password, revokes every session of
+  the user and invalidates every other unused reset token; an unusable token is `TOKEN_INVALID`.
+  On `/[locale]/account/security` a signed-in user changes the password with the current one
+  (`account.changePassword`, a wrong one `INVALID_CREDENTIALS`; revokes every other session and
+  invalidates every unused reset token, under the same lock) and signs out everywhere
+  (`account.signOutEverywhere`, revokes every session).
   The mock mailbox (`/[locale]/mock-mailbox`, `GET /api/mock-mailbox`) lists the recorded emails
-  with their confirmation links for the holder of `MOCK_MAILBOX_SECRET` (header
+  with their confirmation and reset links for the holder of `MOCK_MAILBOX_SECRET` (header
   `x-mock-mailbox-key`, or a form that sets an httpOnly cookie); off (404) unless
   `MOCK_MAILBOX_ENABLED=true`, refused at start-up under any `VERCEL_ENV` or `VERCEL` and by the
   Vercel build, the key 32 to 256 visible ASCII characters, on only in the local

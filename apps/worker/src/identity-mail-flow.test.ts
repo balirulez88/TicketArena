@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { envelopeSchema, userVerificationRequestedPayloadSchema } from "@ticketarena/contracts";
+import {
+  envelopeSchema,
+  userPasswordResetRequestedPayloadSchema,
+  userVerificationRequestedPayloadSchema,
+} from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient } from "@ticketarena/db";
 import { connectJetStreamMessageBus, type MessageBus } from "@ticketarena/messaging";
 import { setupTestDatabase, setupTestNats } from "@ticketarena/test-infra";
@@ -8,8 +12,8 @@ import { createServiceConsumers } from "./consumers.js";
 import { createMockNotificationProvider } from "./notification/index.js";
 import { startWorker } from "./worker.js";
 
-// Seam 3 (spec: accounts, testing decisions): an identity outbox row, as registration or a resend
-// commits it, travels through the worker's identity relay and the real broker to the mock
+// Seam 3 (spec: accounts, testing decisions): an identity outbox row, as registration, a resend or
+// a password reset request commits it, travels through the worker's identity relay and the real broker to the mock
 // Notification service, which records exactly one email for it, also when it is delivered twice.
 const database = setupTestDatabase();
 const nats = setupTestNats();
@@ -31,20 +35,38 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-/** The user and the `user.verification_requested` row the web app writes in one transaction. */
-async function verificationRequested(email: string) {
+/** The identity mails: each event's subject, payload schema, link page, consumer and template. */
+const MAILS = {
+  "user.verification_requested": {
+    schema: userVerificationRequestedPayloadSchema,
+    page: "confirm-email",
+    consumer: "notification-verification",
+    template: "email-verification",
+  },
+  "user.password_reset_requested": {
+    schema: userPasswordResetRequestedPayloadSchema,
+    page: "reset-password",
+    consumer: "notification-password-reset",
+    template: "password-reset",
+  },
+} as const;
+
+type MailEvent = keyof typeof MAILS;
+
+/** The user and the identity outbox row the web app writes for it in one transaction. */
+async function mailRequested(type: MailEvent, email: string) {
   const userId = randomUUID();
   await prisma.user.create({
     data: { id: userId, email, passwordHash: "h", createdAt: new Date() },
   });
-  const envelope = envelopeSchema(userVerificationRequestedPayloadSchema).parse({
+  const envelope = envelopeSchema(MAILS[type].schema).parse({
     id: randomUUID(),
-    type: "user.verification_requested",
+    type,
     version: 1,
     occurredAt: new Date().toISOString(),
     correlationId: randomUUID(),
     causationId: null,
-    payload: { userId, email, link: `/en/confirm-email?token=${"t".repeat(43)}` },
+    payload: { userId, email, link: `/en/${MAILS[type].page}?token=${"t".repeat(43)}` },
   });
   await prisma.identityOutboxEvent.create({
     data: {
@@ -58,14 +80,14 @@ async function verificationRequested(email: string) {
   return envelope;
 }
 
-function processedCopies(messageIds: readonly string[]) {
+function processedCopies(type: MailEvent, messageIds: readonly string[]) {
   return prisma.notificationProcessedMessage.count({
-    where: { consumer: "notification-verification", messageId: { in: [...messageIds] } },
+    where: { consumer: MAILS[type].consumer, messageId: { in: [...messageIds] } },
   });
 }
 
-describe("user.verification_requested -> identity relay -> Notification", () => {
-  it("records exactly one confirmation email for the address, also when the message is delivered twice", async () => {
+describe.each(Object.keys(MAILS) as MailEvent[])("%s -> identity relay -> Notification", (type) => {
+  it("records exactly one email for the address, also when the message is delivered twice", async () => {
     const provider = createMockNotificationProvider();
     const worker = await startWorker({
       bus,
@@ -82,9 +104,9 @@ describe("user.verification_requested -> identity relay -> Notification", () => 
     });
     try {
       const email = `user-${randomUUID()}@example.com`;
-      const envelope = await verificationRequested(email);
+      const envelope = await mailRequested(type, email);
 
-      await expect.poll(() => processedCopies([envelope.id]), { timeout: 15_000 }).toBe(1);
+      await expect.poll(() => processedCopies(type, [envelope.id]), { timeout: 15_000 }).toBe(1);
       expect(
         await prisma.identityOutboxEvent.findUniqueOrThrow({ where: { id: envelope.id } }),
       ).toMatchObject({ status: "PUBLISHED" });
@@ -93,18 +115,20 @@ describe("user.verification_requested -> identity relay -> Notification", () => 
       // duplicate window: the consumer's checkpoint does not know it, the Notification record does.
       const again = `${envelope.id}:again`;
       await bus.publish({
-        subject: "ta.user.verification_requested",
+        subject: `ta.${type}`,
         data: JSON.stringify(envelope),
         msgId: again,
       });
-      await expect.poll(() => processedCopies([envelope.id, again]), { timeout: 15_000 }).toBe(2);
+      await expect
+        .poll(() => processedCopies(type, [envelope.id, again]), { timeout: 15_000 })
+        .toBe(2);
 
       const records = await prisma.notification.findMany({ where: { recipient: email } });
       expect(records).toMatchObject([
         {
           sourceEventId: envelope.id,
           channel: "EMAIL",
-          template: "email-verification",
+          template: MAILS[type].template,
           status: "SENT",
         },
       ]);
@@ -113,7 +137,7 @@ describe("user.verification_requested -> identity relay -> Notification", () => 
           idempotencyKey: records[0]?.id,
           channel: "EMAIL",
           recipient: email,
-          template: "email-verification",
+          template: MAILS[type].template,
         },
       ]);
     } finally {

@@ -15,7 +15,9 @@ Spec: docs/specs/accounts-orders-and-event-search.md
 
 **Blocked by:** 84, 85
 
-**Status:** ready-for-agent
+**Status:** done
+
+**Completed:** 2026-12-17 on devflow/run-202612171327-g88 (run 202612171327)
 
 - [ ] A reset request answers identically for a known and an unknown email, and only a known email yields exactly one mock email record (duplicate delivery included); the 4th request per email and the 11th per IP within an hour are `RATE_LIMITED`
 - [ ] Redeeming a valid reset token sets the new password and every earlier `ta_auth` of the user is never accepted again

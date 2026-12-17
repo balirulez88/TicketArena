@@ -841,6 +841,7 @@ describe("rate limits", () => {
           ...ctx,
           accountLimits: {
             beforeRegistration: (when) => limits.beforeRegistration(when),
+            beforeResetRequest: (resetEmail, when) => limits.beforeResetRequest(resetEmail, when),
             beforeSignIn: async (signInEmail, when) => {
               const reserved = await limits.beforeSignIn(signInEmail, when);
               lock = lockUsersTable();

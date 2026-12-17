@@ -16,9 +16,13 @@ export const SIGN_IN_EMAIL_SPACING_MS = MINUTE_MS;
 export const SIGN_IN_EMAIL_QUIET_MS = 15 * MINUTE_MS;
 export const REGISTRATIONS_PER_ADDRESS = 5;
 export const REGISTRATION_WINDOW_MS = 60 * MINUTE_MS;
+/** Password reset requests: this many per email and per address in one window. */
+export const RESET_REQUESTS_PER_EMAIL = 3;
+export const RESET_REQUESTS_PER_ADDRESS = 10;
+export const RESET_REQUEST_WINDOW_MS = 60 * MINUTE_MS;
 
 /**
- * A sign-in, registration or confirmation resend refused by its rate limit; `retryAfterMs` is when
+ * A sign-in, registration, password reset request or confirmation resend refused by its rate limit; `retryAfterMs` is when
  * the window that refused it ends.
  */
 export class RateLimitedError extends Error {
@@ -49,7 +53,7 @@ export interface SignInAttempt {
 }
 
 /**
- * The sign-in and registration limits of one request's client address. Each step throws
+ * The sign-in, registration and password reset request limits of one request's client address. Each step throws
  * `RateLimitedError` when the limit refuses, and rejects with any other error when the store cannot
  * be reached or is not configured: the caller must then refuse the request (fail closed).
  */
@@ -61,6 +65,11 @@ export interface AccountLimits {
   beforeSignIn(email: string, at: Date): Promise<SignInAttempt>;
   /** Before an account is created; counts the registration for the address. */
   beforeRegistration(at: Date): Promise<void>;
+  /**
+   * Before a password reset link is issued; counts the request for the email and the address,
+   * whether or not the email has an account, so the limit itself tells nothing about that.
+   */
+  beforeResetRequest(email: string, at: Date): Promise<void>;
 }
 
 /** Binds the limits to the client address of a request with these headers. */
@@ -211,6 +220,38 @@ redis.call('HINCRBY', KEYS[1], 'count', 1)
 return 0
 `;
 
+// KEYS: email requests {start, count}, address requests {start, count}. ARGV: now, email limit,
+// address limit, window. Both fixed windows are checked before either is counted, so a request one
+// of them refuses uses up neither: a flood for one victim's email cannot also spend the address's
+// allowance, nor the other way round.
+const BEFORE_RESET_REQUEST = `
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[4])
+local wait = 0
+local fresh = {}
+for i, key in ipairs(KEYS) do
+  local state = redis.call('HMGET', key, 'start', 'count')
+  local start = tonumber(state[1])
+  if start == nil or now - start >= window then
+    fresh[i] = true
+  elseif tonumber(state[2]) >= tonumber(ARGV[i + 1]) then
+    wait = math.max(wait, start + window - now)
+  end
+end
+if wait > 0 then
+  return wait
+end
+for i, key in ipairs(KEYS) do
+  if fresh[i] then
+    redis.call('HSET', key, 'start', ARGV[1], 'count', 1)
+    redis.call('PEXPIRE', key, window)
+  else
+    redis.call('HINCRBY', key, 'count', 1)
+  end
+end
+return 0
+`;
+
 // Without a trusted address (off Vercel, or no valid platform header) every client shares one
 // bucket: stricter than per-client, but a spoofable header can never pick whose limit is used.
 const UNKNOWN_ADDRESS = "unknown";
@@ -292,6 +333,23 @@ export function createAccountLimits({
             BEFORE_REGISTRATION,
             [`${prefix}account:rate:registration-address:${address}`],
             [at.getTime(), REGISTRATIONS_PER_ADDRESS, REGISTRATION_WINDOW_MS],
+          ),
+        );
+      },
+      async beforeResetRequest(email, at) {
+        refuseUnlessZero(
+          await run(
+            BEFORE_RESET_REQUEST,
+            [
+              `${prefix}account:rate:reset-email:${digest(normalizeEmail(email))}`,
+              `${prefix}account:rate:reset-address:${address}`,
+            ],
+            [
+              at.getTime(),
+              RESET_REQUESTS_PER_EMAIL,
+              RESET_REQUESTS_PER_ADDRESS,
+              RESET_REQUEST_WINDOW_MS,
+            ],
           ),
         );
       },

@@ -40,6 +40,24 @@ describe("identity schema", () => {
     );
   });
 
+  it("owns the password reset tokens and refuses a second one with the same hash", async () => {
+    const now = new Date();
+    const user = await client().user.create({
+      data: {
+        id: crypto.randomUUID(),
+        email: "reset-token@example.com",
+        passwordHash: "h",
+        createdAt: now,
+      },
+    });
+    const token = { userId: user.id, tokenHash: "c".repeat(64), createdAt: now, expiresAt: now };
+
+    await client().passwordResetToken.create({ data: { id: crypto.randomUUID(), ...token } });
+    await expect(
+      client().passwordResetToken.create({ data: { id: crypto.randomUUID(), ...token } }),
+    ).rejects.toMatchObject({ code: "P2002" });
+  });
+
   it("refuses a second confirmation token with the same hash", async () => {
     const now = new Date();
     const user = await client().user.create({

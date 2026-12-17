@@ -1602,3 +1602,51 @@ How does the mock mailbox page cookie work, and is the unlock form rate limited?
 Assumed: httpOnly, Secure, SameSite=Strict session cookie holding an HMAC of a fixed message under the secret (never the secret); constant-time verify like the admin login; no rate limit since the secret is at least 32 bytes.
 
 Answer: (open)
+
+## 2026-12-17 14:58 ticket 88
+
+What does a password change with a wrong current password answer?
+
+Assumed: FORBIDDEN with INVALID_CREDENTIALS (the caller is signed in, so not UNAUTHORIZED)
+
+Answer: (open)
+
+## 2026-12-17 14:58 ticket 88
+
+Does a new reset request invalidate earlier reset links?
+
+Assumed: No; only a redemption or a password change invalidates unused reset tokens (needed for the A/B criterion). requestPasswordReset returns null for known, unknown and malformed emails alike; unknown emails count toward the limits.
+
+Answer: (open)
+
+## 2026-12-17 14:58 ticket 88
+
+How do the reset-request windows work?
+
+Assumed: Fixed one-hour windows per email and per IP on the app clock, checked and counted atomically in one Lua script; a refused request counts in neither; keys are SHA-256 digests.
+
+Answer: (open)
+
+## 2026-12-17 14:58 ticket 88
+
+Does a successful reset sign the browser in or confirm the email?
+
+Assumed: Neither: it clears this browser's ta_auth and the user signs in with the new password; the email stays as it was.
+
+Answer: (open)
+
+## 2026-12-17 14:58 ticket 88
+
+Where is the account security page and what does the reset link look like?
+
+Assumed: /<locale>/account/security; the reset link is /<locale>/reset-password?token=... (locale from input, default en); the mock mailbox shows reset links too.
+
+Answer: (open)
+
+## 2026-12-17 14:58 ticket 88
+
+How are password change, reset and sign-out everywhere serialized?
+
+Assumed: Every such transaction locks the user row first; a password change re-checks under the lock that the hash and current session are unchanged and is refused if a reset or sign-out everywhere committed first. Sign-out everywhere is AUTH_REQUIRED for a guest.
+
+Answer: (open)

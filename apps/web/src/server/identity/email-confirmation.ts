@@ -4,7 +4,7 @@ import type { PrismaClient, TransactionClient } from "@ticketarena/db";
 import type { Locale } from "../../i18n/routing";
 import { RateLimitedError } from "./account-limits";
 import { type ResendLimit, ResendLimitUnavailableError } from "./confirmation-resend-limit";
-import { hashSessionToken, newSessionToken } from "./user-sessions";
+import { hashSessionToken, lockUser, newSessionToken } from "./user-sessions";
 
 /** A confirmation link works this long after it was issued (spec: email confirmation). */
 export const EMAIL_CONFIRMATION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -134,8 +134,7 @@ export function createEmailConfirmationService({
         if (found === undefined) {
           throw new TokenInvalidError();
         }
-        await tx.$queryRaw`
-          SELECT 1 FROM "identity"."users" WHERE "id" = ${found.userId}::uuid FOR UPDATE`;
+        await lockUser(tx, found.userId);
         // Read after the lock: the wait for it may outlast the link, which must then be refused.
         const at = now();
         // One conditional UPDATE is the whole decision: a concurrent redemption of the same token

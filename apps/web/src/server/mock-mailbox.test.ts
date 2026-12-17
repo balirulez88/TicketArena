@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { silentLogger } from "@ticketarena/contracts";
 import { setupTestDatabase } from "@ticketarena/test-infra";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { MockMailboxSettings } from "./env";
 import { issueConfirmation } from "./identity/email-confirmation";
+import { createPasswordService } from "./identity/password-reset";
 import {
   createMockMailboxEndpoint,
   createMockMailboxUnlock,
@@ -60,6 +62,34 @@ async function recordConfirmation(): Promise<RecordedConfirmation> {
   return { email, link };
 }
 
+/** Requests a password reset for a new user and records the Notification service's mail for it. */
+async function recordPasswordReset(): Promise<RecordedConfirmation> {
+  const userId = randomUUID();
+  const email = `buyer-${userId}@example.com`;
+  const now = new Date();
+  await db().user.create({ data: { id: userId, email, passwordHash: "unused", createdAt: now } });
+  await createPasswordService({ db, now: () => now, logger: silentLogger }).requestReset(
+    email,
+    "en",
+  );
+  const event = await db().identityOutboxEvent.findFirstOrThrow({ where: { aggregateId: userId } });
+  await db().notification.create({
+    data: {
+      id: randomUUID(),
+      sourceEventId: event.id,
+      dedupeKey: `event:${event.id}`,
+      channel: "EMAIL",
+      recipient: email,
+      template: "password-reset",
+      status: "SENT",
+      createdAt: now,
+      sentAt: now,
+    },
+  });
+  const link = (event.payload as { payload: { link: string } }).payload.link;
+  return { email, link };
+}
+
 /** An order email the Notification service recorded: it carries no link. */
 async function recordOrderEmail(): Promise<string> {
   const email = `buyer-${randomUUID()}@example.com`;
@@ -78,10 +108,12 @@ async function recordOrderEmail(): Promise<string> {
 }
 
 let confirmation: RecordedConfirmation;
+let passwordReset: RecordedConfirmation;
 let orderEmail: string;
 
 beforeAll(async () => {
   confirmation = await recordConfirmation();
+  passwordReset = await recordPasswordReset();
   orderEmail = await recordOrderEmail();
 });
 
@@ -173,6 +205,22 @@ describe("the mock mailbox endpoint, switched on", () => {
     expect(emails).toContainEqual(
       expect.objectContaining({ to: orderEmail, template: "order-confirmation", link: null }),
     );
+  });
+
+  test("lists a password reset email with its reset link", async () => {
+    const response = await read(ON, SECRET);
+
+    const { emails } = (await response.json()) as {
+      emails: { to: string; template: string; link: string | null }[];
+    };
+    expect(emails).toContainEqual(
+      expect.objectContaining({
+        to: passwordReset.email,
+        template: "password-reset",
+        link: passwordReset.link,
+      }),
+    );
+    expect(passwordReset.link).toMatch(/^\/en\/reset-password\?token=[A-Za-z0-9_-]{43}$/);
   });
 });
 

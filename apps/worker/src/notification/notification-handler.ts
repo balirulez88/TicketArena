@@ -7,6 +7,7 @@ import {
   paymentRefundedPayloadSchema,
   paymentRefundRequestedPayloadSchema,
   silentLogger,
+  userPasswordResetRequestedPayloadSchema,
   userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
@@ -37,6 +38,9 @@ const notifiedEnvelope = z.discriminatedUnion("type", [
   envelopeSchema(userVerificationRequestedPayloadSchema).extend({
     type: z.literal("user.verification_requested"),
   }),
+  envelopeSchema(userPasswordResetRequestedPayloadSchema).extend({
+    type: z.literal("user.password_reset_requested"),
+  }),
 ]);
 const TEMPLATES = {
   "order.confirmed": "order-confirmation",
@@ -45,6 +49,7 @@ const TEMPLATES = {
   "payment.refund_requested": "refund-initiated",
   "payment.refunded": "refund-completed",
   "user.verification_requested": "email-verification",
+  "user.password_reset_requested": "password-reset",
 } as const;
 
 /** One email always; an SMS only when the buyer gave a phone number. */
@@ -60,21 +65,32 @@ function deliveryTargets(contact: {
 
 type NotifiedEnvelope = z.infer<typeof notifiedEnvelope>;
 
+type IdentityMail = Extract<
+  NotifiedEnvelope,
+  { type: "user.verification_requested" | "user.password_reset_requested" }
+>;
+
+/** An identity mail goes to a user's address; every other event concerns an order's buyer. */
+function isIdentityMail(notified: NotifiedEnvelope): notified is IdentityMail {
+  return (
+    notified.type === "user.verification_requested" ||
+    notified.type === "user.password_reset_requested"
+  );
+}
+
 /**
  * Who hears about the event, or `undefined` when no one can: an order's buyer (email, plus SMS
- * when they gave a phone), or the user whose address is to be confirmed (email only).
+ * when they gave a phone), or the user an identity mail is for (email only).
  */
 function contactOf(
   notified: NotifiedEnvelope,
 ): { readonly email: string; readonly phone?: string | undefined } | undefined {
-  return notified.type === "user.verification_requested"
-    ? { email: notified.payload.email }
-    : notified.payload.contact;
+  return isIdentityMail(notified) ? { email: notified.payload.email } : notified.payload.contact;
 }
 
 /** Ids for the log line: never the address or the link, which carries a usable token. */
 function logFieldsOf(notified: NotifiedEnvelope): Record<string, string> {
-  return notified.type === "user.verification_requested"
+  return isIdentityMail(notified)
     ? { userId: notified.payload.userId }
     : { orderId: notified.payload.orderId };
 }
@@ -107,7 +123,7 @@ export type NotificationConsumerSteps = Required<
  * The mock Notification service. It learns everything from `order.confirmed`,
  * `order.cancelled`, `order.expired`, `payment.refund_requested` (refund initiated),
  * `payment.refunded` (refund completed) and identity's `user.verification_requested` (the email
- * confirmation link) (ADR 0009). No real email is sent: the provider is the delivery boundary. Spread the result into a consumer runner bound
+ * confirmation link) and `user.password_reset_requested` (the password reset link) (ADR 0009). No real email is sent: the provider is the delivery boundary. Spread the result into a consumer runner bound
  * to `service: "notification"`.
  *
  * Three steps, and the provider call is in none of the transactions (TD-051): awaited inside the

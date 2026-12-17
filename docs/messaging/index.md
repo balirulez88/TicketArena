@@ -221,20 +221,21 @@ Each slice that emits an event adds a row here. Every event travels in the envel
 `packages/contracts` (`id`, `type`, `version`, `occurredAt`, `correlationId`, `causationId`,
 optional `holdId`/`orderId`, `payload`); the full envelope is stored as the outbox row payload.
 
-| Event type                    | Producer                                                                         | Consumers                                         | Payload version |
-| ----------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------- | --------------- |
-| `seat.held`                   | `BookingService.holdSeats` (same TX)                                             | none yet                                          | 1               |
-| `hold.released`               | `BookingService.releaseHold` (same TX)                                           | none yet                                          | 1               |
-| `hold.expired`                | `BookingService.sweepExpired` (same TX)                                          | none yet                                          | 1               |
-| `order.placed`                | `BookingService.placeOrder` (same TX)                                            | `payment`                                         | 1               |
-| `payment.succeeded`           | mock Payment handler (same TX, `payment` outbox)                                 | `booking-saga`                                    | 1               |
-| `payment.failed`              | mock Payment handler (same TX, `payment` outbox)                                 | `booking-saga-failed`                             | 1               |
-| `order.confirmed`             | booking saga handler (same TX)                                                   | `notification`                                    | 1               |
-| `order.cancelled`             | booking saga handler (same TX)                                                   | `notification-cancelled`                          | 1               |
-| `order.expired`               | `BookingService.sweepExpired`; booking saga on a late capture (same TX)          | `notification-expired`                            | 1               |
-| `payment.refund_requested`    | booking saga handler; reconciler re-emit and `retryRefund` (same TX)             | `payment-refund`, `notification-refund-requested` | 1               |
-| `payment.refunded`            | mock Payment refund handler (same TX, `payment` outbox)                          | `booking-saga-refunded`, `notification-refunded`  | 1               |
-| `user.verification_requested` | `account.register` and `account.resendConfirmation` (same TX, `identity` outbox) | `notification-verification`                       | 1               |
+| Event type                      | Producer                                                                                   | Consumers                                         | Payload version |
+| ------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------- | --------------- |
+| `seat.held`                     | `BookingService.holdSeats` (same TX)                                                       | none yet                                          | 1               |
+| `hold.released`                 | `BookingService.releaseHold` (same TX)                                                     | none yet                                          | 1               |
+| `hold.expired`                  | `BookingService.sweepExpired` (same TX)                                                    | none yet                                          | 1               |
+| `order.placed`                  | `BookingService.placeOrder` (same TX)                                                      | `payment`                                         | 1               |
+| `payment.succeeded`             | mock Payment handler (same TX, `payment` outbox)                                           | `booking-saga`                                    | 1               |
+| `payment.failed`                | mock Payment handler (same TX, `payment` outbox)                                           | `booking-saga-failed`                             | 1               |
+| `order.confirmed`               | booking saga handler (same TX)                                                             | `notification`                                    | 1               |
+| `order.cancelled`               | booking saga handler (same TX)                                                             | `notification-cancelled`                          | 1               |
+| `order.expired`                 | `BookingService.sweepExpired`; booking saga on a late capture (same TX)                    | `notification-expired`                            | 1               |
+| `payment.refund_requested`      | booking saga handler; reconciler re-emit and `retryRefund` (same TX)                       | `payment-refund`, `notification-refund-requested` | 1               |
+| `payment.refunded`              | mock Payment refund handler (same TX, `payment` outbox)                                    | `booking-saga-refunded`, `notification-refunded`  | 1               |
+| `user.verification_requested`   | `account.register` and `account.resendConfirmation` (same TX, `identity` outbox)           | `notification-verification`                       | 1               |
+| `user.password_reset_requested` | `account.requestPasswordReset` for an address with an account (same TX, `identity` outbox) | `notification-password-reset`                     | 1               |
 
 `seat.held` payload: `holdId`, `eventId`, `seatIds`, `holdExpiresAt`. Its `correlationId` is
 minted here and reused by every later event of the booking.
@@ -283,6 +284,11 @@ useless once used, replaced by a resend or 24 hours old). Its aggregate is `user
 one starts its own chain (a fresh `correlationId`, `causationId: null`, no `holdId` or `orderId`). It
 is published on `ta.user.verification_requested`.
 
+`user.password_reset_requested` payload (`userPasswordResetRequestedPayloadSchema`): `userId`,
+`email` and `link`, the site-relative reset link `/<locale>/reset-password?token=<token>` (useless
+once used, invalidated by another reset or a password change, or 30 minutes old). Aggregate, chain
+and ids as for `user.verification_requested`; published on `ta.user.password_reset_requested`.
+
 ## Notification
 
 `notification` (`service: "notification"`, `apps/worker/src/notification/`) consumes `order.confirmed`
@@ -292,7 +298,8 @@ is published on `ta.user.verification_requested`.
 `refund-initiated`), `notification-refunded` on `payment.refunded` (template `refund-completed`)
 and `notification-verification` on identity's `user.verification_requested` (template
 `email-verification`, EMAIL only, to the payload's `email`; the provider gets the template, and the
-link is not stored in the record), because a durable consumer takes one filter subject. A refund event without a contact (only an
+link is not stored in the record) and `notification-password-reset` on `user.password_reset_requested`
+(template `password-reset`, the same way), because a durable consumer takes one filter subject. A refund event without a contact (only an
 `unknown_order` refund: the order and its buyer are gone) is logged and acked with no record. It
 runs in three steps, spread into the runner as `beforeTransaction` + `handler`:
 

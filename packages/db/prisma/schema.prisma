@@ -590,6 +590,7 @@ model User {
   createdAt               DateTime                 @db.Timestamptz(3)
   sessions                UserSession[]
   emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
 
   @@map("users")
   @@schema("identity")
@@ -630,6 +631,27 @@ model EmailVerificationToken {
 
   @@index([userId])
   @@map("email_verification_tokens")
+  @@schema("identity")
+}
+
+/// A password reset link. Only the SHA-256 of its random token is stored. Usable once, until
+/// `expiresAt` (30 minutes after it was issued), and only while neither `usedAt` (redeemed) nor
+/// `invalidatedAt` (another reset or a password change ended it) is set; redemption is one
+/// conditional UPDATE on exactly those columns under the user's row lock, so of concurrent
+/// redemptions of any of the user's links one wins.
+model PasswordResetToken {
+  id            String    @id @db.Uuid
+  userId        String    @db.Uuid
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Hex SHA-256 of the link's token.
+  tokenHash     String    @unique
+  createdAt     DateTime  @db.Timestamptz(3)
+  expiresAt     DateTime  @db.Timestamptz(3)
+  usedAt        DateTime? @db.Timestamptz(3)
+  invalidatedAt DateTime? @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
   @@schema("identity")
 }
 

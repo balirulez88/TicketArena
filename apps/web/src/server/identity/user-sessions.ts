@@ -73,6 +73,47 @@ export async function revokeSession(
   });
 }
 
+/**
+ * Takes the user's row lock (`FOR UPDATE`) and returns the password hash read under it, or
+ * `undefined` when there is no such user. Every identity transaction that writes a user's password,
+ * sessions or tokens takes this lock first, so per user they run one at a time and always in one
+ * lock order (user row, then the rows it governs), which also keeps them free of deadlocks.
+ */
+export async function lockUser(tx: TransactionClient, userId: string): Promise<string | undefined> {
+  const [row] = await tx.$queryRaw<{ passwordHash: string }[]>`
+    SELECT "passwordHash" FROM "identity"."users" WHERE "id" = ${userId}::uuid FOR UPDATE`;
+  return row?.passwordHash;
+}
+
+/**
+ * Ends every live session of the user, except the one `keep` names when it is one of the user's
+ * live sessions; `kept` tells whether it was. Run inside the caller's transaction, under the user's
+ * row lock, so a password change, a reset and a sign-out everywhere of one user are ordered.
+ */
+export async function revokeUserSessions(
+  tx: TransactionClient,
+  userId: string,
+  now: Date,
+  { keep }: { readonly keep?: string | undefined } = {},
+): Promise<{ readonly kept: boolean }> {
+  const keepHash =
+    keep === undefined || !TOKEN_SHAPE.test(keep) ? undefined : await hashSessionToken(keep);
+  const kept =
+    keepHash !== undefined &&
+    (await tx.userSession.count({
+      where: { userId, tokenHash: keepHash, revokedAt: null, expiresAt: { gt: now } },
+    })) === 1;
+  await tx.userSession.updateMany({
+    where: {
+      userId,
+      revokedAt: null,
+      ...(kept && keepHash !== undefined ? { tokenHash: { not: keepHash } } : {}),
+    },
+    data: { revokedAt: now },
+  });
+  return { kept };
+}
+
 /** A new session's token, created at `issuedAt` and valid until `expiresAt`. */
 export interface IssuedSession {
   readonly token: string;

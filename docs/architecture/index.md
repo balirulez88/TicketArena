@@ -134,10 +134,49 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with `retryAfterMs`; the limit **fails closed** like the
   admin login: an unconfigured or unreachable store refuses the resend with `SERVICE_UNAVAILABLE`
   while signed-in requests keep working. Tokens, their hashes and links are never logged.
+- **Password reset, password change, sign-out everywhere** (`identity/password-reset.ts`,
+  `AccountService.signOutEverywhere`; ticket 88). `account.requestPasswordReset({ email, locale })`
+  (no sign-in) first takes the reset request limit (`ctx.accountLimits.beforeResetRequest`: 3 per
+  normalized email and 10 per client address per hour, two fixed windows checked and counted in one
+  Lua script by the app clock, so a request either window refuses counts in neither; keys hold
+  SHA-256 digests; the same trusted address and shared `unknown` bucket as sign-in). It counts an
+  unknown email like a known one, and then answers the same (`null`) whether or not the address has
+  an account; only a known one gets a link: in one transaction that locks the user row, a reset
+  token (random 256-bit, only its SHA-256 in `identity.password_reset_tokens`, single-use, valid 30
+  minutes) and `user.password_reset_requested` (`userId`, `email`, site-relative link
+  `/<locale>/reset-password?token=<token>`) in the identity outbox. Earlier links stay usable until
+  one is redeemed. Past the limit it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with `retryAfterMs`;
+  an unreachable or unconfigured store refuses it with `SERVICE_UNAVAILABLE` and no domain code
+  (fail closed). `account.resetPassword({ token, password })` (no sign-in; the new password 12 to
+  128 characters) first looks for a usable token (by its SHA-256: unused, not invalidated,
+  unexpired) without a lock and answers `TOKEN_INVALID` when there is none, so a made-up, used or
+  expired token costs no argon2 hash (the procedure needs no sign-in and has no rate limit); only
+  then is the password hashed, outside the transaction. The transaction locks the token's user row
+  and redeems it with one conditional update (unused, not invalidated, unexpired, read by the app
+  clock after the lock); the same transaction invalidates every other unused reset token of the
+  user, sets the password and revokes every session of the user, and the response clears the
+  browser's `ta_auth`. An unknown, malformed, expired, used or invalidated token (a confirmation
+  token included) is `BAD_REQUEST` / `TOKEN_INVALID`. `account.changePassword({ currentPassword,
+  newPassword })` needs a user (`UNAUTHORIZED` / `AUTH_REQUIRED`); a wrong current password is
+  `FORBIDDEN` / `INVALID_CREDENTIALS` and changes nothing. With the right one it locks the user row,
+  refuses if the hash it checked was replaced meanwhile or the presented session ended, then
+  revokes every other session of the user, invalidates every unused reset token and sets the new
+  password; the current session and its cookie keep working. `account.signOutEverywhere()` needs a
+  user, locks the user row, revokes every session of the user (this browser's included) and clears
+  the cookie. All four password and session transactions of one user take the user row lock first,
+  so they run one at a time per user (one shared helper, `lockUser` in `identity/user-sessions.ts`,
+  which email confirmation and sign-in use too). A sign-in checks the password outside any lock,
+  then, in its session transaction, takes the user row lock and is refused as
+  `INVALID_CREDENTIALS` when the password hash is no longer the one it checked: a sign-in with the
+  old password whose session would land after a reset or a change committed creates no session,
+  and one that committed first is revoked by them. Of concurrent redemptions of one or of two links exactly one
+  succeeds and the other is `TOKEN_INVALID`, and an earlier or leaked link never sets the password
+  after a reset or a change. Passwords, tokens, their hashes and links are never logged; the
+  request for an unknown email logs nothing that names it.
 - **Mock mailbox** (`server/mock-mailbox.ts`, ticket 87): a development view of the emails the
   mock Notification service recorded, like the live feed is an operator view of the outboxes. It
   lists the newest 100 `notification.notifications` rows of channel `EMAIL` (recipient, template,
-  when recorded); a confirmation email (`email-verification`) also shows its link, read from the
+  when recorded); a confirmation email (`email-verification`) or a reset email (`password-reset`) also shows its link, read from the
   identity outbox event the row came from (`sourceEventId`), since the Notification service records
   no body (`link: null` otherwise, or once retention removed the event). `GET /api/mock-mailbox`
   answers `{ emails: [{ id, to, template, link, recordedAt }] }` (`Cache-Control: no-store`) for
@@ -172,7 +211,14 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   `components/account/account-forms.tsx`; after success the cached queries are invalidated and the
   browser goes home). The header's account corner (`components/account/account-menu.tsx`) reads
   `session.whoami`: sign-in and registration links for a guest, the user's email and a sign-out
-  button otherwise. `/[locale]/confirm-email?token=...` redeems the link's token in the browser
+  button otherwise, plus a "Password and sessions" link to `/[locale]/account/security`
+  (`AccountSecurity` in `components/account/password-forms.tsx`: the password change form and the
+  sign-out-everywhere button, which then goes home as a guest; a guest is asked to sign in). The
+  sign-in page links to `/[locale]/forgot-password` (`ForgotPasswordForm`: one answer whether or not
+  the address has an account, a distinct rate-limited message). `/[locale]/reset-password?token=...`
+  (`ResetPasswordForm`) spends the token only when the new password is submitted, never while
+  rendering, so a mail scanner does not use it up; it then offers sign-in, and an unusable link
+  offers a new one. `/[locale]/confirm-email?token=...` redeems the link's token in the browser
   once (`components/account/email-confirmation.tsx`, `ConfirmEmail`; not while rendering on the
   server, so a mail scanner fetching the URL does not spend it) and says whether the address is
   confirmed. Below the header, `ConfirmationReminder` asks a signed-in, unconfirmed user to confirm

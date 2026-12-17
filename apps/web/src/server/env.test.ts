@@ -5,6 +5,7 @@ import {
   parseCatalogCacheEnv,
   parseDatabaseEnv,
   parseMetricsEnv,
+  parseMockMailboxEnv,
   parseQueueEnv,
   parseServerEnv,
   parseSessionEnv,
@@ -301,5 +302,65 @@ describe("parseCatalogCacheEnv", () => {
 
   test("names REDIS_URL when it is missing", () => {
     expect(() => parseCatalogCacheEnv({})).toThrow(/REDIS_URL/);
+  });
+});
+
+describe("parseServerEnv mock mailbox", () => {
+  const MAILBOX_SECRET = "m".repeat(32);
+
+  test("is off when MOCK_MAILBOX_ENABLED is not set, without needing a secret", () => {
+    expect(() => parseServerEnv(validEnv)).not.toThrow();
+    expect(parseMockMailboxEnv(validEnv)).toEqual({ enabled: false });
+  });
+
+  test("is off for MOCK_MAILBOX_ENABLED=false", () => {
+    expect(parseMockMailboxEnv({ MOCK_MAILBOX_ENABLED: "false" })).toEqual({ enabled: false });
+  });
+
+  test("is on for MOCK_MAILBOX_ENABLED=true with a secret of at least 32 bytes", () => {
+    const env = { ...validEnv, MOCK_MAILBOX_ENABLED: "true", MOCK_MAILBOX_SECRET: MAILBOX_SECRET };
+
+    expect(() => parseServerEnv(env)).not.toThrow();
+    expect(parseMockMailboxEnv(env)).toEqual({ enabled: true, secret: MAILBOX_SECRET });
+  });
+
+  test("names MOCK_MAILBOX_ENABLED when it is neither true nor false", () => {
+    expect(() => parseServerEnv({ ...validEnv, MOCK_MAILBOX_ENABLED: "yes" })).toThrow(
+      /MOCK_MAILBOX_ENABLED/,
+    );
+  });
+
+  test("names MOCK_MAILBOX_SECRET when the mailbox is enabled without one", () => {
+    const env = { ...validEnv, MOCK_MAILBOX_ENABLED: "true" };
+
+    expect(() => parseServerEnv(env)).toThrow(/MOCK_MAILBOX_SECRET/);
+    expect(() => parseMockMailboxEnv(env)).toThrow(/MOCK_MAILBOX_SECRET/);
+  });
+
+  test("names MOCK_MAILBOX_SECRET when it is shorter than 32 bytes", () => {
+    const env = { ...validEnv, MOCK_MAILBOX_ENABLED: "true", MOCK_MAILBOX_SECRET: "m".repeat(31) };
+
+    expect(() => parseServerEnv(env)).toThrow(/MOCK_MAILBOX_SECRET/);
+    expect(() => parseMockMailboxEnv(env)).toThrow(/MOCK_MAILBOX_SECRET/);
+  });
+
+  test.each(["production", "preview", "development"])(
+    "refuses an enabled mailbox under VERCEL_ENV=%s, naming MOCK_MAILBOX_ENABLED",
+    (vercelEnv) => {
+      const env = {
+        ...validEnv,
+        MOCK_MAILBOX_ENABLED: "true",
+        MOCK_MAILBOX_SECRET: MAILBOX_SECRET,
+        VERCEL_ENV: vercelEnv,
+      };
+
+      expect(() => parseServerEnv(env)).toThrow(/MOCK_MAILBOX_ENABLED/);
+      expect(() => parseServerEnv(env)).toThrow(/VERCEL_ENV/);
+      expect(() => parseMockMailboxEnv(env)).toThrow(/MOCK_MAILBOX_ENABLED/);
+    },
+  );
+
+  test("a disabled mailbox is fine on Vercel", () => {
+    expect(() => parseServerEnv({ ...validEnv, VERCEL_ENV: "production" })).not.toThrow();
   });
 });

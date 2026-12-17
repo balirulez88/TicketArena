@@ -1578,3 +1578,27 @@ The identity service consumes no messages; does its schema get a processed_messa
 Assumed: Yes: identity gets outbox_events, outbox_event_history and processed_messages like every other service (ADR 0009), so the shared relay, retention, requeue and republish code binds to it unchanged.
 
 Answer: (open)
+
+## 2026-12-17 10:04 ticket 87
+
+Where does the mock mailbox get each confirmation email's link, given the Notification record stores no body?
+
+Assumed: From the identity outbox event the record came from (sourceEventId); no schema change; link null if retention removed the event. Lists the newest 100 EMAIL records, all templates; only confirmations carry a link.
+
+Answer: (open)
+
+## 2026-12-17 10:04 ticket 87
+
+Which VERCEL_ENV values refuse an enabled mock mailbox, and where is it enforced at runtime?
+
+Assumed: Any non-empty VERCEL_ENV; MOCK_MAILBOX_ENABLED must be exactly true/false; instrumentation.ts runs the same check at server start so the refusal actually stops the server.
+
+Answer: (open)
+
+## 2026-12-17 10:04 ticket 87
+
+How does the mock mailbox page cookie work, and is the unlock form rate limited?
+
+Assumed: httpOnly, Secure, SameSite=Strict session cookie holding an HMAC of a fixed message under the secret (never the secret); constant-time verify like the admin login; no rate limit since the secret is at least 32 bytes.
+
+Answer: (open)

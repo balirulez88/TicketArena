@@ -65,3 +65,26 @@ describe("the password hashing binary", () => {
     expect(lockfile).toContain(`'@node-rs/argon2-linux-x64-gnu': ${version}`);
   });
 });
+
+// The mock mailbox hands out working confirmation links, so no deployment may switch it on
+// (ticket 87). `parseServerEnv` refuses it on any Vercel deployment; this pins that the deploy
+// configuration in the repository does not even try.
+describe("the mock mailbox in the deploy configuration", () => {
+  const DEPLOY_FILES = [
+    "apps/web/vercel.json",
+    ".github/workflows/deploy.yml",
+    "infra/fly/worker/fly.toml",
+    "infra/fly/nats/fly.toml",
+  ];
+
+  it.each(DEPLOY_FILES)("%s sets no mock mailbox setting", (file) => {
+    const source = readFileSync(join(import.meta.dirname, "../../..", file), "utf8");
+
+    expect(source).not.toMatch(/MOCK_MAILBOX/);
+  });
+
+  it("vercel.json sets no environment for the build or the functions", () => {
+    expect(vercel).not.toHaveProperty("env");
+    expect(vercel).not.toHaveProperty("build.env");
+  });
+});

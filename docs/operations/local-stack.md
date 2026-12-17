@@ -18,6 +18,17 @@ docker compose -f infra/local/compose.yaml up --build --detach --wait   # or in 
 Then open <http://127.0.0.1:3000> (or <http://localhost:3000>). The admin login at `/admin` takes
 the throwaway password `local-stack-admin-password`.
 
+The **mock mailbox** is on: <http://127.0.0.1:3000/en/mock-mailbox> lists the emails the worker's
+mock Notification service recorded, newest first, with each confirmation email's link (no real
+email is sent). Enter the stack's throwaway key `local-stack-mock-mailbox-secret-0123456789abcdef`
+once; the page then opens with an httpOnly cookie. The same list is JSON at `/api/mock-mailbox`
+with the key in the `x-mock-mailbox-key` header:
+
+```bash
+curl -H "x-mock-mailbox-key: local-stack-mock-mailbox-secret-0123456789abcdef" \
+  http://127.0.0.1:3000/api/mock-mailbox
+```
+
 | Task                   | Command (prefix `docker compose -f infra/local/compose.yaml`) |
 | ---------------------- | ------------------------------------------------------------- |
 | Another host port      | `WEB_PORT=3100 … up --build` (the default is 3000)            |
@@ -47,7 +58,8 @@ The web app's `parseServerEnv` accepts plain http to the counters' endpoint only
 `http://127.0.0.1:80`. The counters are best effort: if it is down, buying still works.
 
 `apps/worker/src/local-stack.test.ts` pins all of this in the quality gate, and feeds the web
-service's environment to the web app's own `parseServerEnv` and the worker's to `parseWorkerEnv`.
+service's environment to the web app's own `parseServerEnv` and the worker's to `parseWorkerEnv`; it
+also checks that the web service enables the mock mailbox with its own secret.
 
 ## Isolation and secrets
 
@@ -55,6 +67,6 @@ service's environment to the web app's own `parseServerEnv` and the worker's to 
   (`ticketarena-local_postgres-data`, `ticketarena-local_nats-data`) and no published port but the
   web app's, bound to `127.0.0.1` only. Both stacks can run at the same time, as long as `WEB_PORT`
   is free (`pnpm dev` also uses 3000: set `WEB_PORT` to run both).
-- **Throwaway secrets:** the session, admission and counters secrets and the admin password in the
+- **Throwaway secrets:** the session, admission, counters and mock mailbox secrets and the admin password in the
   compose file are public values for this disposable, local-only stack. Never use them anywhere
   else; deployed environments get their own ([Deployment](deployment.md)).

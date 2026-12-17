@@ -71,6 +71,7 @@ Where each secret lives (also listed, without values, at the end of `.env.exampl
 | `SESSION_SECRET`, `ADMISSION_SECRET`                      | yes          |                                                |               | ≥ 32 bytes each, `openssl rand -hex 32`, distinct                |
 | `ADMIN_PASSWORD`                                          | yes          |                                                |               | ≥ 12 characters                                                  |
 | `NATS_TOKEN`                                              |              | yes (`fly secrets`), and on `ticketarena-nats` |               | ≥ 32 characters, `openssl rand -hex 32`, same value on both apps |
+| `MOCK_MAILBOX_ENABLED`, `MOCK_MAILBOX_SECRET`             | **never**    |                                                |               | development and E2E only; see [Mock mailbox](#mock-mailbox)      |
 | `NATS_URL`, `PORT`, `ADMIT_RATE_PER_SECOND`, `MAX_ACTIVE` |              | `[env]` in `fly.toml` (not secret)             |               |                                                                  |
 | `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`      |              |                                                | yes           | Vercel CLI                                                       |
 | `FLY_API_TOKEN`                                           |              |                                                | yes           | `fly tokens create deploy -a ticketarena-worker`                 |
@@ -125,6 +126,19 @@ connections. What it needs on Vercel:
 
 The route's own function settings may put it in a separate Vercel function with its own database
 pool. The catalog limit is shared either way, because it counts in Upstash.
+
+### Mock mailbox
+
+The mock mailbox (`/<locale>/mock-mailbox` and `GET /api/mock-mailbox`, see
+[Identity](../architecture/index.md#identity)) shows the emails the mock Notification service
+recorded, with working confirmation links. It is for the local stack, `.env.test` and the isolated
+E2E build only, and no deployment may enable it: `parseServerEnv` (and `parseMockMailboxEnv`,
+which the web app runs at start-up in `instrumentation.ts`) refuses `MOCK_MAILBOX_ENABLED=true`
+whenever `VERCEL_ENV` is set, whatever its value (`production`, `preview`, `development`), so such
+a deployment stops at start-up naming `MOCK_MAILBOX_ENABLED`. Left unset it is off, and the page
+and endpoint answer 404. `deploy-config.test.ts` asserts that `vercel.json`, the deploy workflow
+and the Fly configurations set neither mailbox variable, and that `vercel.json` sets no
+environment at all. Do not add the variables to the Vercel project.
 
 ### Password hashing
 

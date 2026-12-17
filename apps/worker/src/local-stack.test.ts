@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { parseServerEnv } from "../../web/src/server/env.js";
+import { parseMockMailboxEnv, parseServerEnv } from "../../web/src/server/env.js";
 import { parseSeedEnv, parseWorkerEnv } from "./env.js";
 
 // The one-command local stack (ticket 77, docs/operations/local-stack.md) is not started by any
@@ -142,6 +142,18 @@ describe("the local stack's configuration", () => {
     expect(hostOf(env.DATABASE_URL)).toBe("postgres");
     expect(hostOf(env.REDIS_URL)).toBe("redis");
     expect(hostOf(env.WORKER_HEALTH_URL)).toBe("worker");
+  });
+
+  it("enables the mock mailbox with the stack's own secret, unlike any other secret it holds", () => {
+    const web = environment("web");
+    const mailbox = parseMockMailboxEnv(web);
+
+    expect(mailbox.enabled).toBe(true);
+    const secret = mailbox.enabled ? mailbox.secret : "";
+    expect(secret).toMatch(/^local-stack-/);
+    expect([web["SESSION_SECRET"], web["ADMISSION_SECRET"], web["ADMIN_PASSWORD"]]).not.toContain(
+      secret,
+    );
   });
 
   it("serves the booking counters' REST endpoint inside the web container's network", () => {

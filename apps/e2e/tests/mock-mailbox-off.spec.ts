@@ -1,5 +1,4 @@
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
@@ -32,20 +31,64 @@ function freePort(): Promise<number> {
   });
 }
 
-/** Ends the server and anything it started: by parentage on Windows, by process group elsewhere. */
-function stop(child: ChildProcess): void {
-  if (child.pid === undefined || child.exitCode !== null) {
+const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
+/**
+ * Ends the server and resolves once it has exited. It is not detached, so it stays in Playwright's
+ * process tree (Windows) and process group (POSIX) that run.mjs owns: an interrupted run that skips
+ * this teardown still ends it with Playwright. That is also why only the child is signalled here,
+ * never a group: the group is Playwright's own. `next start` serves from that one process (it
+ * starts no children), so the child is the whole server.
+ */
+async function stop(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
+  const pid = child.pid;
+  const exited = new Promise<void>((done) => child.once("exit", () => done()));
+  const exitsWithin = (ms: number) =>
+    Promise.race([exited.then(() => true), sleep(ms).then(() => false)]);
   if (process.platform === "win32") {
-    spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true });
+    // Console programs ignore a polite taskkill; the tree has to be ended outright.
+    await new Promise<void>((done) => {
+      const taskkill = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      taskkill.once("error", () => done());
+      taskkill.once("exit", () => done());
+    });
   } else {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      // Already gone.
+    child.kill("SIGTERM");
+    if (!(await exitsWithin(10_000))) {
+      child.kill("SIGKILL");
     }
   }
+  if (!(await exitsWithin(10_000))) {
+    throw new Error(`the mailbox-off server (pid ${pid}) did not exit`);
+  }
+}
+
+/**
+ * The mailbox cookie as the enabled run server hands it out for the run's secret, taken from its
+ * unlock response rather than rebuilt here, so the test does not depend on how the cookie is made.
+ */
+async function unlockedCookie(): Promise<string> {
+  const form = new FormData();
+  form.set("key", secret());
+  form.set("locale", "en");
+  const response = await fetch(
+    `http://localhost:${runSetting("E2E_WEB_PORT")}/api/mock-mailbox/unlock`,
+    { method: "POST", body: form, redirect: "manual" },
+  );
+  const cookie = response.headers
+    .getSetCookie()
+    .map((header) => header.split(";")[0] ?? "")
+    .find((pair) => pair.startsWith("ta_mock_mailbox="));
+  if (cookie === undefined) {
+    throw new Error(`the enabled server's unlock set no mailbox cookie (HTTP ${response.status})`);
+  }
+  return cookie;
 }
 
 let server: ChildProcess | undefined;
@@ -62,7 +105,6 @@ test.beforeAll(async () => {
     // The run's settings, the mailbox switched off; its secret stays as a leftover value.
     env: { ...process.env, PORT: String(port), MOCK_MAILBOX_ENABLED: "false" },
     stdio: ["ignore", "ignore", "inherit"],
-    detached: process.platform !== "win32",
     windowsHide: true,
   });
   server.once("exit", () => {
@@ -83,9 +125,9 @@ test.beforeAll(async () => {
     .toBe("ready");
 });
 
-test.afterAll(() => {
+test.afterAll(async () => {
   if (server !== undefined) {
-    stop(server);
+    await stop(server);
   }
 });
 
@@ -98,12 +140,11 @@ test.describe("the mock mailbox switched off", () => {
     });
 
     test(`GET /${locale}/mock-mailbox answers 404 with a valid mailbox cookie`, async () => {
-      // The value the unlock form would set for the run's secret.
-      const cookie = createHmac("sha256", secret()).update("ta_mock_mailbox_cookie").digest("hex");
+      const cookie = await unlockedCookie();
 
       const response = await fetch(`${origin}/${locale}/mock-mailbox`, {
         redirect: "manual",
-        headers: { cookie: `ta_mock_mailbox=${cookie}` },
+        headers: { cookie },
       });
 
       expect(response.status).toBe(404);

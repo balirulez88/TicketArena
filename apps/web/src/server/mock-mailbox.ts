@@ -1,8 +1,9 @@
 import { envelopeSchema, userVerificationRequestedPayloadSchema } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import { NextResponse } from "next/server";
+import { z } from "zod";
 import { isLocale, type Locale, routing } from "../i18n/routing";
-import type { MockMailboxSettings } from "./env";
+import { type MockMailboxSettings, mockMailboxKeySchema } from "./env";
 import { signHex, verifyHex } from "./identity/hmac";
 
 /**
@@ -46,20 +47,30 @@ export type MockMailboxView =
 const keyMessage = (key: string) => `ta_mock_mailbox_key:${key}`;
 const COOKIE_MESSAGE = "ta_mock_mailbox_cookie";
 
+/** The cookie's value: the hex HMAC-SHA256 that `signHex` makes. */
+const cookieSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
 /**
  * Compares a presented key with the secret in constant time: both are compared as HMACs through
- * `subtle.verify`, so neither the length nor a matching prefix leaks through timing.
+ * `subtle.verify`, so neither the length nor a matching prefix leaks through timing. A key outside
+ * the shared format (`mockMailboxKeySchema`, the one the configured secret also passes) is refused
+ * before any comparison, whichever channel it came through.
  */
-async function keyMatches(secret: string, presented: string): Promise<boolean> {
-  return verifyHex(secret, keyMessage(presented), await signHex(secret, keyMessage(secret)));
+async function keyMatches(secret: string, presented: unknown): Promise<boolean> {
+  const key = mockMailboxKeySchema.safeParse(presented);
+  if (!key.success) {
+    return false;
+  }
+  return verifyHex(secret, keyMessage(key.data), await signHex(secret, keyMessage(secret)));
 }
 
 /**
  * The cookie holds an HMAC of a fixed message under the secret, never the secret itself, so a
  * leaked cookie does not reveal the key the endpoint takes; rotating the secret voids it.
  */
-function cookieMatches(secret: string, value: string | undefined): Promise<boolean> {
-  return verifyHex(secret, COOKIE_MESSAGE, value ?? "");
+async function cookieMatches(secret: string, value: string | undefined): Promise<boolean> {
+  const cookie = cookieSchema.safeParse(value);
+  return cookie.success && verifyHex(secret, COOKIE_MESSAGE, cookie.data);
 }
 
 const verificationEnvelope = envelopeSchema(userVerificationRequestedPayloadSchema);
@@ -111,8 +122,7 @@ export function createMockMailboxEndpoint(
     if (!settings.enabled) {
       return notFound();
     }
-    const presented = request.headers.get(MOCK_MAILBOX_KEY_HEADER);
-    if (presented === null || !(await keyMatches(settings.secret, presented))) {
+    if (!(await keyMatches(settings.secret, request.headers.get(MOCK_MAILBOX_KEY_HEADER)))) {
       return NextResponse.json({ error: "UNAUTHORIZED" }, { status: 401 });
     }
     return NextResponse.json(
@@ -124,6 +134,15 @@ export function createMockMailboxEndpoint(
 
 // Strict: only this site's own pages may carry the cookie that opens the mailbox.
 const cookieOptions = { httpOnly: true, secure: true, sameSite: "strict", path: "/" } as const;
+
+/**
+ * A 303 to a path on whatever address the browser used. Relative on purpose: Next.js builds a
+ * route's `request.url` from the server's own address (0.0.0.0:3000 in the local stack), not the
+ * one the browser opened, and the cookie just set applies only to the latter.
+ */
+function seeOther(path: string): NextResponse {
+  return new NextResponse(null, { status: 303, headers: { location: path } });
+}
 
 /**
  * `POST /api/mock-mailbox/unlock` (form fields `key` and `locale`): a person enters the secret once
@@ -145,12 +164,11 @@ export function createMockMailboxUnlock(
       typeof requestedLocale === "string" && isLocale(requestedLocale)
         ? requestedLocale
         : routing.defaultLocale;
-    const page = new URL(`/${locale}${MOCK_MAILBOX_PATH}`, request.url);
-    if (typeof key !== "string" || !(await keyMatches(settings.secret, key))) {
-      page.searchParams.set("error", "invalid");
-      return NextResponse.redirect(page, 303);
+    const page = `/${locale}${MOCK_MAILBOX_PATH}`;
+    if (!(await keyMatches(settings.secret, key))) {
+      return seeOther(`${page}?error=invalid`);
     }
-    const response = NextResponse.redirect(page, 303);
+    const response = seeOther(page);
     response.cookies.set(
       MOCK_MAILBOX_COOKIE,
       await signHex(settings.secret, COOKIE_MESSAGE),

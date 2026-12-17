@@ -21,7 +21,9 @@ the throwaway password `local-stack-admin-password`.
 The **mock mailbox** is on: <http://127.0.0.1:3000/en/mock-mailbox> lists the emails the worker's
 mock Notification service recorded, newest first, with each confirmation email's link (no real
 email is sent). Enter the stack's throwaway key `local-stack-mock-mailbox-secret-0123456789abcdef`
-once; the page then opens with an httpOnly cookie. The same list is JSON at `/api/mock-mailbox`
+once; the page then opens with an httpOnly cookie (the form redirects to a relative address, so
+this also works on another `WEB_PORT`). A key is 32 to 256 visible ASCII characters without
+spaces, the same for the form and the header. The same list is JSON at `/api/mock-mailbox`
 with the key in the `x-mock-mailbox-key` header:
 
 ```bash

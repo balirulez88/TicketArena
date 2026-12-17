@@ -56,3 +56,28 @@ describe("server start with the mock mailbox", () => {
     expect(() => register()).not.toThrow();
   });
 });
+
+describe("server start with the mock mailbox off", () => {
+  test.each([
+    ["unset", undefined],
+    ["false", "false"],
+  ])(
+    "starts with MOCK_MAILBOX_ENABLED %s and a leftover short MOCK_MAILBOX_SECRET",
+    (_case, value) => {
+      vi.stubEnv("MOCK_MAILBOX_ENABLED", value);
+      vi.stubEnv("MOCK_MAILBOX_SECRET", "short");
+      vi.stubEnv("VERCEL_ENV", undefined);
+
+      expect(() => register()).not.toThrow();
+    },
+  );
+
+  test("an enabled mailbox under VERCEL=1 without VERCEL_ENV stops the start", () => {
+    vi.stubEnv("MOCK_MAILBOX_ENABLED", "true");
+    vi.stubEnv("MOCK_MAILBOX_SECRET", "m".repeat(32));
+    vi.stubEnv("VERCEL_ENV", undefined);
+    vi.stubEnv("VERCEL", "1");
+
+    expect(() => register()).toThrow(/MOCK_MAILBOX_ENABLED/);
+  });
+});

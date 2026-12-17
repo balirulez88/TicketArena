@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
-  "buildCommand": "pnpm --filter @ticketarena/db db:generate && pnpm run build",
+  "buildCommand": "node src/deploy/mock-mailbox-build-check.ts && pnpm --filter @ticketarena/db db:generate && pnpm run build",
   "git": { "deploymentEnabled": false },
   "functions": {
     "src/app/api/seat-map/stream/route.ts": { "supportsCancellation": true }

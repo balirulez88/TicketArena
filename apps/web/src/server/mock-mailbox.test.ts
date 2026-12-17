@@ -93,12 +93,17 @@ function read(settings: MockMailboxSettings, key?: string): Promise<Response> {
   );
 }
 
-function unlock(settings: MockMailboxSettings, key: string, locale = "en"): Promise<Response> {
+function unlock(
+  settings: MockMailboxSettings,
+  key: string,
+  locale = "en",
+  url = `${ORIGIN}/api/mock-mailbox/unlock`,
+): Promise<Response> {
   const body = new FormData();
   body.set("key", key);
   body.set("locale", locale);
   return createMockMailboxUnlock({ settings: () => settings })(
-    new Request(`${ORIGIN}/api/mock-mailbox/unlock`, { method: "POST", body }),
+    new Request(url, { method: "POST", body }),
   );
 }
 
@@ -184,7 +189,7 @@ describe("the mock mailbox page, switched on", () => {
     const response = await unlock(ON, "wrong secret, wrong secret, wrong", "hu");
 
     expect(response.status).toBe(303);
-    expect(response.headers.get("location")).toBe(`${ORIGIN}/hu/mock-mailbox?error=invalid`);
+    expect(response.headers.get("location")).toBe("/hu/mock-mailbox?error=invalid");
     expect(mailboxCookie(response)).toBeUndefined();
   });
 
@@ -192,7 +197,7 @@ describe("the mock mailbox page, switched on", () => {
     const response = await unlock(ON, SECRET, "hu");
 
     expect(response.status).toBe(303);
-    expect(response.headers.get("location")).toBe(`${ORIGIN}/hu/mock-mailbox`);
+    expect(response.headers.get("location")).toBe("/hu/mock-mailbox");
     const header = response.headers.get("set-cookie") ?? "";
     expect(header).toMatch(/HttpOnly/i);
     expect(header).toMatch(/Secure/i);
@@ -212,7 +217,7 @@ describe("the mock mailbox page, switched on", () => {
   test("an unknown locale in the form falls back to English", async () => {
     const response = await unlock(ON, SECRET, "xx");
 
-    expect(response.headers.get("location")).toBe(`${ORIGIN}/en/mock-mailbox`);
+    expect(response.headers.get("location")).toBe("/en/mock-mailbox");
   });
 
   test("a cookie issued under another secret does not open the page", async () => {
@@ -221,5 +226,75 @@ describe("the mock mailbox page, switched on", () => {
     await expect(
       openMockMailbox({ settings: () => ON, db }, mailboxCookie(other)),
     ).resolves.toEqual({ kind: "locked" });
+  });
+});
+
+// The local stack's Next.js listens on 0.0.0.0:3000 while the browser opens 127.0.0.1 on the
+// published WEB_PORT, and Next.js builds a route's `request.url` from its own address. An absolute
+// redirect would send the browser to the server's address, where the cookie it was just given does
+// not apply; a relative one stays on the address the browser used.
+describe("the unlock form behind a published port", () => {
+  const SERVER_URL = "http://0.0.0.0:3000/api/mock-mailbox/unlock";
+
+  test.each([
+    ["the right key", SECRET, "/en/mock-mailbox"],
+    ["a wrong key", "w".repeat(32), "/en/mock-mailbox?error=invalid"],
+  ])(
+    "with %s, redirects to a relative Location, not the server's address",
+    async (_case, key, location) => {
+      const response = await unlock(ON, key, "en", SERVER_URL);
+
+      expect(response.status).toBe(303);
+      expect(response.headers.get("location")).toBe(location);
+    },
+  );
+});
+
+describe("one key format for the header and the form", () => {
+  // Every visible ASCII character: the whole format, which a header carries unchanged.
+  const PUNCTUATED = "!\"#$%&'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~";
+  const PUNCTUATED_ON: MockMailboxSettings = { enabled: true, secret: PUNCTUATED };
+
+  test("a key of every visible ASCII character opens the endpoint and, through the form, the page", async () => {
+    expect((await read(PUNCTUATED_ON, PUNCTUATED)).status).toBe(200);
+
+    const unlocked = await unlock(PUNCTUATED_ON, PUNCTUATED);
+
+    expect(unlocked.headers.get("location")).toBe("/en/mock-mailbox");
+    await expect(
+      openMockMailbox({ settings: () => PUNCTUATED_ON, db }, mailboxCookie(unlocked)),
+    ).resolves.toMatchObject({ kind: "open" });
+  });
+
+  test.each([
+    ["non-ASCII letters", "\u00e9".repeat(32)],
+    ["too short", SECRET.slice(1)],
+    ["too long", "m".repeat(257)],
+  ])("the endpoint refuses a key that is %s with 401", async (_case, key) => {
+    const response = await read(ON, key);
+
+    expect(response.status).toBe(401);
+  });
+
+  test.each([
+    ["surrounded by spaces", ` ${SECRET} `],
+    ["with a tab", `${SECRET}\t`],
+    ["non-ASCII", "\u00e9".repeat(32)],
+    ["too long", "m".repeat(257)],
+  ])("the form refuses a key %s and sets no cookie", async (_case, key) => {
+    const response = await unlock(ON, key);
+
+    expect(response.headers.get("location")).toBe("/en/mock-mailbox?error=invalid");
+    expect(mailboxCookie(response)).toBeUndefined();
+  });
+
+  test.each([
+    ["the secret itself", SECRET],
+    ["a hex value of the wrong length", "ab".repeat(31)],
+    ["uppercase hex", "AB".repeat(32)],
+  ])("the page stays locked with a cookie that is %s", async (_case, cookie) => {
+    await expect(openMockMailbox({ settings: () => ON, db }, cookie)).resolves.toEqual({
+      kind: "locked",
+    });
   });
 });

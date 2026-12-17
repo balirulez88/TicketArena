@@ -132,13 +132,22 @@ pool. The catalog limit is shared either way, because it counts in Upstash.
 The mock mailbox (`/<locale>/mock-mailbox` and `GET /api/mock-mailbox`, see
 [Identity](../architecture/index.md#identity)) shows the emails the mock Notification service
 recorded, with working confirmation links. It is for the local stack, `.env.test` and the isolated
-E2E build only, and no deployment may enable it: `parseServerEnv` (and `parseMockMailboxEnv`,
-which the web app runs at start-up in `instrumentation.ts`) refuses `MOCK_MAILBOX_ENABLED=true`
-whenever `VERCEL_ENV` is set, whatever its value (`production`, `preview`, `development`), so such
-a deployment stops at start-up naming `MOCK_MAILBOX_ENABLED`. Left unset it is off, and the page
-and endpoint answer 404. `deploy-config.test.ts` asserts that `vercel.json`, the deploy workflow
-and the Fly configurations set neither mailbox variable, and that `vercel.json` sets no
-environment at all. Do not add the variables to the Vercel project.
+E2E build only, and no deployment may enable it. Two checks enforce that:
+
+- **At build time**, with no condition: `vercel.json`'s `buildCommand` first runs
+  `node src/deploy/mock-mailbox-build-check.ts`, which fails the build (in the deploy workflow's
+  `vercel build`, with the environment `vercel pull` fetched) when `MOCK_MAILBOX_ENABLED` is set to
+  anything but `false`, naming the variable. This needs no Vercel system variable, so it holds
+  whatever the project exposes. `deploy-config.test.ts` asserts the build command runs it.
+- **At start-up**: `parseServerEnv` (and `parseMockMailboxEnv`, which the web app runs in
+  `instrumentation.ts`) refuses `MOCK_MAILBOX_ENABLED=true` whenever `VERCEL_ENV` or `VERCEL` is
+  set, whatever the value, naming `MOCK_MAILBOX_ENABLED`. Vercel's functions see those only when
+  the project exposes its system environment variables (setup step 6), hence the build check.
+
+Left unset it is off, and the page and endpoint answer 404; a leftover `MOCK_MAILBOX_SECRET` is then
+not checked and never stops the app. `deploy-config.test.ts` also asserts that `vercel.json`, the
+deploy workflow and the Fly configurations set neither mailbox variable, and that `vercel.json`
+sets no environment at all. Do not add the variables to the Vercel project.
 
 ### Password hashing
 

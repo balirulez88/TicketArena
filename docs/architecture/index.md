@@ -143,18 +143,28 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   answers `{ emails: [{ id, to, template, link, recordedAt }] }` (`Cache-Control: no-store`) for
   the secret in the `x-mock-mailbox-key` header, `401` without it or with a wrong one. The page
   `/[locale]/mock-mailbox` shows a key form (`components/mock-mailbox/mock-mailbox.tsx`) that posts
-  `key` and `locale` to `POST /api/mock-mailbox/unlock`, which answers 303 back to the page: with a
-  `ta_mock_mailbox` cookie (`httpOnly`, `Secure`, `SameSite=Strict`, session) for the right key, or
-  with `?error=invalid`. The cookie holds an HMAC of a fixed message under the secret, never the
-  secret, so rotating the secret voids it. Key and cookie are checked in constant time (as HMACs
-  through `subtle.verify`). Not behind the admin login, whose global 1-per-10 s limit would
-  throttle E2E. **Off** unless `MOCK_MAILBOX_ENABLED` is `true`: then the page is not found and
-  both routes answer 404, with or without the secret. Enabling it requires `MOCK_MAILBOX_SECRET`
-  (at least 32 bytes), and `parseServerEnv` / `parseMockMailboxEnv` refuse it whenever
-  `VERCEL_ENV` is set (any value), naming the field; `instrumentation.ts` runs that check at
-  start-up. It is on in the [local stack](../operations/local-stack.md), `.env.test` and the
-  isolated E2E build (the runner's throwaway secret; `apps/e2e/tests/mock-mailbox.spec.ts` reads a
-  new user's confirmation link from the endpoint), never in a deployment
+  `key` and `locale` to `POST /api/mock-mailbox/unlock`, which answers 303 back to the page with a
+  relative `Location` (Next.js builds `request.url` from the server's own address, e.g. 0.0.0.0 in
+  the local stack, not the one the browser opened): with a `ta_mock_mailbox` cookie (`httpOnly`,
+  `Secure`, `SameSite=Strict`, session) for the right key, or with `?error=invalid`. The cookie
+  holds an HMAC of a fixed message under the secret (64 lowercase hex characters, its own schema),
+  never the secret, so rotating the secret voids it. One **key format**, `mockMailboxKeySchema` in
+  `server/env.ts`, holds for the configured secret, the header and the form: 32 to 256 visible
+  ASCII characters (`!` to `~`), no whitespace, so every key the configuration accepts passes
+  unchanged through a header (which trims whitespace and cannot carry most of Unicode) and the
+  form alike; a key outside it is refused before any comparison. Key and cookie are checked in
+  constant time (as HMACs through `subtle.verify`). Not behind the admin login, whose global
+  1-per-10 s limit would throttle E2E. **Off** unless `MOCK_MAILBOX_ENABLED` is `true`. While off,
+  the page answers HTTP 404 (its `notFound()`) and both routes answer 404, with or without the
+  secret or cookie, and a leftover `MOCK_MAILBOX_SECRET` is not checked. Enabling it requires
+  `MOCK_MAILBOX_SECRET` in the key format, and `parseServerEnv` / `parseMockMailboxEnv` refuse it
+  whenever `VERCEL_ENV` or `VERCEL` is set (any value), naming the field; `instrumentation.ts`
+  runs that check at start-up, and the Vercel build refuses it too
+  (`src/deploy/mock-mailbox-build-check.ts`). It is on in the
+  [local stack](../operations/local-stack.md), `.env.test` and the isolated E2E build (the
+  runner's throwaway secret; `apps/e2e/tests/mock-mailbox.spec.ts` reads a new user's confirmation
+  link from the endpoint, and `mock-mailbox-off.spec.ts` starts a second server of the build with
+  the mailbox off and checks the page's HTTP 404), never in a deployment
   ([deployment](../operations/deployment.md#mock-mailbox)).
 - **`ta_auth` cookie:** the session token, `Path=/; HttpOnly; Secure; SameSite=Lax`, `Max-Age` of
   the session's 30 days; cleared with `Max-Age=0`.

@@ -83,6 +83,15 @@ describe("the mock mailbox in the deploy configuration", () => {
     expect(source).not.toMatch(/MOCK_MAILBOX/);
   });
 
+  it("vercel.json's build first runs the check that fails the build with the mailbox enabled", () => {
+    const check = "src/deploy/mock-mailbox-build-check.ts";
+
+    expect(vercel).toMatchObject({
+      buildCommand: expect.stringMatching(/^node src\/deploy\/mock-mailbox-build-check\.ts && /),
+    });
+    expect(existsSync(join(import.meta.dirname, "..", check))).toBe(true);
+  });
+
   it("vercel.json sets no environment for the build or the functions", () => {
     expect(vercel).not.toHaveProperty("env");
     expect(vercel).not.toHaveProperty("build.env");

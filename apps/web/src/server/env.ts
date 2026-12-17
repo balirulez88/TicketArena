@@ -52,6 +52,19 @@ const atLeast32Bytes = z
   .string()
   .refine((secret) => new TextEncoder().encode(secret).length >= 32, "must be at least 32 bytes");
 
+/**
+ * The mock mailbox key (ticket 87): 32 to 256 visible ASCII characters (`!` to `~`), no whitespace.
+ * One format for the configured `MOCK_MAILBOX_SECRET`, the `x-mock-mailbox-key` header and the
+ * page's key form, so any key the configuration accepts also works in both: HTTP trims a header
+ * value's surrounding whitespace, and a Fetch header value cannot carry most of Unicode.
+ */
+export const mockMailboxKeySchema = z
+  .string()
+  .regex(
+    /^[!-~]{32,256}$/,
+    "must be 32 to 256 visible ASCII characters (no spaces, e.g. `openssl rand -hex 32`)",
+  );
+
 const serverEnvFields = z.object({
   DATABASE_URL: z
     .url({ protocol: /^postgres(ql)?$/ })
@@ -103,32 +116,45 @@ const serverEnvFields = z.object({
    * (ticket 87). Off unless exactly `true`; see `mockMailboxRule` for when it may be on.
    */
   MOCK_MAILBOX_ENABLED: z.enum(["true", "false"]).default("false"),
-  /** What the mailbox's reader must present; required, at least 32 bytes, when it is enabled. */
-  MOCK_MAILBOX_SECRET: atLeast32Bytes.optional(),
+  /**
+   * What the mailbox's reader must present, in `mockMailboxKeySchema`'s format. Checked only when
+   * the mailbox is enabled (`mockMailboxRule`), so a leftover value never stops an app with it off.
+   */
+  MOCK_MAILBOX_SECRET: z.string().optional(),
   /** Set by Vercel on every deployment (`production`, `preview`, `development`). */
   VERCEL_ENV: z.string().optional(),
+  /**
+   * Set to `1` by Vercel when the project exposes its system environment variables; any other value
+   * only means "not on Vercel" for the rate limit (`parsePlatformEnv`).
+   */
+  VERCEL: z.string().optional(),
 });
 
 type MockMailboxFields = Pick<
   z.output<typeof serverEnvFields>,
-  "MOCK_MAILBOX_ENABLED" | "MOCK_MAILBOX_SECRET" | "VERCEL_ENV"
+  "MOCK_MAILBOX_ENABLED" | "MOCK_MAILBOX_SECRET" | "VERCEL_ENV" | "VERCEL"
 >;
 
 /**
  * The mailbox shows working confirmation links to whoever holds its secret, so it exists only on
- * a developer's machine and in the isolated E2E build: any Vercel deployment, whatever its
- * `VERCEL_ENV`, refuses to start with it enabled instead of trusting the setting to be absent.
+ * a developer's machine and in the isolated E2E build: a Vercel deployment refuses to start with
+ * it enabled instead of trusting the setting to be absent. Either Vercel marker counts, because
+ * which of them a function sees depends on a project setting; the Vercel build also refuses it
+ * (`src/deploy/mock-mailbox-build-check.ts`), so the ban does not rest on this check alone.
  */
 function mockMailboxRule(env: MockMailboxFields, context: z.RefinementCtx): void {
   if (env.MOCK_MAILBOX_ENABLED !== "true") {
     return;
   }
-  if (env.VERCEL_ENV !== undefined && env.VERCEL_ENV !== "") {
-    context.addIssue({
-      code: "custom",
-      path: ["MOCK_MAILBOX_ENABLED"],
-      message: `must not be true on a Vercel deployment (VERCEL_ENV is "${env.VERCEL_ENV}")`,
-    });
+  for (const marker of ["VERCEL_ENV", "VERCEL"] as const) {
+    const value = env[marker];
+    if (value !== undefined && value !== "") {
+      context.addIssue({
+        code: "custom",
+        path: ["MOCK_MAILBOX_ENABLED"],
+        message: `must not be true on a Vercel deployment (${marker} is "${value}")`,
+      });
+    }
   }
   if (env.MOCK_MAILBOX_SECRET === undefined) {
     context.addIssue({
@@ -136,6 +162,10 @@ function mockMailboxRule(env: MockMailboxFields, context: z.RefinementCtx): void
       path: ["MOCK_MAILBOX_SECRET"],
       message: "is required when MOCK_MAILBOX_ENABLED is true",
     });
+    return;
+  }
+  for (const issue of mockMailboxKeySchema.safeParse(env.MOCK_MAILBOX_SECRET).error?.issues ?? []) {
+    context.addIssue({ code: "custom", path: ["MOCK_MAILBOX_SECRET"], message: issue.message });
   }
 }
 
@@ -180,7 +210,7 @@ const platformEnvSchema = z.object({ VERCEL: z.string().optional() });
 const databaseEnvSchema = serverEnvFields.pick({ DATABASE_URL: true, DATABASE_DRIVER: true });
 
 const mockMailboxEnvSchema = serverEnvFields
-  .pick({ MOCK_MAILBOX_ENABLED: true, MOCK_MAILBOX_SECRET: true, VERCEL_ENV: true })
+  .pick({ MOCK_MAILBOX_ENABLED: true, MOCK_MAILBOX_SECRET: true, VERCEL_ENV: true, VERCEL: true })
   .superRefine(mockMailboxRule);
 
 /** Whether the mock mailbox is served, and the secret its reader must present when it is. */

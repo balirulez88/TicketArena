@@ -143,7 +143,8 @@ below shows what is built.
   The mock mailbox (`/[locale]/mock-mailbox`, `GET /api/mock-mailbox`) lists the recorded emails
   with their confirmation links for the holder of `MOCK_MAILBOX_SECRET` (header
   `x-mock-mailbox-key`, or a form that sets an httpOnly cookie); off (404) unless
-  `MOCK_MAILBOX_ENABLED=true`, refused at start-up under any `VERCEL_ENV`, on only in the local
+  `MOCK_MAILBOX_ENABLED=true`, refused at start-up under any `VERCEL_ENV` or `VERCEL` and by the
+  Vercel build, the key 32 to 256 visible ASCII characters, on only in the local
   stack, `.env.test` and the E2E build.
   See [architecture/](architecture/index.md#identity).
 - `packages/db`: Prisma 7 on the Neon serverless adapter; the `outbox_events` table and the seeded catalog (venues with a city and IANA time zone, sections, rows, events with a UTC `startsAt` and a category, per-event seats, over three cities and four categories; the seeder is a separate `@ticketarena/db/seed` entry point, run by the worker's

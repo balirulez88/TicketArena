@@ -47,7 +47,7 @@ const ENVELOPE_SCHEMAS = {
   "ta.user.password_reset_requested": {
     1: envelopeSchema(userPasswordResetRequestedPayloadSchema),
   },
-  // The consumer's view: a request recorded before `requestSeq` existed is decided, not dead-lettered.
+  // The consumer's view: a request recorded before its snapshot existed is decided, not dead-lettered.
   "ta.user.password_reset_request_received": {
     1: envelopeSchema(receivedPasswordResetRequestPayloadSchema),
   },

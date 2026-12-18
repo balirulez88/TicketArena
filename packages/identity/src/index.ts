@@ -1,4 +1,3 @@
-export { nextAccountChangeSeq, nextResetRequestSeq } from "./account-event-seq";
 export { type DatabaseClock, postgresClock } from "./database-clock";
 export {
   issueRequestedResetLink,
@@ -11,4 +10,5 @@ export {
   type ResetRequestOutcome,
   resetRequestDecisionSchema,
 } from "./password-reset-request";
+export { currentRequestSnapshot, writePassword } from "./request-snapshot";
 export { hashSessionToken, lockUser, newSessionToken, normalizeEmail } from "./tokens";

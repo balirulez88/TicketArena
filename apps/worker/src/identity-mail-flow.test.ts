@@ -5,7 +5,7 @@ import {
   userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient } from "@ticketarena/db";
-import { nextAccountChangeSeq, nextResetRequestSeq } from "@ticketarena/identity";
+import { currentRequestSnapshot, writePassword } from "@ticketarena/identity";
 import { connectJetStreamMessageBus, type MessageBus } from "@ticketarena/messaging";
 import { setupTestDatabase, setupTestNats } from "@ticketarena/test-infra";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -182,7 +182,7 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
         payload: {
           email,
           locale: "en",
-          requestSeq: Number(await prisma.$transaction((tx) => nextResetRequestSeq(tx, email))),
+          snapshot: await currentRequestSnapshot(prisma),
         },
       };
       await prisma.identityOutboxEvent.create({
@@ -266,16 +266,11 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
         payload: {
           email,
           locale: "en",
-          requestSeq: Number(await prisma.$transaction((tx) => nextResetRequestSeq(tx, email))),
+          snapshot: await currentRequestSnapshot(prisma),
         },
       };
       // The password was reset or changed after the request, before the worker saw it.
-      await prisma.user.update({
-        where: { id: userId },
-        data: {
-          passwordChangedSeq: await prisma.$transaction((tx) => nextAccountChangeSeq(tx, email)),
-        },
-      });
+      await prisma.$transaction((tx) => writePassword(tx, userId, "changed"));
       await prisma.identityOutboxEvent.create({
         data: {
           id: request.id,
@@ -311,7 +306,7 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
     }
   });
 
-  it("decides a request recorded before requestSeq existed expired, with no link, instead of dead-lettering it", async () => {
+  it("decides a request recorded before the request snapshot existed expired, with no link, instead of dead-lettering it", async () => {
     const provider = createMockNotificationProvider();
     const worker = await startWorker({
       bus,
@@ -332,7 +327,7 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
       await prisma.user.create({
         data: { id: userId, email, passwordHash: "h", createdAt: new Date() },
       });
-      // A row the web app wrote before the deploy that added `requestSeq` (ADR 0033).
+      // A row the web app wrote before the deploy that added the snapshot (ADR 0033).
       const request = {
         id: randomUUID(),
         type: "user.password_reset_request_received",

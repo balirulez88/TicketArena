@@ -7,8 +7,8 @@ import type { TransactionClient } from "@ticketarena/db";
  * and the redemption's two expiry checks (the unlocked filter before any argon2 work, and the
  * conditional UPDATE under the user lock). Clock skew between web and worker instances therefore
  * cannot lengthen or shorten a link (ADR 0033). The order of a request against registrations and
- * password writes is not a time at all: it is `identity.account_event_seq`. Injectable so a test
- * can pin it.
+ * password writes is not a time at all: it is Postgres's transaction visibility (the request
+ * snapshot). Injectable so a test can pin it.
  */
 export type DatabaseClock = (db: Pick<TransactionClient, "$queryRaw">) => Promise<Date>;
 

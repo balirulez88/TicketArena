@@ -367,7 +367,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
   });
 });
 
-describe("a reset request is ordered against a password change by the account event sequence, not the web instance's clock", () => {
+describe("a reset request is ordered against a password change by the request snapshot, not the web instance's clock", () => {
   // Each web instance's clock is hours off from Postgres's; Postgres's clock is the real one.
   const SKEW_MS = 3 * 60 * 60 * 1000;
 
@@ -422,7 +422,7 @@ describe("a reset request is ordered against a password change by the account ev
   });
 });
 
-describe("a reset request is ordered against a registration by the account event sequence, not the web instance's clock", () => {
+describe("a reset request is ordered against a registration by the request snapshot, not the web instance's clock", () => {
   const SKEW_MS = 3 * 60 * 60 * 1000;
 
   test("a request made after a registration on a clock hours ahead, on a clock hours behind, issues a link", async () => {

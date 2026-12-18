@@ -17,9 +17,10 @@ import { setupEmptyTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-// Before this migration a user's order against reset requests was its `createdAt` and
-// `passwordChangedAt`. Each database stops at the last migration before the account event sequence,
-// gets the rows the migration must cope with, and then takes the later migrations through the real
+// The two reset request migrations of ticket 88: the account event sequence and the decision table
+// (20261218190000), which preview databases may have applied, then the request snapshot on top of it
+// (20261218200000), which replaces the sequence. Each database stops before one of them, gets the
+// rows the migration must cope with, and then takes the later migrations through the real
 // `prisma migrate deploy`, which sends a migration to Postgres statement by statement: only the
 // migration's own explicit transaction makes it atomic and keeps `identity.users` locked throughout.
 const run = promisify(execFile);
@@ -29,11 +30,13 @@ const prismaCli = require.resolve("prisma/build/index.js");
 const MIGRATIONS = join(packageDir, "prisma/migrations");
 const LAST_BEFORE_SEQUENCE = "20261218090000_identity_password_reset_request_outcomes";
 const SEQUENCE_MIGRATION = "20261218190000_identity_account_event_seq_and_reset_decisions";
+const SNAPSHOT_MIGRATION = "20261218200000_identity_reset_request_snapshot";
 const DEPLOY_TIMEOUT_MS = 120_000;
 
 const seeded = setupEmptyTestDatabase();
 const failing = setupEmptyTestDatabase();
 const concurrent = setupEmptyTestDatabase();
+const failingSnapshot = setupEmptyTestDatabase();
 
 const ids = {
   /** Registered second, changed its password last. */
@@ -178,7 +181,7 @@ describe("the account event sequence migration on a database with users", () => 
     await token(client, ids.tokenWithOutcome, ids.first);
     await outcome(client, ids.tokenWithOutcome, "no_account");
     await outcome(client, ids.linkless, "expired");
-    await deploy(migrationsDir(migrations()), seeded.url);
+    await deploy(migrationsDir(through(SEQUENCE_MIGRATION)), seeded.url);
   }, DEPLOY_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -218,7 +221,7 @@ describe("the account event sequence migration on a database with users", () => 
 
   it("stamps a registration after it from the shared sequence, above every backfilled number", async () => {
     const { second } = await seqs();
-    const id = "10000000-0000-4000-8000-000000000004";
+    const id = "10000000-0000-4000-8000-000000000005";
     const { rows } = await client.query<{ createdSeq: string }>(
       `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
        VALUES ($1, $2, 'h', now()) RETURNING "createdSeq"`,
@@ -321,7 +324,7 @@ describe("a registration arriving while prisma migrate deploy runs the account e
         // `identity.users`, before it commits.
         await blocker.query("BEGIN");
         await blocker.query("SELECT 1 FROM identity.password_reset_request_outcomes");
-        const deploying = deploy(migrationsDir(migrations()), concurrent.url);
+        const deploying = deploy(migrationsDir(through(SEQUENCE_MIGRATION)), concurrent.url);
         const deployed = deploying.then(
           () => undefined,
           (error: unknown) => error,
@@ -353,6 +356,169 @@ describe("a registration arriving while prisma migrate deploy runs the account e
         expect(Number(next[0]?.seq)).toBeGreaterThan(registered);
       } finally {
         await Promise.all([client.end(), blocker.end(), registrar.end()]);
+      }
+    },
+    DEPLOY_TIMEOUT_MS,
+  );
+});
+
+describe("the request snapshot migration on a database where the account event sequence ran", () => {
+  let client: pg.Client;
+  const later = "10000000-0000-4000-8000-000000000004";
+
+  beforeAll(async () => {
+    client = await connected(seeded.url);
+    // The seeded database above stands at the sequence migration, as a preview database may: one
+    // more registration and password change under it, then the snapshot migration.
+    await client.query(
+      `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
+       VALUES ($1, $2, 'h', now())`,
+      [later, `${later}@example.com`],
+    );
+    await client.query(
+      `UPDATE identity.users SET "passwordChangedSeq" = nextval('identity.account_event_seq')
+       WHERE id = $1`,
+      [ids.first],
+    );
+    await deploy(migrationsDir(through(SNAPSHOT_MIGRATION)), seeded.url);
+  }, DEPLOY_TIMEOUT_MS);
+
+  afterAll(async () => {
+    await client.end();
+  });
+
+  it("is recorded as applied by prisma migrate deploy", async () => {
+    const { rows } = await client.query(
+      `SELECT finished_at IS NOT NULL AS finished, rolled_back_at FROM _prisma_migrations
+       WHERE migration_name = $1`,
+      [SNAPSHOT_MIGRATION],
+    );
+
+    expect(rows).toEqual([{ finished: true, rolled_back_at: null }]);
+  });
+
+  it("marks every existing registration, and every password already changed, visible in every request snapshot", async () => {
+    const { rows } = await client.query<{
+      id: string;
+      createdXid: string;
+      passwordChangedXid: string | null;
+      visible: boolean;
+    }>(
+      `SELECT id, "createdXid"::text AS "createdXid", "passwordChangedXid"::text AS "passwordChangedXid",
+              pg_visible_in_snapshot("createdXid", '3:3:'::pg_snapshot) AS visible
+       FROM identity.users ORDER BY id`,
+    );
+
+    // A snapshot whose xmin is the lowest normal transaction id still sees all of them.
+    expect(rows).toEqual([
+      { id: ids.second, createdXid: "2", passwordChangedXid: "2", visible: true },
+      { id: ids.first, createdXid: "2", passwordChangedXid: "2", visible: true },
+      { id: ids.third, createdXid: "2", passwordChangedXid: "2", visible: true },
+      { id: later, createdXid: "2", passwordChangedXid: null, visible: true },
+      // Registered by the sequence migration's own test above.
+      {
+        id: "10000000-0000-4000-8000-000000000005",
+        createdXid: "2",
+        passwordChangedXid: null,
+        visible: true,
+      },
+    ]);
+  });
+
+  it("drops the sequence and its columns", async () => {
+    const { rows: columns } = await client.query(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = 'identity' AND table_name = 'users' AND column_name LIKE '%Seq'`,
+    );
+    const { rows: relations } = await client.query(
+      `SELECT to_regclass('identity.account_event_seq') AS sequence`,
+    );
+
+    expect(columns).toEqual([]);
+    expect(relations).toEqual([{ sequence: null }]);
+  });
+
+  it("stamps an insert that names no createdXid, as the previous web app's, with its own transaction id", async () => {
+    const id = "10000000-0000-4000-8000-000000000006";
+    await client.query("BEGIN");
+    try {
+      const { rows } = await client.query<{ own: boolean }>(
+        `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
+         VALUES ($1, $2, 'h', now()) RETURNING "createdXid" = pg_current_xact_id() AS own`,
+        [id, `${id}@example.com`],
+      );
+      expect(rows).toEqual([{ own: true }]);
+    } finally {
+      await client.query("COMMIT");
+    }
+    const { rows: defaults } = await client.query<{ expr: string; notnull: boolean }>(
+      `SELECT pg_get_expr(d.adbin, d.adrelid) AS expr, a.attnotnull AS notnull
+       FROM pg_attribute a
+       JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+       WHERE a.attrelid = 'identity.users'::regclass AND a.attname = 'createdXid'`,
+    );
+    expect(defaults).toEqual([{ expr: "pg_current_xact_id()", notnull: true }]);
+  });
+
+  it("keeps the decisions the sequence migration recorded", async () => {
+    const { rows } = await client.query(
+      `SELECT "requestId", outcome FROM identity.password_reset_request_decisions
+       ORDER BY "requestId"`,
+    );
+
+    expect(rows).toEqual([
+      { requestId: ids.token, outcome: "issued" },
+      { requestId: ids.tokenWithOutcome, outcome: "issued" },
+      { requestId: ids.linkless, outcome: "expired" },
+    ]);
+  });
+});
+
+describe("the request snapshot migration failing part-way through prisma migrate deploy", () => {
+  it(
+    "leaves no part of it applied",
+    async () => {
+      const client = await connected(failingSnapshot.url);
+      try {
+        await deploy(migrationsDir(through(SEQUENCE_MIGRATION)), failingSnapshot.url);
+        await client.query(
+          `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
+           VALUES ($1, $2, 'h', now())`,
+          [ids.first, `${ids.first}@example.com`],
+        );
+        const firstAlter =
+          'ALTER TABLE "identity"."users" ALTER COLUMN "createdXid" SET DEFAULT pg_current_xact_id();';
+        const broken = migrationsDir(through(SNAPSHOT_MIGRATION), (name, sql) => {
+          if (name !== SNAPSHOT_MIGRATION) {
+            return sql;
+          }
+          expect(sql).toContain(firstAlter);
+          return sql.replace(firstAlter, `${firstAlter}\nSELECT 1 / 0;`);
+        });
+
+        await expect(deploy(broken, failingSnapshot.url)).rejects.toThrow(SNAPSHOT_MIGRATION);
+
+        const { rows: recorded } = await client.query(
+          `SELECT finished_at FROM _prisma_migrations WHERE migration_name = $1`,
+          [SNAPSHOT_MIGRATION],
+        );
+        expect(recorded).toEqual([{ finished_at: null }]);
+        const { rows: columns } = await client.query(
+          `SELECT column_name FROM information_schema.columns
+           WHERE table_schema = 'identity' AND table_name = 'users'
+             AND column_name IN ('createdSeq', 'passwordChangedSeq', 'createdXid', 'passwordChangedXid')
+           ORDER BY column_name`,
+        );
+        const { rows: relations } = await client.query(
+          `SELECT to_regclass('identity.account_event_seq')::text AS sequence`,
+        );
+        expect(columns).toEqual([
+          { column_name: "createdSeq" },
+          { column_name: "passwordChangedSeq" },
+        ]);
+        expect(relations).toEqual([{ sequence: "identity.account_event_seq" }]);
+      } finally {
+        await client.end();
       }
     },
     DEPLOY_TIMEOUT_MS,

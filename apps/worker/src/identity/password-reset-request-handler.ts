@@ -18,8 +18,9 @@ const requestReceivedEnvelope = envelopeSchema(receivedPasswordResetRequestPaylo
 /**
  * The Identity service's background step for a recorded reset request
  * (`user.password_reset_request_received`): issues the link when the address had an account before
- * the request, its password has not changed since (both by `identity.account_event_seq`), and the
- * request's 30 minutes are not over; otherwise it records why not (`issueRequestedResetLink`). Bind
+ * the request, its password has not changed since (both as committed when the request snapshot was
+ * taken), and the request's 30 minutes are not over; otherwise it records why not
+ * (`issueRequestedResetLink`). Bind
  * it to a consumer runner with `service: "identity"`, so the decision, the mail's
  * `user.password_reset_requested` event and the dedupe row share one transaction (ADR 0003,
  * ADR 0007). `processed_messages` absorbs a redelivery; a request delivered under another message id,

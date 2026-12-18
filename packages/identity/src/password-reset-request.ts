@@ -31,8 +31,8 @@ export interface ReceivedResetRequest {
   readonly occurredAt: string;
   readonly correlationId: string;
   /**
-   * `requestSeq` orders the request against registrations and password writes; a request recorded
-   * before it existed has none and gets no link.
+   * `snapshot`, the request snapshot, tells which registrations and password writes had committed
+   * when the request was recorded; a request recorded before it existed has none and gets no link.
    */
   readonly payload: ReceivedPasswordResetRequestPayload;
 }
@@ -60,18 +60,24 @@ export type ResetRequestOutcome =
  * Decides a received reset request inside the caller's transaction, as of the request rather than
  * of when it is processed:
  *
- * - `no_account`: no account had the address before the request (none now, or one registered after
- *   it), so registering the address later never earns that request a link;
- * - `password_changed`: the password was reset or changed after the request, which ended every
- *   link of the user then, so the request must not hand out a new one;
  * - `expired`: the request's 30 minutes are over; a link always expires 30 minutes after its
- *   request, never later, however late it is processed. A request recorded before `requestSeq`
- *   existed is decided `expired` too, as nothing orders it against the account's changes;
+ *   request, never later, however late it is processed. Checked before the account, so a request
+ *   processed late (a replay included) is `expired` whatever the account looks like now. A request
+ *   recorded before the request snapshot existed is decided `expired` too, as nothing tells what had
+ *   committed when it was made;
+ * - `no_account`: no account had the address when the request was recorded (none now, or one whose
+ *   registration had not committed then), so registering the address later never earns that request
+ *   a link;
+ * - `password_changed`: the password was reset or changed by a transaction that had not committed
+ *   when the request was recorded; that write ended every link of the user, so the request must not
+ *   hand out a new one;
  * - `issued`: the user's new reset token and the mail's `user.password_reset_requested` event.
  *
- * "Before" and "after" are places in `identity.account_event_seq` (the request's `requestSeq`
- * against `users.createdSeq` and `users.passwordChangedSeq`), which never tie, not times; only the
- * 30 minutes are times, on Postgres's clock (`clock`), so no instance's clock skew moves them.
+ * "Committed when the request was recorded" is Postgres's own visibility: the account write xids
+ * (`users.createdXid`, `users.passwordChangedXid`) checked against the request snapshot with
+ * `pg_visible_in_snapshot`. A writer still running at the snapshot or started after it is not
+ * visible, whenever it commits, so the intake never waits for one. Only the 30 minutes are times, on
+ * Postgres's clock (`clock`), so no instance's clock skew moves them.
  *
  * One transaction decides each request, once. It first claims the request with a transaction-scoped
  * advisory lock on its id, so a concurrent delivery (under any message id) waits for this one to
@@ -80,9 +86,7 @@ export type ResetRequestOutcome =
  * token and the outbox row when `issued`) before committing. The row's primary key is the final
  * guarantee: two decisions of one request can never both commit. An issued request's token (whose id
  * is the request's) counts as its `issued` decision too, so a replay after retention pruned the
- * decision row stays issued. Every account change with a smaller place than the request has
- * committed before the request took its place (the address lock, `nextResetRequestSeq`), so a
- * delivery sees every change that counts against it.
+ * decision row stays issued.
  */
 export async function issueRequestedResetLink(
   tx: TransactionClient,
@@ -113,39 +117,37 @@ export async function issueRequestedResetLink(
   if (issuedToken !== null) {
     return { kind: "already_decided", decision: "issued" };
   }
-  if (request.payload.requestSeq === undefined) {
-    // Recorded before the deploy that added `requestSeq`: nothing orders it against the account's
-    // changes, so it must not issue a link. Deciding it `expired` (the user asks again) instead of
-    // dead-lettering it leaves the request with one final decision, like any other (ADR 0033).
+  const { snapshot } = request.payload;
+  if (snapshot === undefined) {
+    // Recorded before the deploy that added the snapshot: nothing tells which account changes had
+    // committed when it was made, so it must not issue a link. Deciding it `expired` (the user asks
+    // again) instead of dead-lettering it leaves the request with one final decision (ADR 0033).
     return decideWithoutLink(tx, request.id, "expired", await clock(tx));
   }
-  const requestSeq = BigInt(request.payload.requestSeq);
   const user = await tx.user.findUnique({
     where: { email: request.payload.email },
     select: { id: true, email: true },
   });
-  // A user deleted since the read has no row to lock and gets no link.
-  if (user === null || (await lockUser(tx, user.id)) === undefined) {
-    return decideWithoutLink(tx, request.id, "no_account", await clock(tx));
-  }
-  // Read under the user lock, which every reset and password change takes before stamping
-  // `passwordChangedSeq`: one that took its place before this request has committed by now.
-  const account = await tx.user.findUniqueOrThrow({
-    where: { id: user.id },
-    select: { createdSeq: true, passwordChangedSeq: true },
-  });
-  // Read after the locks, so the wait for them counts against the request's window.
+  // A user deleted since the read has no row to lock. Under the lock, which every reset and password
+  // change holds while it writes `passwordChangedXid`, the account row is final until this commits.
+  const locked = user !== null && (await lockUser(tx, user.id)) !== undefined;
+  // Read after the locks, so the wait for them counts against the request's window; and checked
+  // before the account, so a late request or a replay is `expired`, as documented, whatever the
+  // account's state now.
   const at = await clock(tx);
-  if (account.createdSeq > requestSeq) {
-    return decideWithoutLink(tx, request.id, "no_account", at);
-  }
-  if (account.passwordChangedSeq !== null && account.passwordChangedSeq > requestSeq) {
-    return decideWithoutLink(tx, request.id, "password_changed", at);
-  }
-  const requestedAt = new Date(request.occurredAt);
-  const expiresAt = new Date(requestedAt.getTime() + PASSWORD_RESET_TTL_MS);
+  const expiresAt = new Date(new Date(request.occurredAt).getTime() + PASSWORD_RESET_TTL_MS);
   if (at >= expiresAt) {
     return decideWithoutLink(tx, request.id, "expired", at);
+  }
+  if (user === null || !locked) {
+    return decideWithoutLink(tx, request.id, "no_account", at);
+  }
+  const visibility = await visibleAtRequest(tx, user.id, snapshot);
+  if (!visibility.registered) {
+    return decideWithoutLink(tx, request.id, "no_account", at);
+  }
+  if (!visibility.passwordUnchanged) {
+    return decideWithoutLink(tx, request.id, "password_changed", at);
   }
   await tx.passwordResetRequestDecision.create({
     data: { requestId: request.id, outcome: "issued", decidedAt: at },
@@ -184,6 +186,28 @@ export async function issueRequestedResetLink(
     },
   });
   return { kind: "issued", userId: user.id };
+}
+
+/**
+ * Whether the account's registration, and its last password write if any, had committed when the
+ * request snapshot was taken. A transaction id below the snapshot's `xmin` is visible (the backfill's
+ * frozen id 2 included); one in its running list, or at or above its `xmax`, is not.
+ */
+async function visibleAtRequest(
+  tx: TransactionClient,
+  userId: string,
+  snapshot: string,
+): Promise<{ readonly registered: boolean; readonly passwordUnchanged: boolean }> {
+  const [row] = await tx.$queryRaw<{ registered: boolean; passwordUnchanged: boolean }[]>`
+    SELECT pg_visible_in_snapshot("createdXid", ${snapshot}::pg_snapshot) AS "registered",
+           ("passwordChangedXid" IS NULL
+             OR pg_visible_in_snapshot("passwordChangedXid", ${snapshot}::pg_snapshot))
+             AS "passwordUnchanged"
+    FROM "identity"."users" WHERE "id" = ${userId}::uuid`;
+  if (row === undefined) {
+    throw new Error("reset request: the locked user row was not found");
+  }
+  return row;
 }
 
 /** Records the request's link-less decision; a duplicate fails the transaction (primary key). */

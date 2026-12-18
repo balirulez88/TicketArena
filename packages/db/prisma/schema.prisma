@@ -588,20 +588,17 @@ model User {
   /// Null until the user confirms the address.
   emailVerifiedAt         DateTime?                @db.Timestamptz(3)
   createdAt               DateTime                 @db.Timestamptz(3)
-  /// The registration's place in `identity.account_event_seq`, taken under the address lock in the
-  /// registration's transaction (`nextAccountChangeSeq`). A reset request whose `requestSeq` is not
-  /// above it was made before the account existed and issues no link (ADR 0033). Users from before the sequence were numbered
-  /// in `createdAt` order by its migration. The default is `nextval('identity.account_event_seq')`,
-  /// a sequence shared with reset requests and password writes, not one of its own: Prisma writes any
-  /// `nextval` default as `autoincrement()`. Only the migrations create it, so schema-only flows
-  /// (`prisma db push`, a baseline built from this schema) are unsupported for this column: they would
-  /// give it a sequence of its own. `account-event-seq-migration.test.ts` pins the shared default.
-  createdSeq              BigInt                   @default(autoincrement())
-  /// The last password write's place in `identity.account_event_seq` (a reset or a password change,
-  /// taken under the user lock, then the address lock, in the transaction that writes the hash); null
-  /// while the password is still the one chosen at registration. A reset request whose `requestSeq`
-  /// is not above it issues no link (ADR 0033).
-  passwordChangedSeq      BigInt?
+  /// The registration's transaction id (the account write xid), set by the database itself
+  /// (`pg_current_xact_id()`), so every insert, whatever code runs it, records it. A reset request
+  /// issues a link only when it is visible in the request snapshot, that is when the registration had
+  /// committed before the request was recorded (ADR 0033). Users from before it hold the frozen id 2,
+  /// visible in every snapshot. Read and compared only in SQL (`pg_visible_in_snapshot`).
+  createdXid              Unsupported("xid8")      @default(dbgenerated("pg_current_xact_id()"))
+  /// The last password write's transaction id (a reset or a password change, under the user lock, in
+  /// the transaction that writes the hash); null while the password is still the one chosen at
+  /// registration. A reset request issues no link unless it is null or visible in the request
+  /// snapshot (ADR 0033).
+  passwordChangedXid      Unsupported("xid8")?
   sessions                UserSession[]
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]

@@ -155,10 +155,9 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   only so a test can wait a short one out in real time, since a test cannot move Redis's clock.
   The ticket 84 sign-in and registration limits keep the app clock.
   **Asynchronous, durable intake:** a request the limits let through does the same for every
-  address, known, unknown or malformed: in one short transaction it takes the address lock
-  (`pg_advisory_xact_lock` on `hashtextextended('account_email:' || email, 0)`, the normalized
-  address), takes its place in `identity.account_event_seq` (`nextval`, `nextResetRequestSeq`) and
-  inserts `user.password_reset_request_received` (`{ email, locale, requestSeq }`, the email
+  address, known, unknown or malformed: in one short transaction that takes no lock it reads the
+  request snapshot (`pg_current_snapshot()`, `currentRequestSnapshot`) and Postgres's clock and
+  inserts `user.password_reset_request_received` (`{ email, locale, snapshot }`, the email
   normalized; aggregate `password_reset_request`) into the identity outbox, then answers (`null`). The request path never reads the account, so neither the answer nor its timing tells
   an existing account from an unknown one, and a later failure of the background step cannot
   change an answer already given. The identity relay publishes the event, and the worker's identity
@@ -170,16 +169,16 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   then does it look the address up, take the user row lock and write exactly one decision row:
   `issued`, `no_account`, `password_changed` or `expired`. Concurrent deliveries of one request
   under different message ids wait on the claim and then find the decision, and the row's primary
-  key admits one decision even so. **It decides the request as of when it was made**, by one
-  sequence, never by timestamps: a registration takes `users.createdSeq`, and every reset and
-  change takes `users.passwordChangedSeq` in the transaction that writes the hash (null since
-  registration), from the same `identity.account_event_seq`, each under the **address lock** in
-  shared mode (`pg_advisory_xact_lock_shared`, `nextAccountChangeSeq`) taken as their last lock (lock
-  order: user row, session row, address lock), so it is held until they commit. The intake's
-  exclusive lock waits for every writer of the address in flight, so every change with a smaller
-  place has committed before the request takes its place, and a writer that starts later waits and
-  takes a larger one. A link only if `createdSeq < requestSeq` and `passwordChangedSeq` is null or
-  `< requestSeq`, so a request and a change in the same millisecond, or in overlapping
+  key admits one decision even so. **It decides the request as of when it was made**, by
+  Postgres's own transaction visibility, never by timestamps: a registration's transaction id is
+  `users.createdXid` (the column's default `pg_current_xact_id()`, so the database stamps every
+  insert), and every reset and change sets `users.passwordChangedXid` in the transaction that writes
+  the hash, under the user lock (`writePassword`; null since registration). After the claim, the
+  decision and the token checks, it takes the user lock, reads Postgres's clock and decides
+  `expired` first when the 30 minutes are over (a replay too, whatever the account has become); then
+  a link only if `pg_visible_in_snapshot(createdXid, snapshot)` and `passwordChangedXid` is null or
+  visible too. A writer still running when the snapshot was taken, or started after it, is not
+  visible, whenever it commits, so a request and a change in the same millisecond, or in overlapping
   transactions, still have one order the consumer sees. **The 30 minutes run
   on Postgres's clock** (`postgresClock`, `clock_timestamp()`): the request's `occurredAt` (read
   at intake), the consumer's time (read after its locks) and the redemption's expiry checks, so

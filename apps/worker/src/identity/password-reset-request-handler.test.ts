@@ -5,7 +5,7 @@ import {
   userPasswordResetRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient, type TransactionClient } from "@ticketarena/db";
-import { nextAccountChangeSeq, nextResetRequestSeq } from "@ticketarena/identity";
+import { currentRequestSnapshot, writePassword } from "@ticketarena/identity";
 import {
   connectJetStreamMessageBus,
   createConsumerRunner,
@@ -18,8 +18,8 @@ import { createPasswordResetRequestHandler } from "./password-reset-request-hand
 // The Identity service's background step for a recorded reset request, run by a real consumer
 // runner on its identity `processed_messages`, over the real broker and Postgres. Only the clock is
 // injected: the Postgres clock the request's 30 minutes run on (ADR 0033), pinned so a test can move
-// it, and so a request and an account change can share one millisecond. Their order is the real
-// `identity.account_event_seq`.
+// it, and so a request and an account change can share one millisecond. Their order is Postgres's
+// real transaction visibility: the request snapshot against the account write xids.
 const database = setupTestDatabase();
 const nats = setupTestNats();
 
@@ -57,7 +57,7 @@ const logger: Logger = {
 
 /**
  * A request as the web app records it: the normalized address and the page's language, made at
- * `occurredAt`, taking its place in the account event sequence now.
+ * `occurredAt`, with the request snapshot taken now.
  */
 async function requestReceived(email: string, locale = "en", occurredAt = ISSUED_AT) {
   const id = randomUUID();
@@ -71,19 +71,14 @@ async function requestReceived(email: string, locale = "en", occurredAt = ISSUED
     payload: {
       email,
       locale,
-      requestSeq: Number(await prisma.$transaction((tx) => nextResetRequestSeq(tx, email))),
+      snapshot: await currentRequestSnapshot(prisma),
     },
   };
 }
 
-/** A password reset or change of the user, as the web app stamps it: its place in the sequence now. */
-async function passwordChanged(userId: string, email: string) {
-  await prisma.$transaction(async (tx) => {
-    await tx.user.update({
-      where: { id: userId },
-      data: { passwordHash: "changed", passwordChangedSeq: await nextAccountChangeSeq(tx, email) },
-    });
-  });
+/** A password reset or change of the user, as the web app writes it, committed now. */
+async function passwordChanged(userId: string) {
+  await prisma.$transaction((tx) => writePassword(tx, userId, "changed"));
 }
 
 async function knownUser(createdAt = ISSUED_AT) {
@@ -351,12 +346,12 @@ describe("identity password reset request consumer", () => {
     expect(await decisionOf(request.id)).toMatchObject({ outcome: "expired", decidedAt: at(30) });
   });
 
-  // The request and the account change share one millisecond on the pinned clock: only their
-  // places in the account event sequence order them.
+  // The request and the account change share one millisecond on the pinned clock: only whether the
+  // change had committed when the request snapshot was taken orders them.
   it("(a) issues no link for a request followed by a password reset or change in the same millisecond, nor on its redelivery", async () => {
     const { userId, email } = await knownUser();
     const request = await requestReceived(email);
-    await passwordChanged(userId, email);
+    await passwordChanged(userId);
     const consumer = await requestRunner();
     try {
       await deliver(consumer, request);
@@ -375,7 +370,7 @@ describe("identity password reset request consumer", () => {
 
   it("(b) issues a link for a request made after a password reset or change in the same millisecond", async () => {
     const { userId, email } = await knownUser();
-    await passwordChanged(userId, email);
+    await passwordChanged(userId);
     const request = await requestReceived(email);
     const consumer = await requestRunner();
     try {
@@ -447,6 +442,47 @@ describe("identity password reset request consumer", () => {
     expect(logLines.at(-1)).toContain('"decision":"issued"');
   });
 
+  // A replay (`outbox:republish`) 14 days on, after retention pruned the decision and the receipt,
+  // of a request that issued no link: no token carries its id, so it is decided again. The expiry
+  // comes first, so it is `expired`, as documented, whatever the account has become since.
+  it.each([
+    [
+      "its account's password was changed after it",
+      async () => {
+        const { userId, email } = await knownUser();
+        const request = await requestReceived(email);
+        await passwordChanged(userId);
+        return request;
+      },
+    ],
+    [
+      "its address was registered only after it",
+      async () => {
+        const email = `replayed-${randomUUID()}@example.com`;
+        const request = await requestReceived(email);
+        await knownUserWith(email, ISSUED_AT);
+        return request;
+      },
+    ],
+  ])(
+    "a link-less request replayed after retention, where %s, is decided expired",
+    async (_, made) => {
+      const request = await made();
+      const replay = createPasswordResetRequestHandler({
+        databaseClock: async () => at(14 * 24 * 60),
+        logger,
+      });
+
+      await prisma.$transaction((tx) => replay(tx, { data: JSON.stringify(request) }));
+
+      expect(await decisionOf(request.id)).toMatchObject({
+        outcome: "expired",
+        decidedAt: at(14 * 24 * 60),
+      });
+      expect(await prisma.passwordResetToken.count({ where: { id: request.id } })).toBe(0);
+    },
+  );
+
   it("an unknown address's outcome is final: an account registered with it before a redelivery gets no link", async () => {
     const email = `later-${randomUUID()}@example.com`;
     const request = await requestReceived(email);
@@ -472,18 +508,17 @@ describe("concurrent deliveries of one request", () => {
   // runs while that decision is not yet committed, exactly where the two could disagree.
   it("a registration committing between them cannot make one decide no_account and the other issue a link", async () => {
     const email = `in-flight-${randomUUID()}@example.com`;
-    // The registration takes its place in the sequence before the request and commits only after
-    // the first delivery decided: an account the request may count, invisible to that delivery. The
-    // web app's registration takes the address lock, which keeps the request's intake waiting until
-    // it commits (the router test covers that); this one bypasses it on purpose, to show that the
-    // request's claim alone still leaves one decision.
+    // The registration is in flight when the request snapshot is taken and commits only after the
+    // first delivery decided: the first finds no account, the second would find one. Its xid is not
+    // visible in the snapshot, so it never earns the request a link anyway; the request's claim is
+    // what leaves exactly one decision, with no unique violation and no retry.
     let commitRegistration = (): void => undefined;
     const registrationCommits = new Promise<void>((resolve) => {
       commitRegistration = resolve;
     });
-    let registeredSeq = (): void => undefined;
-    const seqTaken = new Promise<void>((resolve) => {
-      registeredSeq = resolve;
+    let inserted = (): void => undefined;
+    const insertDone = new Promise<void>((resolve) => {
+      inserted = resolve;
     });
     const userId = randomUUID();
     const registration = prisma.$transaction(
@@ -491,12 +526,12 @@ describe("concurrent deliveries of one request", () => {
         await tx.user.create({
           data: { id: userId, email, passwordHash: "h", createdAt: ISSUED_AT },
         });
-        registeredSeq();
+        inserted();
         await registrationCommits;
       },
       { timeout: 30_000 },
     );
-    await seqTaken;
+    await insertDone;
     const request = await requestReceived(email);
     const first = await pausedRunner();
     const second = await requestRunner();

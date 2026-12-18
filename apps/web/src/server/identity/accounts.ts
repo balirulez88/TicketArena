@@ -1,6 +1,6 @@
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
-import { nextAccountChangeSeq, normalizeEmail } from "@ticketarena/identity";
+import { normalizeEmail } from "@ticketarena/identity";
 import type { Locale } from "../../i18n/routing";
 import { AuthRequiredError, issueConfirmation } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
@@ -114,21 +114,16 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
       const at = now();
       const userId = crypto.randomUUID();
       const session = await db().$transaction(async (tx) => {
-        // Lock order: the presented session's row, then the address lock, which
-        // `nextAccountChangeSeq` takes in shared mode and holds until this commits; a reset request
-        // of the address waits for it, so it never takes a place after this registration's while
-        // the account is still uncommitted (ADR 0033).
-        await revokeSession(tx, presentedToken, at);
-        const createdSeq = await nextAccountChangeSeq(tx, email);
         // The unique index decides a concurrent registration of one address: exactly one insert
         // lands, the other inserts nothing and is refused.
         const { count } = await tx.user.createMany({
-          data: [{ id: userId, email, passwordHash, createdAt: at, createdSeq }],
+          data: [{ id: userId, email, passwordHash, createdAt: at }],
           skipDuplicates: true,
         });
         if (count === 0) {
           throw new EmailTakenError();
         }
+        await revokeSession(tx, presentedToken, at);
         await issueConfirmation(tx, { userId, email, locale: registration.locale, now: at });
         return createSession(tx, userId, at);
       });

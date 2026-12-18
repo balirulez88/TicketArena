@@ -295,11 +295,10 @@ payload against the schema before writing it; one holding what `jsonb` cannot st
 lone UTF-16 surrogate, is recorded empty, the address no account has, and the schema refuses such
 text; every such address thus shares the one per-email reset request limit bucket of the empty
 address, which throttles only addresses no account can have and so reveals nothing about which
-accounts exist), `locale` and `requestSeq` (the request's place in `identity.account_event_seq`,
-taken in the intake's own transaction under the address lock, which waits for every registration,
-reset and password change of the address in flight, just before the insert: a positive integer
-within JSON's safe integers; the consumer orders the request against registrations and password
-writes by it, never by a time). Its `occurredAt`,
+accounts exist), `locale` and `snapshot` (the request snapshot: Postgres's `pg_current_snapshot()`
+as text, `xmin:xmax:xip,…`, ids of at most 20 digits, read in the intake's own transaction, which
+takes no lock and waits for no account writer; the consumer orders the request against
+registrations and password writes by it, never by a time). Its `occurredAt`,
 read from Postgres's clock, not the web instance's, starts the link's 30 minutes (ADR 0033). The web app writes it for every reset request its limits let through, before
 and without any account lookup, so the request's answer and timing are the same for every address.
 Its aggregate is `password_reset_request` / its own id; it starts its own chain (a fresh
@@ -322,15 +321,17 @@ each request once (ADR 0033). It first claims the request (`pg_advisory_xact_loc
 from its event id) and reads its row in `identity.password_reset_request_decisions`; when there is
 one, or when the request's reset token exists (its id is the request's; tokens outlive the
 decision row's 14-day retention, so a request `outbox:republish` replays later stays `issued`), it
-writes nothing more. Only then does it look the address up and take the user row lock. It
-inserts the reset token (expiring `occurredAt` + 30 minutes) and `user.password_reset_requested`
-with an `issued` decision only when the account was registered before the request
-(`users.createdSeq < requestSeq`), its password has not been reset or changed since
-(`users.passwordChangedSeq` null or `< requestSeq`) and the 30 minutes are not over on Postgres's
-clock; otherwise it records `no_account`, `password_changed` or `expired`. The consumer's schema
-(`receivedPasswordResetRequestPayloadSchema`) also accepts a `version: 1` event without `requestSeq`,
-recorded before the deploy that added it, and decides it `expired` with no link instead of
-dead-lettering it (ADR 0033); the producer's schema still requires `requestSeq`. One decision row per
+writes nothing more. Only then does it look the address up, take the user row lock and read
+Postgres's clock. It records `expired` first when the 30 minutes are over (a replay too, whatever the
+account has become since). Otherwise it inserts the reset token (expiring `occurredAt` + 30 minutes)
+and `user.password_reset_requested` with an `issued` decision only when the account's registration
+had committed when the request was recorded (`pg_visible_in_snapshot(users.createdXid, snapshot)`)
+and its password has not been reset or changed by a transaction that had not
+(`users.passwordChangedXid` null or visible in the snapshot); otherwise it records `no_account` or
+`password_changed`. The consumer's schema (`receivedPasswordResetRequestPayloadSchema`) also accepts
+a `version: 1` event without `snapshot`, recorded before the deploy that added it (an earlier
+preview version's `requestSeq` is ignored), and decides it `expired` with no link instead of
+dead-lettering it (ADR 0033); the producer's schema requires `snapshot`. One decision row per
 request (its primary key): a request delivered again under another message id (past the broker's
 duplicate window), even concurrently, waits on the claim, adds nothing and is never reconsidered,
 whatever changed meanwhile. A

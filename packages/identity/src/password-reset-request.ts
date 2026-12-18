@@ -78,9 +78,11 @@ export type ResetRequestOutcome =
  * commit or roll back, then reads the request's decision and, when there is one, returns it and
  * writes nothing. Otherwise it writes exactly one `password_reset_request_decisions` row (with the
  * token and the outbox row when `issued`) before committing. The row's primary key is the final
- * guarantee: two decisions of one request can never both commit. A registration that took its place
- * before the request but commits only after a delivery looked for the account is not seen by that
- * delivery, which decides `no_account`; that fails closed, and the request's decision stays final.
+ * guarantee: two decisions of one request can never both commit. An issued request's token (whose id
+ * is the request's) counts as its `issued` decision too, so a replay after retention pruned the
+ * decision row stays issued. Every account change with a smaller place than the request has
+ * committed before the request took its place (the address lock, `nextResetRequestSeq`), so a
+ * delivery sees every change that counts against it.
  */
 export async function issueRequestedResetLink(
   tx: TransactionClient,
@@ -100,6 +102,16 @@ export async function issueRequestedResetLink(
       kind: "already_decided",
       decision: resetRequestDecisionSchema.parse(decided.outcome),
     };
+  }
+  // An issued request's token carries its id and outlives the decision row: the retention job
+  // prunes decisions 14 days on, tokens only with their user. `outbox:republish` can replay the
+  // request under its id after that, and it must not then be decided again as `expired`.
+  const issuedToken = await tx.passwordResetToken.findUnique({
+    where: { id: request.id },
+    select: { id: true },
+  });
+  if (issuedToken !== null) {
+    return { kind: "already_decided", decision: "issued" };
   }
   if (request.payload.requestSeq === undefined) {
     // Recorded before the deploy that added `requestSeq`: nothing orders it against the account's

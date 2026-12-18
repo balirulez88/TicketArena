@@ -174,7 +174,7 @@ NATS figures as unavailable.
 - **Retention** (`outbox-retention.ts`): `pruneRetention({ prisma, now })` deletes, in every service schema and
   in batches of 1,000, the outbox rows `PUBLISHED` more than `RETENTION_MS` (14 days) ago and the
   `processed_messages` rows older than that, and Identity's `password_reset_request_decisions` decided more than
-  14 days ago. It never deletes a `PENDING` or `FAILED` row, a row with
+  14 days ago (an `issued` request's reset token, never pruned, still stands for its decision on a replay). It never deletes a `PENDING` or `FAILED` row, a row with
   `outbox_event_history` (so the history's CASCADE never fires), or a booking `unknown_order`
   `payment.refund_requested` whose orphan refund obligation does not exist yet (the reconciler's cutover catch-up
   still reads it). The DELETE re-checks `status` and `publishedAt` on the row it locks, so a row a concurrent
@@ -296,8 +296,10 @@ lone UTF-16 surrogate, is recorded empty, the address no account has, and the sc
 text; every such address thus shares the one per-email reset request limit bucket of the empty
 address, which throttles only addresses no account can have and so reveals nothing about which
 accounts exist), `locale` and `requestSeq` (the request's place in `identity.account_event_seq`,
-taken just before the insert: a positive integer within JSON's safe integers; the consumer orders
-the request against registrations and password writes by it, never by a time). Its `occurredAt`,
+taken in the intake's own transaction under the address lock, which waits for every registration,
+reset and password change of the address in flight, just before the insert: a positive integer
+within JSON's safe integers; the consumer orders the request against registrations and password
+writes by it, never by a time). Its `occurredAt`,
 read from Postgres's clock, not the web instance's, starts the link's 30 minutes (ADR 0033). The web app writes it for every reset request its limits let through, before
 and without any account lookup, so the request's answer and timing are the same for every address.
 Its aggregate is `password_reset_request` / its own id; it starts its own chain (a fresh
@@ -318,7 +320,9 @@ on `ta.user.password_reset_requested`.
 `processed_messages` row, it runs `issueRequestedResetLink` from `packages/identity`, which decides
 each request once (ADR 0033). It first claims the request (`pg_advisory_xact_lock` on a key derived
 from its event id) and reads its row in `identity.password_reset_request_decisions`; when there is
-one it writes nothing more. Only then does it look the address up and take the user row lock. It
+one, or when the request's reset token exists (its id is the request's; tokens outlive the
+decision row's 14-day retention, so a request `outbox:republish` replays later stays `issued`), it
+writes nothing more. Only then does it look the address up and take the user row lock. It
 inserts the reset token (expiring `occurredAt` + 30 minutes) and `user.password_reset_requested`
 with an `issued` decision only when the account was registered before the request
 (`users.createdSeq < requestSeq`), its password has not been reset or changed since

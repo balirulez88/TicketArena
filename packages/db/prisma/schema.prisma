@@ -588,9 +588,9 @@ model User {
   /// Null until the user confirms the address.
   emailVerifiedAt         DateTime?                @db.Timestamptz(3)
   createdAt               DateTime                 @db.Timestamptz(3)
-  /// The registration's place in `identity.account_event_seq`, taken by the insert itself in the
-  /// registration's transaction. A reset request whose `requestSeq` is not above it was made before
-  /// the account existed and issues no link (ADR 0033). Users from before the sequence were numbered
+  /// The registration's place in `identity.account_event_seq`, taken under the address lock in the
+  /// registration's transaction (`nextAccountChangeSeq`). A reset request whose `requestSeq` is not
+  /// above it was made before the account existed and issues no link (ADR 0033). Users from before the sequence were numbered
   /// in `createdAt` order by its migration. The default is `nextval('identity.account_event_seq')`,
   /// a sequence shared with reset requests and password writes, not one of its own: Prisma writes any
   /// `nextval` default as `autoincrement()`. Only the migrations create it, so schema-only flows
@@ -598,9 +598,9 @@ model User {
   /// give it a sequence of its own. `account-event-seq-migration.test.ts` pins the shared default.
   createdSeq              BigInt                   @default(autoincrement())
   /// The last password write's place in `identity.account_event_seq` (a reset or a password change,
-  /// taken under the user lock in the transaction that writes the hash); null while the password is
-  /// still the one chosen at registration. A reset request whose `requestSeq` is not above it issues
-  /// no link (ADR 0033).
+  /// taken under the user lock, then the address lock, in the transaction that writes the hash); null
+  /// while the password is still the one chosen at registration. A reset request whose `requestSeq`
+  /// is not above it issues no link (ADR 0033).
   passwordChangedSeq      BigInt?
   sessions                UserSession[]
   emailVerificationTokens EmailVerificationToken[]
@@ -678,8 +678,9 @@ model PasswordResetToken {
 /// 30 minutes or more after the request). The consumer takes the request's advisory lock, reads this
 /// row and decides only when there is none, so concurrent deliveries of one request, under any
 /// message ids, wait for each other and the primary key admits one decision. Deleted 14 days after
-/// `decidedAt` by the retention job, long past the request's 30-minute window, after which every
-/// delivery is `expired` anyway.
+/// `decidedAt` by the retention job, long past the request's 30-minute window. An `issued` request's
+/// token (same id) is kept as long as its user, and counts as its decision once the row is gone, so a
+/// replay (`outbox:republish`) stays issued; any other replay is decided `expired`, with no link.
 model PasswordResetRequestDecision {
   requestId String   @id @db.Uuid
   /// `issued`, `no_account`, `password_changed` or `expired` (CHECK in the migration).

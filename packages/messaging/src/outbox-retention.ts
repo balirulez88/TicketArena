@@ -72,9 +72,9 @@ const KEEP_FOR_REFUND_CUTOVER = `
  * outlives its stream copy by at least seven days and recovery can re-publish it.
  *
  * Identity's `password_reset_request_decisions`, issued ones included, go after the same retention
- * by `decidedAt`: a request is decided after its event was published, so it outlives every copy of the
- * event recovery could still deliver, and past the request's 30 minutes any delivery is decided
- * `expired` anyway (ADR 0033).
+ * by `decidedAt`. Recovery can still re-publish the request after that; the consumer then reads an
+ * `issued` decision from the request's reset token, which is not pruned, and decides any other request
+ * `expired`, with no link, as it is past its 30 minutes (ADR 0033).
  */
 export async function pruneRetention(options: PruneRetentionOptions): Promise<PrunedRetention> {
   const cutoff = new Date(options.now.getTime() - (options.retentionMs ?? RETENTION_MS));

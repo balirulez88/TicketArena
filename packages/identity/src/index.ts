@@ -1,4 +1,4 @@
-export { nextAccountEventSeq } from "./account-event-seq";
+export { nextAccountChangeSeq, nextResetRequestSeq } from "./account-event-seq";
 export { type DatabaseClock, postgresClock } from "./database-clock";
 export {
   issueRequestedResetLink,

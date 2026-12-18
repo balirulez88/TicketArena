@@ -5,7 +5,7 @@ import {
   userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient } from "@ticketarena/db";
-import { nextAccountEventSeq } from "@ticketarena/identity";
+import { nextAccountChangeSeq, nextResetRequestSeq } from "@ticketarena/identity";
 import { connectJetStreamMessageBus, type MessageBus } from "@ticketarena/messaging";
 import { setupTestDatabase, setupTestNats } from "@ticketarena/test-infra";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -179,7 +179,11 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
         occurredAt: new Date().toISOString(),
         correlationId: randomUUID(),
         causationId: null,
-        payload: { email, locale: "en", requestSeq: Number(await nextAccountEventSeq(prisma)) },
+        payload: {
+          email,
+          locale: "en",
+          requestSeq: Number(await prisma.$transaction((tx) => nextResetRequestSeq(tx, email))),
+        },
       };
       await prisma.identityOutboxEvent.create({
         data: {
@@ -259,12 +263,18 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
         occurredAt: requestedAt.toISOString(),
         correlationId: randomUUID(),
         causationId: null,
-        payload: { email, locale: "en", requestSeq: Number(await nextAccountEventSeq(prisma)) },
+        payload: {
+          email,
+          locale: "en",
+          requestSeq: Number(await prisma.$transaction((tx) => nextResetRequestSeq(tx, email))),
+        },
       };
       // The password was reset or changed after the request, before the worker saw it.
       await prisma.user.update({
         where: { id: userId },
-        data: { passwordChangedSeq: await nextAccountEventSeq(prisma) },
+        data: {
+          passwordChangedSeq: await prisma.$transaction((tx) => nextAccountChangeSeq(tx, email)),
+        },
       });
       await prisma.identityOutboxEvent.create({
         data: {

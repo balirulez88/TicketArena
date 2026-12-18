@@ -13,6 +13,7 @@ import {
   RESET_REQUEST_WINDOW_MS,
   SIGN_IN_RESERVATION_MS,
 } from "../identity/account-limits";
+import { overlapping } from "../testing/account-address-lock";
 import { newCookieBrowser } from "../testing/cookie-browser";
 import { refusedUrl } from "../testing/fake-upstash";
 import { deliverResetRequests, resetRequestsFor } from "../testing/reset-requests";
@@ -851,11 +852,12 @@ describe("two reset tokens A and B of one user", () => {
   });
 });
 
-describe("a reset request and an account change in the same millisecond", () => {
+describe("a reset request and an account change made one after the other in the same millisecond", () => {
   // The background step decides a request as of when it was made: a reset or change ended every
   // link of the user, so a request older than it must not hand out a new one, and an account
   // registered after it never counts for it. Postgres's clock stands still here, so the request and
-  // the change share one millisecond: only the account event sequence can order them.
+  // the change share one millisecond: only the account event sequence can order them. Each one
+  // finishes before the next starts; the describe below makes them overlap.
   const start = new Date("2027-03-04T10:00:00.000Z").getTime();
 
   function frozenServer() {
@@ -864,7 +866,7 @@ describe("a reset request and an account change in the same millisecond", () => 
     return server();
   }
 
-  test("(a) a password change committed after the request: the request issues no link", async () => {
+  test("(a) a password change made after the request: the request issues no link", async () => {
     const newBrowser = frozenServer();
     const { browser, email, userId } = await registered(newBrowser);
     await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
@@ -879,7 +881,7 @@ describe("a reset request and an account change in the same millisecond", () => 
     expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
   });
 
-  test("(a) a reset with an earlier link committed after the request: the request issues no link", async () => {
+  test("(a) a reset with an earlier link made after the request: the request issues no link", async () => {
     const newBrowser = frozenServer();
     const { email, userId } = await registered(newBrowser);
     await requestedReset(newBrowser, email);
@@ -896,7 +898,7 @@ describe("a reset request and an account change in the same millisecond", () => 
     expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
   });
 
-  test("(b) a password change committed before the request: the request issues a link", async () => {
+  test("(b) a password change made before the request: the request issues a link", async () => {
     const newBrowser = frozenServer();
     const { browser, email, userId } = await registered(newBrowser);
     await browser.client.account.changePassword.mutate({
@@ -909,7 +911,7 @@ describe("a reset request and an account change in the same millisecond", () => 
     expect(await resetsOf(userId)).toHaveLength(1);
   });
 
-  test("(c) a registration committed after the request: the request issues no link", async () => {
+  test("(c) a registration made after the request: the request issues no link", async () => {
     const newBrowser = frozenServer();
     const email = uniqueEmail();
     await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
@@ -924,13 +926,127 @@ describe("a reset request and an account change in the same millisecond", () => 
     expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
   });
 
-  test("(d) a registration committed before the request: the request issues a link", async () => {
+  test("(d) a registration made before the request: the request issues a link", async () => {
     const newBrowser = frozenServer();
     const { email, userId } = await registered(newBrowser);
 
     await requestedReset(newBrowser, email);
 
     expect(await resetsOf(userId)).toHaveLength(1);
+  });
+});
+
+describe("a reset request overlapping an account change of its address", () => {
+  // The transactions truly overlap: one holds its account event number with its transaction still
+  // open while the other starts (`overlapping`). An account writer takes its number under the
+  // address lock in shared mode, and the request's intake takes its number under it in exclusive
+  // mode, so a request never gets a number while a smaller one of its address is uncommitted: the
+  // consumer sees every change that counts against the request (ADR 0033).
+  const USERS = "identity.users";
+  const OUTBOX = "identity.outbox_events";
+
+  const requestFrom = (newBrowser: ReturnType<typeof server>, email: string) => async () =>
+    (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+
+  test("(a) a registration holding its number: the request waits for its commit, comes after it and issues a link", async () => {
+    const newBrowser = server();
+    const email = uniqueEmail();
+
+    const [{ userId }] = await overlapping(
+      db,
+      { table: USERS, email },
+      async () =>
+        (await newBrowser()).client.account.register.mutate({ email, password: PASSWORD }),
+      requestFrom(newBrowser, email),
+    );
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(1);
+  });
+
+  test("(b) a request holding its number: a registration of the address waits for it, comes after it and gets no link", async () => {
+    const newBrowser = server();
+    const email = uniqueEmail();
+
+    const [, { userId }] = await overlapping(
+      db,
+      { table: OUTBOX, email },
+      requestFrom(newBrowser, email),
+      async () =>
+        (await newBrowser()).client.account.register.mutate({ email, password: PASSWORD }),
+    );
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(0);
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
+  });
+
+  test("(c) a password change holding its number: the request waits for its commit, comes after it and issues a link", async () => {
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+
+    await overlapping(
+      db,
+      { table: USERS, email },
+      () =>
+        browser.client.account.changePassword.mutate({
+          currentPassword: PASSWORD,
+          newPassword: NEW_PASSWORD,
+        }),
+      requestFrom(newBrowser, email),
+    );
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(1);
+  });
+
+  test("(c) a reset holding its number: the request waits for its commit, comes after it and issues a link", async () => {
+    const newBrowser = server();
+    const { email, userId } = await registered(newBrowser);
+    await requestedReset(newBrowser, email);
+    const token = await latestResetToken(userId);
+
+    await overlapping(
+      db,
+      { table: USERS, email },
+      async () =>
+        (await newBrowser()).client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
+      requestFrom(newBrowser, email),
+    );
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(2);
+  });
+
+  test("(d) a request holding its number: a password change waits for it, comes after it, and the request issues no link", async () => {
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+
+    await overlapping(db, { table: OUTBOX, email }, requestFrom(newBrowser, email), () =>
+      browser.client.account.changePassword.mutate({
+        currentPassword: PASSWORD,
+        newPassword: NEW_PASSWORD,
+      }),
+    );
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(0);
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
+  });
+
+  test("(d) a request holding its number: a reset waits for it, comes after it, and the request issues no link", async () => {
+    const newBrowser = server();
+    const { email, userId } = await registered(newBrowser);
+    await requestedReset(newBrowser, email);
+    const token = await latestResetToken(userId);
+
+    await overlapping(db, { table: OUTBOX, email }, requestFrom(newBrowser, email), async () =>
+      (await newBrowser()).client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
+    );
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(1);
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
   });
 });
 

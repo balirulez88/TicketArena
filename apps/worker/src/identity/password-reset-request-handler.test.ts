@@ -5,7 +5,7 @@ import {
   userPasswordResetRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient, type TransactionClient } from "@ticketarena/db";
-import { nextAccountEventSeq } from "@ticketarena/identity";
+import { nextAccountChangeSeq, nextResetRequestSeq } from "@ticketarena/identity";
 import {
   connectJetStreamMessageBus,
   createConsumerRunner,
@@ -68,15 +68,21 @@ async function requestReceived(email: string, locale = "en", occurredAt = ISSUED
     occurredAt: occurredAt.toISOString(),
     correlationId: randomUUID(),
     causationId: null,
-    payload: { email, locale, requestSeq: Number(await nextAccountEventSeq(prisma)) },
+    payload: {
+      email,
+      locale,
+      requestSeq: Number(await prisma.$transaction((tx) => nextResetRequestSeq(tx, email))),
+    },
   };
 }
 
 /** A password reset or change of the user, as the web app stamps it: its place in the sequence now. */
-async function passwordChanged(userId: string) {
-  await prisma.user.update({
-    where: { id: userId },
-    data: { passwordHash: "changed", passwordChangedSeq: await nextAccountEventSeq(prisma) },
+async function passwordChanged(userId: string, email: string) {
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { passwordHash: "changed", passwordChangedSeq: await nextAccountChangeSeq(tx, email) },
+    });
   });
 }
 
@@ -159,7 +165,9 @@ async function pausedRunner() {
 
 /**
  * Waits until this many sessions of the test database wait on an advisory lock (a request's claim),
- * not on a row, a transaction id or anything else another test might hold.
+ * not on a row, a transaction id or anything else another test might hold. The paused delivery's
+ * transaction is open meanwhile under the runner's 5 s default timeout, so the budget stays well
+ * below it: a slow host fails here, with this message, not with that transaction timing out.
  */
 async function claimWaiters(count: number): Promise<void> {
   await expect
@@ -171,7 +179,7 @@ async function claimWaiters(count: number): Promise<void> {
           WHERE l.locktype = 'advisory' AND NOT l.granted AND a.datname = current_database()`;
         return row?.waiting ?? 0;
       },
-      { timeout: 10_000 },
+      { timeout: 2_000 },
     )
     .toBeGreaterThanOrEqual(count);
 }
@@ -348,7 +356,7 @@ describe("identity password reset request consumer", () => {
   it("(a) issues no link for a request followed by a password reset or change in the same millisecond, nor on its redelivery", async () => {
     const { userId, email } = await knownUser();
     const request = await requestReceived(email);
-    await passwordChanged(userId);
+    await passwordChanged(userId, email);
     const consumer = await requestRunner();
     try {
       await deliver(consumer, request);
@@ -367,7 +375,7 @@ describe("identity password reset request consumer", () => {
 
   it("(b) issues a link for a request made after a password reset or change in the same millisecond", async () => {
     const { userId, email } = await knownUser();
-    await passwordChanged(userId);
+    await passwordChanged(userId, email);
     const request = await requestReceived(email);
     const consumer = await requestRunner();
     try {
@@ -412,6 +420,33 @@ describe("identity password reset request consumer", () => {
     expect(await resetMails(userId)).toHaveLength(1);
   });
 
+  it("an issued request replayed after retention pruned its decision and receipt stays issued: no other decision, no second link", async () => {
+    const { userId, email } = await knownUser();
+    const consumer = await requestRunner();
+    const request = await requestReceived(email);
+    try {
+      await deliver(consumer, request);
+    } finally {
+      await consumer.runner.stop();
+    }
+    // The retention job prunes both 14 days on; `outbox:republish` can still send the request again
+    // under its original id. The broker's duplicate window is long over by then, so the handler gets
+    // it as a first delivery, run here directly in a consumer's transaction, 14 days on.
+    await prisma.passwordResetRequestDecision.delete({ where: { requestId: request.id } });
+    await prisma.identityProcessedMessage.deleteMany({ where: { messageId: request.id } });
+    const replay = createPasswordResetRequestHandler({
+      databaseClock: async () => at(14 * 24 * 60),
+      logger,
+    });
+    await prisma.$transaction((tx) => replay(tx, { data: JSON.stringify(request) }));
+
+    expect(await decisionOf(request.id)).toBeNull();
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
+    expect(await resetMails(userId)).toHaveLength(1);
+    expect(logLines.at(-1)).toContain("password reset request already decided");
+    expect(logLines.at(-1)).toContain('"decision":"issued"');
+  });
+
   it("an unknown address's outcome is final: an account registered with it before a redelivery gets no link", async () => {
     const email = `later-${randomUUID()}@example.com`;
     const request = await requestReceived(email);
@@ -438,7 +473,10 @@ describe("concurrent deliveries of one request", () => {
   it("a registration committing between them cannot make one decide no_account and the other issue a link", async () => {
     const email = `in-flight-${randomUUID()}@example.com`;
     // The registration takes its place in the sequence before the request and commits only after
-    // the first delivery decided: an account the request may count, invisible to that delivery.
+    // the first delivery decided: an account the request may count, invisible to that delivery. The
+    // web app's registration takes the address lock, which keeps the request's intake waiting until
+    // it commits (the router test covers that); this one bypasses it on purpose, to show that the
+    // request's claim alone still leaves one decision.
     let commitRegistration = (): void => undefined;
     const registrationCommits = new Promise<void>((resolve) => {
       commitRegistration = resolve;

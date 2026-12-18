@@ -155,10 +155,11 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   only so a test can wait a short one out in real time, since a test cannot move Redis's clock.
   The ticket 84 sign-in and registration limits keep the app clock.
   **Asynchronous, durable intake:** a request the limits let through does the same for every
-  address, known, unknown or malformed: it takes its place in `identity.account_event_seq`
-  (`nextval`) and inserts `user.password_reset_request_received` (`{ email, locale, requestSeq }`,
-  the email normalized; aggregate `password_reset_request`) into the identity outbox, then answers
-  (`null`). The request path never reads the account, so neither the answer nor its timing tells
+  address, known, unknown or malformed: in one short transaction it takes the address lock
+  (`pg_advisory_xact_lock` on `hashtextextended('account_email:' || email, 0)`, the normalized
+  address), takes its place in `identity.account_event_seq` (`nextval`, `nextResetRequestSeq`) and
+  inserts `user.password_reset_request_received` (`{ email, locale, requestSeq }`, the email
+  normalized; aggregate `password_reset_request`) into the identity outbox, then answers (`null`). The request path never reads the account, so neither the answer nor its timing tells
   an existing account from an unknown one, and a later failure of the background step cannot
   change an answer already given. The identity relay publishes the event, and the worker's identity
   consumer `identity-password-reset-request` (identity `processed_messages`, ADR 0007 and ADR 0009;
@@ -170,13 +171,16 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   `issued`, `no_account`, `password_changed` or `expired`. Concurrent deliveries of one request
   under different message ids wait on the claim and then find the decision, and the row's primary
   key admits one decision even so. **It decides the request as of when it was made**, by one
-  sequence, never by timestamps: a registration takes `users.createdSeq` (the insert's default),
-  and every reset and change takes `users.passwordChangedSeq` under the user lock in the
-  transaction that writes the hash (null since registration), from the same
-  `identity.account_event_seq`. A link only if `createdSeq < requestSeq` and `passwordChangedSeq`
-  is null or `< requestSeq`, so a request and a change in the same millisecond still have one
-  order. A registration that took its place before the request but commits only after the consumer
-  looked the address up is not seen and decided `no_account` (fail closed). **The 30 minutes run
+  sequence, never by timestamps: a registration takes `users.createdSeq`, and every reset and
+  change takes `users.passwordChangedSeq` in the transaction that writes the hash (null since
+  registration), from the same `identity.account_event_seq`, each under the **address lock** in
+  shared mode (`pg_advisory_xact_lock_shared`, `nextAccountChangeSeq`) taken as their last lock (lock
+  order: user row, session row, address lock), so it is held until they commit. The intake's
+  exclusive lock waits for every writer of the address in flight, so every change with a smaller
+  place has committed before the request takes its place, and a writer that starts later waits and
+  takes a larger one. A link only if `createdSeq < requestSeq` and `passwordChangedSeq` is null or
+  `< requestSeq`, so a request and a change in the same millisecond, or in overlapping
+  transactions, still have one order the consumer sees. **The 30 minutes run
   on Postgres's clock** (`postgresClock`, `clock_timestamp()`): the request's `occurredAt` (read
   at intake), the consumer's time (read after its locks) and the redemption's expiry checks, so
   clock skew between app instances, even of hours, neither lengthens nor shortens a link; the
@@ -187,7 +191,9 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   `/<locale>/reset-password?token=<token>`, caused by the request) in the identity outbox, in the
   transaction of its decision. **The decision is final per request:** at most one token and one
   mail per request, none once decided against, and never a link that a later reset or change, or
-  a later registration of the address, would have ruled out. An unknown address
+  a later registration of the address, would have ruled out. An `issued` request's token keeps its
+  id and is kept as long as its user, after the retention job pruned the decision row 14 days on,
+  so a request `outbox:republish` replays later still finds it and stays `issued`. An unknown address
   is kept only inside the event: in the outbox until the retention job deletes it 14 days after it
   was published, in the stream for its 7-day `max_age`, and, for a request that exhausts its
   retries or fails the consumer's schema gate, in the DLQ, which keeps the full envelope (the

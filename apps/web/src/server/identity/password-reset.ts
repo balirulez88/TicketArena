@@ -3,7 +3,8 @@ import { type Logger, userPasswordResetRequestReceivedPayloadSchema } from "@tic
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
 import {
   type DatabaseClock,
-  nextAccountEventSeq,
+  nextAccountChangeSeq,
+  nextResetRequestSeq,
   normalizeEmail,
   PASSWORD_RESET_REQUEST_RECEIVED,
   postgresClock,
@@ -21,6 +22,10 @@ import { hashSessionToken, lockLiveSession, lockUser, revokeUserSessions } from 
 
 // 32 random bytes in base64url, as `newSessionToken` makes them.
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+
+// The intake's transaction may wait on the address lock (ADR 0033). The wait is normally short, but
+// it is not this transaction's own work, so its timeout does not rely on Prisma's 5 s default.
+const INTAKE_TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
 /**
  * Runs one step of the request's limits. A refusal stays `RateLimitedError`; any other failure means
@@ -60,6 +65,28 @@ async function invalidateResetTokens(
   await tx.passwordResetToken.updateMany({
     where: { userId, usedAt: null, invalidatedAt: null },
     data: { invalidatedAt: now },
+  });
+}
+
+/**
+ * Writes the user's new hash with its place in the account event sequence (ADR 0033): a reset
+ * request whose place comes before it issues no link. The last step of a reset or change, under the
+ * user lock and after the session rows (lock order: user row, session row, address lock), so the
+ * address lock a reset request of the address waits for is held only until the writer commits. The
+ * email is read under the user lock.
+ */
+async function stampPassword(
+  tx: TransactionClient,
+  userId: string,
+  passwordHash: string,
+): Promise<void> {
+  const { email } = await tx.user.findUniqueOrThrow({
+    where: { id: userId },
+    select: { email: true },
+  });
+  await tx.user.update({
+    where: { id: userId },
+    data: { passwordHash, passwordChangedSeq: await nextAccountChangeSeq(tx, email) },
   });
 }
 
@@ -183,12 +210,7 @@ export function createPasswordService({
       }
       await revokeUserSessions(tx, user.id, at, { keep: currentToken });
       await invalidateResetTokens(tx, user.id, at);
-      // Stamped with the hash, under the user lock: a reset request whose place in the sequence
-      // comes before this one issues no link (ADR 0033).
-      await tx.user.update({
-        where: { id: user.id },
-        data: { passwordHash, passwordChangedSeq: await nextAccountEventSeq(tx) },
-      });
+      await stampPassword(tx, user.id, passwordHash);
       // Checked last, inside the transaction, as a sign-in does: a change that commits did so
       // inside its reservation, and a late one rolls back every write above.
       if (now() >= deadline) {
@@ -205,37 +227,49 @@ export function createPasswordService({
       // as long as the outbox and the stream keep events.
       const id = randomUUID();
       const correlationId = randomUUID();
-      // Postgres's clock, not this instance's: the link expires 30 minutes after it, and the
-      // consumer and the redemption read the time from it too (ADR 0033).
-      const occurredAt = await databaseClock(db());
-      // The request's place among registrations and password writes: the background step issues a
-      // link only for an account created, and last given a password, before it. Taken before the
-      // insert, so a change stamped after it can never count as earlier.
-      const requestSeq = Number(await nextAccountEventSeq(db()));
-      // Checked against the contract before it is written: an event its consumer cannot parse would
-      // only be dead-lettered, so the producer refuses it here instead.
-      const payload = userPasswordResetRequestReceivedPayloadSchema.parse({
-        email: normalizeEmail(email),
-        locale,
-        requestSeq,
-      });
-      await db().identityOutboxEvent.create({
-        data: {
-          id,
-          aggregateType: "password_reset_request",
-          aggregateId: id,
-          eventType: PASSWORD_RESET_REQUEST_RECEIVED,
-          payload: {
+      const address = normalizeEmail(email);
+      // Checked against the contract before anything is written: an event its consumer cannot parse
+      // would only be dead-lettered, so the producer refuses it here instead. `requestSeq` is checked
+      // once it is taken.
+      userPasswordResetRequestReceivedPayloadSchema
+        .omit({ requestSeq: true })
+        .parse({ email: address, locale });
+      // One short transaction: the address lock, the request's place and the insert. The lock waits
+      // for every account writer of this address in flight, so every change with a smaller place has
+      // committed before the request takes its own (ADR 0033). It is taken for every address,
+      // known or not, and nothing reads the account. The wait is short: a writer takes the address
+      // lock as its last step and holds it only until it commits. The timeout is generous anyway, so a
+      // slow commit of a writer ahead of it does not fail the request.
+      await db().$transaction(async (tx) => {
+        // The request's place among registrations and password writes: the background step issues
+        // a link only for an account created, and last given a password, before it.
+        const requestSeq = Number(await nextResetRequestSeq(tx, address));
+        // Postgres's clock, not this instance's, read after the lock: the link expires 30 minutes
+        // after it, and the consumer and the redemption read the time from it too (ADR 0033).
+        const occurredAt = await databaseClock(tx);
+        const payload = userPasswordResetRequestReceivedPayloadSchema.parse({
+          email: address,
+          locale,
+          requestSeq,
+        });
+        await tx.identityOutboxEvent.create({
+          data: {
             id,
-            type: PASSWORD_RESET_REQUEST_RECEIVED,
-            version: 1,
-            occurredAt: occurredAt.toISOString(),
-            correlationId,
-            causationId: null,
-            payload,
+            aggregateType: "password_reset_request",
+            aggregateId: id,
+            eventType: PASSWORD_RESET_REQUEST_RECEIVED,
+            payload: {
+              id,
+              type: PASSWORD_RESET_REQUEST_RECEIVED,
+              version: 1,
+              occurredAt: occurredAt.toISOString(),
+              correlationId,
+              causationId: null,
+              payload,
+            },
           },
-        },
-      });
+        });
+      }, INTAKE_TRANSACTION_OPTIONS);
       logger.info({ correlationId }, "password reset request recorded");
     },
 
@@ -286,13 +320,8 @@ export function createPasswordService({
           throw new TokenInvalidError();
         }
         await invalidateResetTokens(tx, found.userId, at);
-        // Stamped with the hash, under the user lock: a reset request whose place in the sequence
-        // comes before this one issues no link (ADR 0033).
-        await tx.user.update({
-          where: { id: found.userId },
-          data: { passwordHash, passwordChangedSeq: await nextAccountEventSeq(tx) },
-        });
         await revokeUserSessions(tx, found.userId, at);
+        await stampPassword(tx, found.userId, passwordHash);
       });
       logger.info({ userId: found.userId }, "password reset");
       return found.userId;

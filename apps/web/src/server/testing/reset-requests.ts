@@ -4,9 +4,11 @@ import {
 } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import {
+  type DatabaseClock,
   issueRequestedResetLink,
   normalizeEmail,
   PASSWORD_RESET_REQUEST_RECEIVED,
+  postgresClock,
 } from "@ticketarena/identity";
 
 const receivedEnvelope = envelopeSchema(userPasswordResetRequestReceivedPayloadSchema);
@@ -30,10 +32,10 @@ export function resetRequestsFor(db: () => PrismaClient, email: string) {
 export async function deliverResetRequests(
   db: () => PrismaClient,
   email: string,
-  now: () => Date = () => new Date(),
+  clock: DatabaseClock = postgresClock,
 ): Promise<void> {
   for (const row of await resetRequestsFor(db, email)) {
     const request = receivedEnvelope.parse(row.payload);
-    await db().$transaction((tx) => issueRequestedResetLink(tx, request, now));
+    await db().$transaction((tx) => issueRequestedResetLink(tx, request, clock));
   }
 }

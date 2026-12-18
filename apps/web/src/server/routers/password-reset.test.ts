@@ -3,7 +3,9 @@ import {
   envelopeSchema,
   type Logger,
   userPasswordResetRequestedPayloadSchema,
+  userPasswordResetRequestReceivedPayloadSchema,
 } from "@ticketarena/contracts";
+import type { DatabaseClock } from "@ticketarena/identity";
 import { setupTestDatabase, setupTestUpstash } from "@ticketarena/test-infra";
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -25,13 +27,18 @@ import type { AppRouter } from "./_app";
 // test reads it as the Notification service would (seam 3, in the worker, records the mail itself);
 // the token is stored only as a hash. Real Postgres and Redis (Upstash REST) on a fresh key
 // namespace per test; only the app's clock (Date) is replaced where a test says so, and the reset
-// limits' sliding windows run on Redis's clock, which it does not move.
+// limits' sliding windows run on Redis's clock, which it does not move. Postgres's clock, which
+// orders reset requests and bounds links (ADR 0033), is pinned to the app's clock here, so a test
+// can move both; the identity service test covers Postgres's own clock against a skewed one.
 
 const SESSION_SECRET = "s".repeat(32);
 const PASSWORD = "correct horse battery staple";
 const NEW_PASSWORD = "a brand new passphrase";
 const MINUTE_MS = 60_000;
 const RESET_TTL_MS = 30 * MINUTE_MS;
+
+/** Postgres's clock, read from the app's (possibly faked) `Date`. */
+const appClock: DatabaseClock = async () => new Date();
 
 const database = setupTestDatabase();
 const upstash = setupTestUpstash();
@@ -74,7 +81,12 @@ afterAll(async () => {
 
 /** A server over this environment; each browser it opens may come from its own address. */
 function server(env: Env = deployed()) {
-  const services = createContextServices({ readEnv: () => env, logger, rateLimitPrefix });
+  const services = createContextServices({
+    readEnv: () => env,
+    logger,
+    rateLimitPrefix,
+    databaseClock: appClock,
+  });
   const createContext = createTRPCContextFactory(booking, services);
   return (address = "198.51.100.1") =>
     newCookieBrowser({ sessionSecret: SESSION_SECRET, createContext, logger, address });
@@ -85,6 +97,7 @@ type Browser = Awaited<ReturnType<ReturnType<typeof server>>>;
 const uniqueEmail = () => `buyer-${randomUUID()}@example.com`;
 
 const resetEnvelope = envelopeSchema(userPasswordResetRequestedPayloadSchema);
+const resetRequestEnvelope = envelopeSchema(userPasswordResetRequestReceivedPayloadSchema);
 
 /** The user's `user.password_reset_requested` rows, oldest first, as their envelopes. */
 async function resetsOf(userId: string) {
@@ -112,7 +125,7 @@ async function requestedReset(
     email,
     ...(locale === undefined ? {} : { locale }),
   });
-  await deliverResetRequests(db, email);
+  await deliverResetRequests(db, email, appClock);
 }
 
 async function sha256(text: string): Promise<string> {
@@ -281,12 +294,54 @@ describe("account.requestPasswordReset", () => {
     const email = `${"İ".repeat(100)}${randomUUID()}`;
 
     await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
-    await deliverResetRequests(db, email);
+    await deliverResetRequests(db, email, appClock);
 
     const rows = await resetRequestsFor(db, email);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.payload).toMatchObject({ payload: { email: email.toLowerCase() } });
   });
+
+  // Postgres `jsonb` stores no NUL and no lone UTF-16 surrogate. Such an address can match no
+  // account, so it is recorded as the one address no account has (empty) and answered exactly like
+  // an unknown one, instead of failing the write.
+  test.each([
+    ["a NUL character", `nul\u0000${randomUUID()}@example.com`],
+    ["a lone high surrogate", `high\uD800${randomUUID()}@example.com`],
+    ["a lone low surrogate", `low\uDC00${randomUUID()}@example.com`],
+  ])(
+    "an address with %s answers like an unknown one, records one request without the address, and the background step issues nothing",
+    async (_, email) => {
+      const newBrowser = server();
+      const unknown = uniqueEmail();
+      const recordedEmpty = async () => (await resetRequestsFor(db, "")).map((row) => row.id);
+      const before = await recordedEmpty();
+      const tokensBefore = await db().passwordResetToken.count();
+      const mailsBefore = await db().identityOutboxEvent.count({
+        where: { eventType: "user.password_reset_requested" },
+      });
+
+      const answers = await Promise.all(
+        [email, unknown].map(async (address) =>
+          (await newBrowser()).client.account.requestPasswordReset.mutate({ email: address }),
+        ),
+      );
+      await deliverResetRequests(db, "", appClock);
+
+      expect(answers).toEqual([undefined, undefined]);
+      const added = (await recordedEmpty()).filter((id) => !before.includes(id));
+      expect(added).toHaveLength(1);
+      expect(await resetRequestsFor(db, unknown)).toHaveLength(1);
+      expect(await db().passwordResetToken.count()).toBe(tokensBefore);
+      expect(
+        await db().identityOutboxEvent.count({
+          where: { eventType: "user.password_reset_requested" },
+        }),
+      ).toBe(mailsBefore);
+      expect(
+        await db().passwordResetRequestOutcome.findUnique({ where: { requestId: added[0] ?? "" } }),
+      ).toMatchObject({ outcome: "no_account" });
+    },
+  );
 
   test("once the background step ran, a known email has exactly one user.password_reset_requested, storing only the token's hash, valid 30 minutes; an unknown one has none", async () => {
     const newBrowser = server();
@@ -321,8 +376,10 @@ describe("account.requestPasswordReset", () => {
     expect(stored).toMatchObject([
       { tokenHash: await sha256(token), usedAt: null, invalidatedAt: null },
     ]);
-    const [{ createdAt, expiresAt }] = stored as [(typeof stored)[number]];
-    expect(expiresAt.getTime() - createdAt.getTime()).toBe(RESET_TTL_MS);
+    // Valid 30 minutes from the request, however long the background step took to issue it.
+    const [{ expiresAt }] = stored as [(typeof stored)[number]];
+    const requestedAt = new Date(resetRequestEnvelope.parse(request?.payload).occurredAt);
+    expect(expiresAt.getTime() - requestedAt.getTime()).toBe(RESET_TTL_MS);
     expect(JSON.stringify(stored)).not.toContain(token);
     expect(await db().passwordResetToken.count()).toBe(tokensBefore + 1);
   });
@@ -785,6 +842,54 @@ describe("two reset tokens A and B of one user", () => {
     expectTokenInvalid(await outcomes.b());
     expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} a`)).toBe(true);
     expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} b`)).toBe(false);
+  });
+});
+
+describe("a reset request made before a password reset or change and processed after it", () => {
+  // The background step decides a request as of when it was made: the reset or change ended every
+  // link of the user, so a request older than it must not hand out a new one.
+  const start = new Date("2027-03-04T10:00:00.000Z").getTime();
+
+  test("after a reset with an earlier link, the pending request issues no link", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    const newBrowser = server();
+    const { email, userId } = await registered(newBrowser);
+    await requestedReset(newBrowser, email);
+    const token = await latestResetToken(userId);
+    vi.setSystemTime(start + MINUTE_MS);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+
+    vi.setSystemTime(start + 2 * MINUTE_MS);
+    await (await newBrowser()).client.account.resetPassword.mutate({
+      token,
+      password: NEW_PASSWORD,
+    });
+    vi.setSystemTime(start + 3 * MINUTE_MS);
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(1);
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
+  });
+
+  test("after a password change, the pending request issues no link; a request made after it does", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+
+    vi.setSystemTime(start + MINUTE_MS);
+    await browser.client.account.changePassword.mutate({
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+    vi.setSystemTime(start + 2 * MINUTE_MS);
+    await deliverResetRequests(db, email, appClock);
+    expect(await resetsOf(userId)).toHaveLength(0);
+
+    await requestedReset(newBrowser, email);
+    expect(await resetsOf(userId)).toHaveLength(1);
   });
 });
 

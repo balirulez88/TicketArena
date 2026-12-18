@@ -173,7 +173,8 @@ NATS figures as unavailable.
   consumers still deduplicate). `outbox-republish.test.ts` (including a lost stream), `outbox-republish-main.test.ts`.
 - **Retention** (`outbox-retention.ts`): `pruneRetention({ prisma, now })` deletes, in every service schema and
   in batches of 1,000, the outbox rows `PUBLISHED` more than `RETENTION_MS` (14 days) ago and the
-  `processed_messages` rows older than that. It never deletes a `PENDING` or `FAILED` row, a row with
+  `processed_messages` rows older than that, and Identity's `password_reset_request_outcomes` decided more than
+  14 days ago. It never deletes a `PENDING` or `FAILED` row, a row with
   `outbox_event_history` (so the history's CASCADE never fires), or a booking `unknown_order`
   `payment.refund_requested` whose orphan refund obligation does not exist yet (the reconciler's cutover catch-up
   still reads it). The DELETE re-checks `status` and `publishedAt` on the row it locks, so a row a concurrent
@@ -286,10 +287,16 @@ one starts its own chain (a fresh `correlationId`, `causationId: null`, no `hold
 is published on `ta.user.verification_requested`.
 
 `user.password_reset_request_received` payload (`userPasswordResetRequestReceivedPayloadSchema`):
-`email` (the address as typed, trimmed and lower-cased, checked for its length only: at most 254
+`email` (the address as typed, trimmed and lower-cased, checked for its length and for being
+storable in `jsonb` only: at most 254
 characters after normalizing, so a malformed one within that bound is recorded like any other; a
 longer one is refused with `BAD_REQUEST` before anything is recorded, and `requestReset` checks the
-payload against the schema before writing it) and `locale`. The web app writes it for every reset request its limits let through, before
+payload against the schema before writing it; one holding what `jsonb` cannot store, a NUL or a
+lone UTF-16 surrogate, is recorded empty, the address no account has, and the schema refuses such
+text; every such address thus shares the one per-email reset request limit bucket of the empty
+address, which throttles only addresses no account can have and so reveals nothing about which
+accounts exist) and `locale`. Its `occurredAt` is the request time the consumer decides the
+request as of, read from Postgres's clock, not the web instance's (ADR 0033). The web app writes it for every reset request its limits let through, before
 and without any account lookup, so the request's answer and timing are the same for every address.
 Its aggregate is `password_reset_request` / its own id; it starts its own chain (a fresh
 `correlationId`, `causationId: null`). Published on `ta.user.password_reset_request_received` (the
@@ -297,7 +304,7 @@ stream's `ta.user.>`).
 
 `user.password_reset_requested` payload (`userPasswordResetRequestedPayloadSchema`): `userId`,
 `email` and `link`, the site-relative reset link `/<locale>/reset-password?token=<token>` (useless
-once used, invalidated by another reset or a password change, or 30 minutes old). Aggregate `user` /
+once used, invalidated by another reset or a password change, or 30 minutes after the request). Aggregate `user` /
 `userId`; it carries the request's `correlationId` and the request's id as `causationId`; published
 on `ta.user.password_reset_requested`.
 
@@ -306,16 +313,21 @@ on `ta.user.password_reset_requested`.
 `identity-password-reset-request` (`service: "identity"`,
 `apps/worker/src/identity/password-reset-request-handler.ts`) consumes
 `user.password_reset_request_received`: in the runner's transaction, with its identity
-`processed_messages` row, it runs `issueRequestedResetLink` from `packages/identity`. For an address
-with an account it locks the user row and inserts the reset token and `user.password_reset_requested`;
-for any other address it writes nothing. The token's row takes the request's event id, so a request
-delivered again under another message id (past the broker's duplicate window) finds its token and
-adds nothing: at most one token and one mail per request that found an account when it was
-delivered (an address registered before a redelivery under another message id gets a link then). A
+`processed_messages` row, it runs `issueRequestedResetLink` from `packages/identity`, which decides
+the request as of its `occurredAt`. Under the user row lock it inserts the reset token (expiring
+`occurredAt` + 30 minutes) and `user.password_reset_requested` only when the account existed at
+the request (`createdAt <= occurredAt`), its password has not changed since (`passwordChangedAt`
+null or `<= occurredAt`) and the 30 minutes are not over, every one of these times read from
+Postgres's clock (ADR 0033); otherwise it
+records the link-less outcome (`no_account`, `password_changed`, `expired`) in
+`identity.password_reset_request_outcomes`. The token's row and the outcome's row both take the
+request's event id and every delivery reads them first, so the outcome is final per request: a
+request delivered again under another message id (past the broker's duplicate window) adds
+nothing and is never reconsidered, whatever changed meanwhile. A
 failure rolls the transaction back and the message is retried and dead-lettered by ADR 0011's rules;
 the request was answered long before. A dead-lettered request keeps its full envelope, the address
 included, for the DLQ's 30-day `max_age`.
-It logs the user id, or that no account matched, never the address, the token or the link.
+It logs the user id or the link-less outcome, never the address, the token or the link.
 
 ## Notification
 

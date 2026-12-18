@@ -588,6 +588,10 @@ model User {
   /// Null until the user confirms the address.
   emailVerifiedAt         DateTime?                @db.Timestamptz(3)
   createdAt               DateTime                 @db.Timestamptz(3)
+  /// When the password was last set by a reset or a password change, in the same transaction as the
+  /// new hash; null while it is still the one chosen at registration. A reset request made before
+  /// this time issues no link (ADR 0033).
+  passwordChangedAt       DateTime?                @db.Timestamptz(3)
   sessions                UserSession[]
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
@@ -654,6 +658,25 @@ model PasswordResetToken {
 
   @@index([userId])
   @@map("password_reset_tokens")
+  @@schema("identity")
+}
+
+/// The final link-less outcome of a password reset request, keyed by the id of its
+/// `user.password_reset_request_received` event: `no_account` (no account had the address when the
+/// request was made), `password_changed` (the password was reset or changed after the request) or
+/// `expired` (processed 30 minutes or more after the request). A request that issued a link has its
+/// `password_reset_tokens` row instead. Any later delivery of the request, under any message id,
+/// finds its outcome here and decides nothing again. Deleted 14 days after `decidedAt` by the
+/// retention job, long past the request's 30-minute window, after which every delivery is `expired`
+/// anyway.
+model PasswordResetRequestOutcome {
+  requestId String   @id @db.Uuid
+  /// `no_account`, `password_changed` or `expired` (CHECK in the migration).
+  outcome   String
+  decidedAt DateTime @db.Timestamptz(3)
+
+  @@index([decidedAt])
+  @@map("password_reset_request_outcomes")
   @@schema("identity")
 }
 

@@ -33,7 +33,10 @@ export const SWEEP_INTERVAL_MS = 15_000;
 /** How often the reconciler looks for stale refund obligations (spec: Refund obligations and reconciliation). */
 export const RECONCILE_INTERVAL_MS = 5 * 60_000;
 
-/** How often the retention job deletes outbox rows and processed_messages past 14 days (ADR 0011). */
+/**
+ * How often the retention job deletes outbox rows, processed_messages and Identity's reset request
+ * outcomes past 14 days (ADR 0011, ADR 0033).
+ */
 export const RETENTION_INTERVAL_MS = 60 * 60_000;
 
 /** How often the admission ticker admits from each queue (spec: Waiting room). */
@@ -328,7 +331,10 @@ function startRetention(options: WorkerOptions, jobs: WorkerComponent[]): void {
   const loop = createPeriodicLoop({
     task: async () => {
       const pruned = await pruneRetention({ prisma: options.prisma, now: retention.now() });
-      if (Object.values(pruned).some((rows) => rows.outbox + rows.processed > 0)) {
+      if (
+        Object.values(pruned).some((rows) => rows.outbox + rows.processed > 0) ||
+        pruned.identity.resetRequestOutcomes > 0
+      ) {
         logger.info({ pruned }, "retention job deleted rows past the retention");
       }
     },

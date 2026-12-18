@@ -73,10 +73,11 @@ async function recordPasswordReset(): Promise<RecordedConfirmation> {
   await createPasswordService({
     db,
     now: () => now,
+    databaseClock: async () => now,
     logger: silentLogger,
     limits: noAccountLimits,
   }).requestReset(email, "en");
-  await deliverResetRequests(db, email, () => now);
+  await deliverResetRequests(db, email, async () => now);
   const event = await db().identityOutboxEvent.findFirstOrThrow({ where: { aggregateId: userId } });
   await db().notification.create({
     data: {

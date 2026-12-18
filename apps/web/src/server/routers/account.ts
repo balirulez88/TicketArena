@@ -1,3 +1,4 @@
+import { isJsonbStorableText } from "@ticketarena/contracts";
 import { normalizeEmail } from "@ticketarena/identity";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -54,13 +55,21 @@ const newPassword = z.string().min(PASSWORD_MIN_LENGTH).max(PASSWORD_MAX_LENGTH)
 // an unknown one, so the request tells nothing about which addresses have an account. The bound
 // holds again after normalizing, which can lengthen it ("İ" lower-cases to two code units): the
 // recorded event must fit its contract, or its consumer would dead-letter it. An address over the
-// bound fits no account either, so refusing it tells nothing.
+// bound fits no account either, so refusing it tells nothing. An address Postgres `jsonb` cannot
+// store (a NUL character, a lone UTF-16 surrogate) matches no account either; it is recorded as the
+// empty address, which no account has, so it answers and is handled exactly like an unknown one
+// instead of failing the write. Every such address therefore shares the one per-email limit bucket
+// of "": that only throttles addresses no account can have, so it reveals nothing about which
+// accounts exist.
 const requestResetInput = z.object({
   email: z
     .string()
     .min(1)
     .max(EMAIL_MAX_LENGTH)
-    .transform(normalizeEmail)
+    .transform((email) => {
+      const normalized = normalizeEmail(email);
+      return isJsonbStorableText(normalized) ? normalized : "";
+    })
     .pipe(z.string().max(EMAIL_MAX_LENGTH)),
   locale: linkLocale,
 });
@@ -86,7 +95,12 @@ const accountOutput = z.object({
 });
 
 function accountServiceFor(ctx: TRPCContext): AccountService {
-  return createAccountService({ db: ctx.db, now: ctx.now, logger: ctx.logger });
+  return createAccountService({
+    db: ctx.db,
+    now: ctx.now,
+    logger: ctx.logger,
+    databaseClock: ctx.databaseClock,
+  });
 }
 
 function emailConfirmationFor(ctx: TRPCContext): EmailConfirmationService {
@@ -104,6 +118,7 @@ function passwordServiceFor(ctx: TRPCContext): PasswordService {
     now: ctx.now,
     logger: ctx.logger,
     limits: ctx.accountLimits,
+    databaseClock: ctx.databaseClock,
   });
 }
 

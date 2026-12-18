@@ -183,7 +183,7 @@ export function createServiceConsumers(
       service: "identity",
       consumer: "identity-password-reset-request",
       ...subscribedTo("ta.user.password_reset_request_received"),
-      handler: createPasswordResetRequestHandler({ clock: deps.clock, ...loggerOption }),
+      handler: createPasswordResetRequestHandler(loggerOption),
     },
   ];
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { silentLogger } from "@ticketarena/contracts";
-import { PASSWORD_RESET_TTL_MS } from "@ticketarena/identity";
+import { PASSWORD_RESET_TTL_MS, postgresClock } from "@ticketarena/identity";
 import { setupTestDatabase, setupTestUpstash } from "@ticketarena/test-infra";
 import { afterAll, describe, expect, test } from "vitest";
 import { refusedUrl } from "../testing/fake-upstash";
@@ -15,7 +15,7 @@ import {
   SIGN_IN_FAILURES_PER_EMAIL,
   SIGN_IN_RESERVATION_MS,
 } from "./account-limits";
-import { InvalidCredentialsError } from "./accounts";
+import { createAccountService, InvalidCredentialsError } from "./accounts";
 import { TokenInvalidError } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
 import { createPasswordService, PasswordChangeLapsedError } from "./password-reset";
@@ -25,7 +25,8 @@ import { createSession, hashSessionToken } from "./user-sessions";
 // password is hashed only once a usable token was found, and only for a request its limit let
 // through. A password change likewise runs no argon2 for a request its limit refuses. Observed
 // through the service's hasher seam, which here records every call and hands it to the real
-// argon2id functions. Real Postgres and Redis (Upstash REST); the clock is the injected `now`.
+// argon2id functions. Real Postgres and Redis (Upstash REST); the clock is the injected `now`, and
+// Postgres's clock is pinned to it, except where a test orders requests on Postgres's own clock.
 
 const database = setupTestDatabase();
 const upstash = setupTestUpstash();
@@ -50,13 +51,14 @@ function limitsFor(address: string, url = upstash.url): AccountLimits {
   })(new Headers({ "x-vercel-forwarded-for": address }));
 }
 
-/** A service whose clock reads `at`, and the argon2 calls it has made so far. */
+/** A service whose clocks (its own and Postgres's) read `at`, and the argon2 calls so far. */
 function service(at: Date = ISSUED_AT, limits: AccountLimits = limitsFor("198.51.100.1")) {
   const hashed: string[] = [];
   const verified: string[] = [];
   const passwords = createPasswordService({
     db,
     now: () => at,
+    databaseClock: async () => at,
     logger: silentLogger,
     limits,
     hasher: {
@@ -84,7 +86,7 @@ async function userWithResetLink(): Promise<string> {
     data: { id: userId, email, passwordHash: "unused", createdAt: ISSUED_AT },
   });
   await service().passwords.requestReset(email, "en");
-  await deliverResetRequests(db, email, () => ISSUED_AT);
+  await deliverResetRequests(db, email, async () => ISSUED_AT);
   const event = await db().identityOutboxEvent.findFirstOrThrow({ where: { aggregateId: userId } });
   const link = (event.payload as { payload: { link: string } }).payload.link;
   return new URL(link, "http://x").searchParams.get("token") ?? "";
@@ -248,6 +250,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
     return createPasswordService({
       db,
       now: () => at,
+      databaseClock: async () => at,
       logger: silentLogger,
       limits: limitsFor(address),
       hasher: {
@@ -272,7 +275,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
     const other = await db().$transaction((tx) => createSession(tx, userId, ISSUED_AT));
     const { email } = await db().user.findUniqueOrThrow({ where: { id: userId } });
     await service().passwords.requestReset(email, "en");
-    await deliverResetRequests(db, email, () => ISSUED_AT);
+    await deliverResetRequests(db, email, async () => ISSUED_AT);
     return { userId, token, otherToken: other.token };
   }
 
@@ -361,5 +364,83 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
     expect(await db().passwordResetToken.findMany({ where: { userId } })).toMatchObject([
       { usedAt: null, invalidatedAt: new Date(RESERVATION_END.getTime() - 1) },
     ]);
+  });
+});
+
+describe("a reset request is ordered against a password change on Postgres's clock, not the web instance's", () => {
+  // Each web instance's clock is hours off from Postgres's; Postgres's clock is the real one.
+  const SKEW_MS = 3 * 60 * 60 * 1000;
+
+  /** A service on the real Postgres clock whose own clock is `skewMs` off the real time. */
+  function skewedService(skewMs: number, address: string) {
+    return createPasswordService({
+      db,
+      now: () => new Date(Date.now() + skewMs),
+      logger: silentLogger,
+      limits: limitsFor(address),
+    });
+  }
+
+  /** A user registered a minute ago by Postgres's clock, signed in on a clock `skewMs` off. */
+  async function signedInSkewed(skewMs: number) {
+    const userId = randomUUID();
+    const email = `buyer-${userId}@example.com`;
+    const createdAt = new Date((await postgresClock(db())).getTime() - 60_000);
+    await db().user.create({
+      data: { id: userId, email, passwordHash: await hashPassword(PASSWORD), createdAt },
+    });
+    const { token } = await db().$transaction((tx) =>
+      createSession(tx, userId, new Date(Date.now() + skewMs)),
+    );
+    return { userId, email, token };
+  }
+
+  test("a request made before a change, on a clock hours ahead, issues no link", async () => {
+    const { userId, email, token } = await signedInSkewed(-SKEW_MS);
+    await skewedService(SKEW_MS, "203.0.113.90").requestReset(email, "en");
+    await skewedService(-SKEW_MS, "203.0.113.91").change(userId, token, {
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+
+    await deliverResetRequests(db, email);
+
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
+  });
+
+  test("a request made after a change, on a clock hours behind, issues a link", async () => {
+    const { userId, email, token } = await signedInSkewed(SKEW_MS);
+    await skewedService(SKEW_MS, "203.0.113.92").change(userId, token, {
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+    await skewedService(-SKEW_MS, "203.0.113.93").requestReset(email, "en");
+
+    await deliverResetRequests(db, email);
+
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
+  });
+});
+
+describe("a reset request is ordered against a registration on Postgres's clock, not the web instance's", () => {
+  const SKEW_MS = 3 * 60 * 60 * 1000;
+
+  test("a request made after a registration on a clock hours ahead, on a clock hours behind, issues a link", async () => {
+    const email = `buyer-${randomUUID()}@example.com`;
+    const { userId } = await createAccountService({
+      db,
+      now: () => new Date(Date.now() + SKEW_MS),
+      logger: silentLogger,
+    }).register({ email, password: PASSWORD, locale: "en" }, undefined);
+    await createPasswordService({
+      db,
+      now: () => new Date(Date.now() - SKEW_MS),
+      logger: silentLogger,
+      limits: limitsFor("203.0.113.94"),
+    }).requestReset(email, "en");
+
+    await deliverResetRequests(db, email);
+
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
   });
 });

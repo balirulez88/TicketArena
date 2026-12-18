@@ -9,7 +9,8 @@
   },
   "dependencies": {
     "@ticketarena/contracts": "workspace:*",
-    "@ticketarena/db": "workspace:*"
+    "@ticketarena/db": "workspace:*",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "26.6.5",

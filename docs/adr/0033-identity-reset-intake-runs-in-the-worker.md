@@ -45,3 +45,34 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
   dead-lettered only after exhausting its retries.
 - The worker now holds Identity code; a change to the `identity` schema must keep both apps'
   readers in step (`packages/identity`).
+- **Request-time ordering.** Because the link is issued later, the consumer decides a request as
+  of its event's `occurredAt` (the request's time at intake), not as of processing: a link only for an
+  account that existed then (`users.createdAt <= occurredAt`) and whose password has not changed
+  since (`users.passwordChangedAt`, set by every reset and change in the transaction that writes
+  the hash, null since registration), and only while the request's 30 minutes last; the link
+  expires `occurredAt` + 30 minutes. A late delivery therefore never issues a link that a later
+  reset, change or registration would have ruled out.
+- **The ordering rests on Postgres's clock.** Every time it compares comes from one clock, the
+  database server's `clock_timestamp()` (`postgresClock` in `packages/identity`), never an app
+  instance's: the request's `occurredAt` (read just before the intake insert),
+  `users.createdAt` (read in the registration's transaction), `users.passwordChangedAt` (read after
+  the user lock in the reset's and the change's transactions), the consumer's processing time for
+  the 30 minutes (read after the user lock), and the redemption's check of the link's `expiresAt`.
+  Clock skew between web and worker instances, even of hours, therefore cannot reorder a request
+  against a registration, a reset or a change, nor lengthen or shorten a link. Only this event's
+  `occurredAt` is read so; every other event keeps its producer's clock. Sessions, `usedAt` and
+  `invalidatedAt` keep the app clock: nothing orders a request against them.
+- **Deploy window.** A reset or change committed by the code before this one left
+  `passwordChangedAt` null, so a request made before such a reset or change, and processed after
+  the deploy, is not refused as `password_changed`; it still needs its 30 minutes to be running,
+  so the exposure ends 30 minutes after the deploy.
+- **One final outcome per request.** A request's decision is keyed by its event id: an issued
+  link by its `password_reset_tokens` row, a link-less one (`no_account`, `password_changed`,
+  `expired`) by a row in `identity.password_reset_request_outcomes`, written in the same
+  transaction. Every delivery reads them first, so a redelivery under another message id never
+  reconsiders the request.
+- The outcomes table keeps no address. The retention job deletes its rows 14 days after
+  `decidedAt`, as it ages the outbox: past the request's 30 minutes any delivery would be decided
+  `expired` anyway.
+- An address Postgres `jsonb` cannot store (a NUL or a lone UTF-16 surrogate) is recorded as the
+  empty address, so it answers and is handled like an unknown one.

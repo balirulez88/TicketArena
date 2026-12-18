@@ -162,21 +162,37 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   background step cannot change an answer already given. The identity relay publishes the event,
   and the worker's identity consumer `identity-password-reset-request` (identity
   `processed_messages`, ADR 0007 and ADR 0009; retries, DLQ and recovery as every consumer's) runs
-  `issueRequestedResetLink` in its transaction: it looks the address up; for an account it takes
-  the user row lock, inserts a reset token (random 256-bit, only its SHA-256 in
-  `identity.password_reset_tokens`, single-use, valid 30 minutes from when the step ran) and writes
-  `user.password_reset_requested` (`userId`, `email`, site-relative link
-  `/<locale>/reset-password?token=<token>`, caused by the request) to the identity outbox; for any
-  other address it writes nothing. The token's row takes the request's id, so a request delivered
-  again under another message id finds its link issued and adds nothing: at most one token and one
-  mail per request (per request that found an account when it was delivered). An unknown address
+  `issueRequestedResetLink` in its transaction. **It decides the request as of when it was made**
+  (the event's `occurredAt`, its time at intake), not when it runs: it looks the address up
+  and, under the user row lock, issues a link only if the account existed then
+  (`users.createdAt <= occurredAt`), its password has not changed since
+  (`users.passwordChangedAt`, stamped by every reset and change in the transaction that writes the
+  hash, null since registration, must be null or `<= occurredAt`) and the request's 30 minutes are
+  not over at the time read after the lock. **Every time compared here is Postgres's**
+  (`postgresClock`, `clock_timestamp()`; ADR 0033): `occurredAt`, `createdAt`,
+  `passwordChangedAt`, the consumer's time and the redemption's expiry check, so clock skew
+  between app instances, even of hours, cannot reorder a request against a registration, a reset
+  or a change; the services take it as `databaseClock`, injectable only so a test can pin it. The
+  link is then a reset token (random 256-bit,
+  only its SHA-256 in `identity.password_reset_tokens`, single-use, `expiresAt` = `occurredAt` + 30
+  minutes, however late it was issued) and `user.password_reset_requested` (`userId`, `email`,
+  site-relative link `/<locale>/reset-password?token=<token>`, caused by the request) in the
+  identity outbox. Otherwise it records the link-less outcome (`no_account`, `password_changed`,
+  `expired`) in `identity.password_reset_request_outcomes`. **The outcome is final per request:**
+  the token's row and the outcome's row both take the request's event id, and every delivery reads
+  them first, so a request delivered again under another message id never reconsiders it: at most
+  one token and one mail per request, none once decided against, and never a link that a later
+  reset or change, or a later registration of the address, would have ruled out. An unknown address
   is kept only inside the event: in the outbox until the retention job deletes it 14 days after it
   was published, in the stream for its 7-day `max_age`, and, for a request that exhausts its
   retries or fails the consumer's schema gate, in the DLQ, which keeps the full envelope (the
   address included) for its 30-day `max_age`. The request's address is bounded to 254 characters
   after normalizing (lower-casing can lengthen it): a longer one is `BAD_REQUEST` naming `email`
   and records nothing, and `requestReset` checks the event against its contract before writing
-  it, so no recorded request is dead-lettered as `schema_invalid`. Earlier links stay usable until one is redeemed. The mail now arrives after two relay
+  it, so no recorded request is dead-lettered as `schema_invalid`. An address Postgres `jsonb`
+  cannot store (a NUL character or a lone UTF-16 surrogate, `isJsonbStorableText`) is recorded as
+  the empty address, which no account has, so it answers and is handled exactly like an unknown
+  one instead of failing the write. Earlier links stay usable until one is redeemed. The mail now arrives after two relay
   hops instead of one (a few hundred milliseconds more at the 250 ms poll).
   `account.resetPassword({ token, password })` (no sign-in; the new password 12 to 128
   characters) first takes the redemption limit (`ctx.accountLimits.beforePasswordReset`: 10 per
@@ -186,7 +202,7 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   a lock and answers `TOKEN_INVALID` when there is none, so a made-up, used or expired token costs
   no argon2 hash; only then is the password hashed, outside the transaction. The transaction locks
   the token's user row and redeems it with one conditional update (unused, not invalidated,
-  unexpired, read by the app clock after the lock); the same transaction invalidates every other
+  unexpired, on Postgres's clock read after the lock); the same transaction invalidates every other
   unused reset token of the user, sets the password and revokes every session of the user. The
   response clears the browser's `ta_auth` only when the browser was signed in to that user; a
   browser signed in to another account keeps its cookie. An unknown, malformed, expired, used or

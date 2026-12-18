@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { type Logger, userPasswordResetRequestReceivedPayloadSchema } from "@ticketarena/contracts";
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
-import { normalizeEmail, PASSWORD_RESET_REQUEST_RECEIVED } from "@ticketarena/identity";
+import {
+  type DatabaseClock,
+  normalizeEmail,
+  PASSWORD_RESET_REQUEST_RECEIVED,
+  postgresClock,
+} from "@ticketarena/identity";
 import type { Locale } from "../../i18n/routing";
 import {
   type AccountLimits,
@@ -110,6 +115,11 @@ export interface PasswordServiceConfig {
   readonly limits: AccountLimits;
   /** The argon2id functions; injectable so a test can observe when (and whether) they run. */
   readonly hasher?: PasswordHasher;
+  /**
+   * The clock of a request's time and of `passwordChangedAt`: Postgres's unless a test pins it.
+   * Not `now`, so a web instance's clock skew cannot reorder a request against a change (ADR 0033).
+   */
+  readonly databaseClock?: DatabaseClock | undefined;
 }
 
 export function createPasswordService({
@@ -118,6 +128,7 @@ export function createPasswordService({
   logger,
   limits,
   hasher = ARGON2ID,
+  databaseClock = postgresClock,
 }: PasswordServiceConfig): PasswordService {
   /** Settles an attempt best effort, as a sign-in does: an unsettled one lapses on its own. */
   async function settle(step: () => Promise<void>): Promise<void> {
@@ -170,7 +181,12 @@ export function createPasswordService({
       }
       await revokeUserSessions(tx, user.id, at, { keep: currentToken });
       await invalidateResetTokens(tx, user.id, at);
-      await tx.user.update({ where: { id: user.id }, data: { passwordHash } });
+      // Stamped with the hash, on the clock a request's time is read from: a reset request made
+      // before this time issues no link.
+      await tx.user.update({
+        where: { id: user.id },
+        data: { passwordHash, passwordChangedAt: await databaseClock(tx) },
+      });
       // Checked last, inside the transaction, as a sign-in does: a change that commits did so
       // inside its reservation, and a late one rolls back every write above.
       if (now() >= deadline) {
@@ -187,6 +203,10 @@ export function createPasswordService({
       // as long as the outbox and the stream keep events.
       const id = randomUUID();
       const correlationId = randomUUID();
+      // Postgres's clock, not this instance's: the background step orders the request against
+      // `createdAt` and `passwordChangedAt`, which are read from it too (ADR 0033). Read before the
+      // insert, so the event never exists before its time.
+      const occurredAt = await databaseClock(db());
       // Checked against the contract before it is written: an event its consumer cannot parse would
       // only be dead-lettered, so the producer refuses it here instead.
       const payload = userPasswordResetRequestReceivedPayloadSchema.parse({
@@ -203,7 +223,7 @@ export function createPasswordService({
             id,
             type: PASSWORD_RESET_REQUEST_RECEIVED,
             version: 1,
-            occurredAt: now().toISOString(),
+            occurredAt: occurredAt.toISOString(),
             correlationId,
             causationId: null,
             payload,
@@ -223,9 +243,15 @@ export function createPasswordService({
       const tokenHash = await hashSessionToken(token);
       // A cheap read without a lock before any argon2 work: a made-up, used or expired token must
       // not cost the server a hash. It only filters; the conditional UPDATE under the user lock
-      // below is still the decision.
+      // below is still the decision. A link's expiry is its request's time plus 30 minutes, both on
+      // Postgres's clock, so it is checked on that clock too.
       const found = await db().passwordResetToken.findFirst({
-        where: { tokenHash, usedAt: null, invalidatedAt: null, expiresAt: { gt: now() } },
+        where: {
+          tokenHash,
+          usedAt: null,
+          invalidatedAt: null,
+          expiresAt: { gt: await databaseClock(db()) },
+        },
         select: { userId: true },
       });
       if (found === null) {
@@ -237,6 +263,7 @@ export function createPasswordService({
         await lockUser(tx, found.userId);
         // Read after the lock: the wait for it may outlast the link, which must then be refused.
         const at = now();
+        const databaseAt = await databaseClock(tx);
         // One conditional UPDATE is the whole decision. A concurrent redemption of this token, or
         // of another link of the user, waited for the user lock and invalidated or used this one
         // before committing, so it no longer matches: exactly one redemption per user wins.
@@ -245,7 +272,7 @@ export function createPasswordService({
             tokenHash,
             usedAt: null,
             invalidatedAt: null,
-            expiresAt: { gt: at },
+            expiresAt: { gt: databaseAt },
           },
           data: { usedAt: at },
         });
@@ -253,7 +280,12 @@ export function createPasswordService({
           throw new TokenInvalidError();
         }
         await invalidateResetTokens(tx, found.userId, at);
-        await tx.user.update({ where: { id: found.userId }, data: { passwordHash } });
+        // Stamped with the hash, on the clock a request's time is read from: a reset request made
+        // before this time issues no link.
+        await tx.user.update({
+          where: { id: found.userId },
+          data: { passwordHash, passwordChangedAt: databaseAt },
+        });
         await revokeUserSessions(tx, found.userId, at);
       });
       logger.info({ userId: found.userId }, "password reset");

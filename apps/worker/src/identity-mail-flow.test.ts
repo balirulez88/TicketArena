@@ -228,4 +228,77 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
       await worker.stop();
     }
   });
+
+  it("sends no reset email for a request made before the password was changed", async () => {
+    const provider = createMockNotificationProvider();
+    const worker = await startWorker({
+      bus,
+      prisma,
+      port: 0,
+      relay: { intervalMs: 20 },
+      consumers: createServiceConsumers({
+        prisma,
+        clock: { now: () => new Date(), sleep: async () => undefined },
+        random: { next: () => 0 },
+        newId: randomUUID,
+        notificationProvider: provider,
+      }),
+    });
+    try {
+      const userId = randomUUID();
+      const email = `user-${userId}@example.com`;
+      const requestedAt = new Date();
+      // The password was reset or changed a second after the request, before the worker saw it.
+      await prisma.user.create({
+        data: {
+          id: userId,
+          email,
+          passwordHash: "h",
+          createdAt: new Date(requestedAt.getTime() - 60_000),
+          passwordChangedAt: new Date(requestedAt.getTime() + 1_000),
+        },
+      });
+      const request = {
+        id: randomUUID(),
+        type: "user.password_reset_request_received",
+        version: 1,
+        occurredAt: requestedAt.toISOString(),
+        correlationId: randomUUID(),
+        causationId: null,
+        payload: { email, locale: "en" },
+      };
+      await prisma.identityOutboxEvent.create({
+        data: {
+          id: request.id,
+          aggregateType: "password_reset_request",
+          aggregateId: request.id,
+          eventType: request.type,
+          payload: request,
+        },
+      });
+
+      await expect
+        .poll(
+          () =>
+            prisma.identityProcessedMessage.count({
+              where: { consumer: "identity-password-reset-request", messageId: request.id },
+            }),
+          { timeout: 15_000 },
+        )
+        .toBe(1);
+
+      expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
+      expect(
+        await prisma.passwordResetRequestOutcome.findUnique({ where: { requestId: request.id } }),
+      ).toMatchObject({ outcome: "password_changed" });
+      expect(
+        await prisma.identityOutboxEvent.count({
+          where: { eventType: "user.password_reset_requested", aggregateId: userId },
+        }),
+      ).toBe(0);
+      expect(provider.deliveries()).toEqual([]);
+    } finally {
+      await worker.stop();
+    }
+  });
 });

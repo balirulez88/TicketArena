@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { silentLogger } from "@ticketarena/contracts";
+import { PASSWORD_RESET_TTL_MS } from "@ticketarena/identity";
 import { setupTestDatabase, setupTestUpstash } from "@ticketarena/test-infra";
 import { afterAll, describe, expect, test } from "vitest";
 import { refusedUrl } from "../testing/fake-upstash";
+import { deliverResetRequests, resetRequestsFor } from "../testing/reset-requests";
 import { lazyBooking } from "../trpc";
 import {
   type AccountLimits,
@@ -16,11 +18,7 @@ import {
 import { InvalidCredentialsError } from "./accounts";
 import { TokenInvalidError } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
-import {
-  createPasswordService,
-  PASSWORD_RESET_TTL_MS,
-  PasswordChangeLapsedError,
-} from "./password-reset";
+import { createPasswordService, PasswordChangeLapsedError } from "./password-reset";
 import { createSession, hashSessionToken } from "./user-sessions";
 
 // `resetPassword` needs no sign-in, so a made-up token must cost the server no argon2 hash: the
@@ -75,7 +73,10 @@ function service(at: Date = ISSUED_AT, limits: AccountLimits = limitsFor("198.51
   return { passwords, hashed, verified };
 }
 
-/** A user with one reset link, as `requestReset` issues it; returns the link's token. */
+/**
+ * A user with one reset link, as `requestReset` and the background step issue it (at `ISSUED_AT`);
+ * returns the link's token.
+ */
 async function userWithResetLink(): Promise<string> {
   const userId = randomUUID();
   const email = `buyer-${userId}@example.com`;
@@ -83,6 +84,7 @@ async function userWithResetLink(): Promise<string> {
     data: { id: userId, email, passwordHash: "unused", createdAt: ISSUED_AT },
   });
   await service().passwords.requestReset(email, "en");
+  await deliverResetRequests(db, email, () => ISSUED_AT);
   const event = await db().identityOutboxEvent.findFirstOrThrow({ where: { aggregateId: userId } });
   const link = (event.payload as { payload: { link: string } }).payload.link;
   return new URL(link, "http://x").searchParams.get("token") ?? "";
@@ -108,6 +110,18 @@ const rejection = (promise: Promise<unknown>) =>
     () => undefined,
     (error: unknown) => error,
   );
+
+describe("PasswordService.requestReset writes only events its contract accepts", () => {
+  test("an address over 254 characters once normalized is refused and records nothing", async () => {
+    // "İ" lower-cases to two code units: within the bound as typed, twice over it as recorded.
+    const email = "İ".repeat(254);
+    const before = (await resetRequestsFor(db, email)).length;
+
+    await expect(service().passwords.requestReset(email, "en")).rejects.toThrow();
+
+    expect(await resetRequestsFor(db, email)).toHaveLength(before);
+  });
+});
 
 describe("PasswordService.reset hashes the new password only for a usable token", () => {
   test("an unknown token is TOKEN_INVALID and the hasher is never called", async () => {
@@ -228,6 +242,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
   function clockedService(
     address: string,
     moves: { readonly afterVerify?: Date; readonly afterHash?: Date },
+    hashed: string[] = [],
   ) {
     let at = ISSUED_AT;
     return createPasswordService({
@@ -237,6 +252,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
       limits: limitsFor(address),
       hasher: {
         hash: async (password) => {
+          hashed.push(password);
           const passwordHash = await hashPassword(password);
           at = moves.afterHash ?? at;
           return passwordHash;
@@ -256,6 +272,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
     const other = await db().$transaction((tx) => createSession(tx, userId, ISSUED_AT));
     const { email } = await db().user.findUniqueOrThrow({ where: { id: userId } });
     await service().passwords.requestReset(email, "en");
+    await deliverResetRequests(db, email, () => ISSUED_AT);
     return { userId, token, otherToken: other.token };
   }
 
@@ -280,6 +297,36 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
     ).toBeInstanceOf(PasswordChangeLapsedError);
 
     await expectUnchanged(userId);
+  });
+
+  test("a right current password whose check ends at the reservation's end is refused as lapsed and never hashes the new one", async () => {
+    const { userId, token } = await account();
+    const hashed: string[] = [];
+    const passwords = clockedService("203.0.113.83", { afterVerify: RESERVATION_END }, hashed);
+
+    expect(
+      await rejection(
+        passwords.change(userId, token, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }),
+      ),
+    ).toBeInstanceOf(PasswordChangeLapsedError);
+
+    expect(hashed).toEqual([]);
+    await expectUnchanged(userId);
+  });
+
+  test("a change whose session ended while it waited, decided past the reservation's end, is refused as lapsed, not AUTH_REQUIRED", async () => {
+    const { userId, token } = await account();
+    await db().userSession.update({
+      where: { tokenHash: await hashSessionToken(token) },
+      data: { revokedAt: ISSUED_AT },
+    });
+    const passwords = clockedService("203.0.113.84", { afterHash: RESERVATION_END });
+
+    expect(
+      await rejection(
+        passwords.change(userId, token, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }),
+      ),
+    ).toBeInstanceOf(PasswordChangeLapsedError);
   });
 
   test("a wrong current password checked only at the reservation's end is refused as lapsed, without a verdict", async () => {

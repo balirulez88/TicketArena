@@ -214,6 +214,9 @@ importers:
       '@ticketarena/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@ticketarena/identity':
+        specifier: workspace:*
+        version: link:../../packages/identity
       '@ticketarena/waiting-room':
         specifier: workspace:*
         version: link:../../packages/waiting-room
@@ -323,6 +326,9 @@ importers:
       '@ticketarena/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@ticketarena/identity':
+        specifier: workspace:*
+        version: link:../../packages/identity
       '@ticketarena/messaging':
         specifier: workspace:*
         version: link:../../packages/messaging
@@ -438,6 +444,22 @@ importers:
       vitest:
         specifier: 5.0.5
         version: 5.0.5(@types/node@26.6.5)(jsdom@31.0.1)(vite@8.3.5(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/identity:
+    dependencies:
+      '@ticketarena/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@ticketarena/db':
+        specifier: workspace:*
+        version: link:../db
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.5
+        version: 26.6.5
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
 
   packages/messaging:
     dependencies:

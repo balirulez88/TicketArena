@@ -13,8 +13,10 @@ import { createMockNotificationProvider } from "./notification/index.js";
 import { startWorker } from "./worker.js";
 
 // Seam 3 (spec: accounts, testing decisions): an identity outbox row, as registration, a resend or
-// a password reset request commits it, travels through the worker's identity relay and the real broker to the mock
-// Notification service, which records exactly one email for it, also when it is delivered twice.
+// the reset request's background step commits it, travels through the worker's identity relay and
+// the real broker to the mock Notification service, which records exactly one email for it, also
+// when it is delivered twice. A reset request itself takes one more hop first: the web app records
+// it, and the worker's identity consumer issues the link that the mail then carries.
 const database = setupTestDatabase();
 const nats = setupTestNats();
 
@@ -138,6 +140,88 @@ describe.each(Object.keys(MAILS) as MailEvent[])("%s -> identity relay -> Notifi
           channel: "EMAIL",
           recipient: email,
           template: MAILS[type].template,
+        },
+      ]);
+    } finally {
+      await worker.stop();
+    }
+  });
+});
+
+describe("user.password_reset_request_received -> identity consumer -> identity relay -> Notification", () => {
+  it("records exactly one reset email for an address with an account, also when the request is delivered twice", async () => {
+    const provider = createMockNotificationProvider();
+    const worker = await startWorker({
+      bus,
+      prisma,
+      port: 0,
+      relay: { intervalMs: 20 },
+      consumers: createServiceConsumers({
+        prisma,
+        clock: { now: () => new Date(), sleep: async () => undefined },
+        random: { next: () => 0 },
+        newId: randomUUID,
+        notificationProvider: provider,
+      }),
+    });
+    try {
+      const userId = randomUUID();
+      const email = `user-${userId}@example.com`;
+      await prisma.user.create({
+        data: { id: userId, email, passwordHash: "h", createdAt: new Date() },
+      });
+      // The row the web app's `account.requestPasswordReset` writes, and nothing else.
+      const request = {
+        id: randomUUID(),
+        type: "user.password_reset_request_received",
+        version: 1,
+        occurredAt: new Date().toISOString(),
+        correlationId: randomUUID(),
+        causationId: null,
+        payload: { email, locale: "en" },
+      };
+      await prisma.identityOutboxEvent.create({
+        data: {
+          id: request.id,
+          aggregateType: "password_reset_request",
+          aggregateId: request.id,
+          eventType: request.type,
+          payload: request,
+        },
+      });
+      const requestCopies = (messageIds: readonly string[]) =>
+        prisma.identityProcessedMessage.count({
+          where: {
+            consumer: "identity-password-reset-request",
+            messageId: { in: [...messageIds] },
+          },
+        });
+      const mails = () => prisma.notification.findMany({ where: { recipient: email } });
+
+      await expect.poll(async () => (await mails()).length, { timeout: 15_000 }).toBe(1);
+      expect(await requestCopies([request.id])).toBe(1);
+
+      // The request again under another message id, as after a relay crash past the broker's
+      // duplicate window: the consumer's checkpoint does not know it, the issued token does.
+      const again = `${request.id}:again`;
+      await bus.publish({
+        subject: `ta.${request.type}`,
+        data: JSON.stringify(request),
+        msgId: again,
+      });
+      await expect.poll(() => requestCopies([request.id, again]), { timeout: 15_000 }).toBe(2);
+
+      expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
+      const records = await mails();
+      expect(records).toMatchObject([
+        { channel: "EMAIL", template: "password-reset", status: "SENT" },
+      ]);
+      expect(provider.deliveries()).toEqual([
+        {
+          idempotencyKey: records[0]?.id,
+          channel: "EMAIL",
+          recipient: email,
+          template: "password-reset",
         },
       ]);
     } finally {

@@ -1,3 +1,4 @@
+import { normalizeEmail } from "@ticketarena/identity";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { routing } from "../../i18n/routing";
@@ -50,9 +51,17 @@ const resendInput = z.object({ locale: linkLocale });
 const newPassword = z.string().min(PASSWORD_MIN_LENGTH).max(PASSWORD_MAX_LENGTH);
 
 // The email is only bounded, never checked further: a malformed address gets the same answer as
-// an unknown one, so the request tells nothing about which addresses have an account.
+// an unknown one, so the request tells nothing about which addresses have an account. The bound
+// holds again after normalizing, which can lengthen it ("İ" lower-cases to two code units): the
+// recorded event must fit its contract, or its consumer would dead-letter it. An address over the
+// bound fits no account either, so refusing it tells nothing.
 const requestResetInput = z.object({
-  email: z.string().min(1).max(EMAIL_MAX_LENGTH),
+  email: z
+    .string()
+    .min(1)
+    .max(EMAIL_MAX_LENGTH)
+    .transform(normalizeEmail)
+    .pipe(z.string().max(EMAIL_MAX_LENGTH)),
   locale: linkLocale,
 });
 
@@ -262,13 +271,14 @@ export const accountRouter = createTRPCRouter({
   }),
 
   /**
-   * Emails a reset link to the address's account. The answer is the same whether or not the
-   * address has one; only the rate limit (per email and per address, fail closed) refuses.
+   * Records a reset request; the worker later emails a link when the address has an account. The
+   * request never looks the account up, so its answer and timing are the same for every address;
+   * only the rate limit (per email and per address, fail closed) refuses.
    */
   requestPasswordReset: publicProcedure
     .input(requestResetInput)
     .mutation(async ({ ctx, input }) => {
-      await limitStep(ctx, () => ctx.accountLimits.beforeResetRequest(input.email, ctx.now()));
+      await limitStep(ctx, () => ctx.accountLimits.beforeResetRequest(input.email));
       await passwordServiceFor(ctx).requestReset(input.email, input.locale);
     }),
 

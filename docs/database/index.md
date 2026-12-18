@@ -507,24 +507,26 @@ The mock Notification service owns its tables the same way (ADR 0009); no foreig
 
 ### `identity` schema
 
-The Identity service ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md)) owns its
-tables the same way (ADR 0009): only the web app's identity module (`apps/web/src/server/identity/`)
-reads them, and no other schema has a foreign key to them. Migration
+The Identity service ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md), amended by
+[ADR 0033](../adr/0033-identity-reset-intake-runs-in-the-worker.md)) owns its
+tables the same way (ADR 0009): only Identity's own code reads them, the web app's identity module
+(`apps/web/src/server/identity/`) and the reset link step the worker runs from `packages/identity`
+(consumer `identity-password-reset-request`), and no other schema has a foreign key to them. Migration
 `20261213000000_identity_users_and_sessions`; `20261213203400_identity_outbox_and_email_verification`
 adds the email confirmation tokens and the service's own outbox, outbox history and
 `processed_messages`, the same shape as every other service's, so the shared relay, retention,
-requeue and re-publish code binds to them unchanged (identity consumes nothing yet);
+requeue and re-publish code binds to them unchanged;
 `20261217130000_identity_password_reset_tokens` adds the password reset tokens.
 
-| Table                                | Purpose                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `identity.users`                     | An account: `email` stored normalized (trimmed, lower-cased; unique `users_email_key`, so one address in any case or spacing is one account), `passwordHash` (argon2id, PHC string), `emailVerifiedAt` (null until confirmed), `createdAt`                                                                                                  |
-| `identity.user_sessions`             | One sign-in on one browser: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the `ta_auth` token, unique `user_sessions_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 days after sign-in, never extended), `revokedAt`; index on `userId`                                                     |
-| `identity.email_verification_tokens` | One confirmation link: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `email_verification_tokens_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (24 hours later), `usedAt` (redeemed), `invalidatedAt` (replaced by a resend); index on `userId`                        |
-| `identity.password_reset_tokens`     | One password reset link: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `password_reset_tokens_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 minutes later), `usedAt` (redeemed), `invalidatedAt` (ended by another reset or a password change); index on `userId` |
-| `identity.outbox_events`             | Identity's own outbox (`user.verification_requested`, `user.password_reset_requested`), same shape, CHECK and indexes as `public.outbox_events`; the relay drains it and the admin live feed reads it                                                                                                                                       |
-| `identity.outbox_event_history`      | Its append-only history, same shape as `public.outbox_event_history`                                                                                                                                                                                                                                                                        |
-| `identity.processed_messages`        | Identity consumer dedupe (`processedAt` is `timestamptz`); empty until identity consumes an event                                                                                                                                                                                                                                           |
+| Table                                | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identity.users`                     | An account: `email` stored normalized (trimmed, lower-cased; unique `users_email_key`, so one address in any case or spacing is one account), `passwordHash` (argon2id, PHC string), `emailVerifiedAt` (null until confirmed), `createdAt`                                                                                                                                                                                                                        |
+| `identity.user_sessions`             | One sign-in on one browser: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the `ta_auth` token, unique `user_sessions_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 days after sign-in, never extended), `revokedAt`; index on `userId`                                                                                                                                                                           |
+| `identity.email_verification_tokens` | One confirmation link: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `email_verification_tokens_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (24 hours later), `usedAt` (redeemed), `invalidatedAt` (replaced by a resend); index on `userId`                                                                                                                                              |
+| `identity.password_reset_tokens`     | One password reset link: `id` (the id of the `user.password_reset_request_received` event that asked for it, so a request issues at most one), `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `password_reset_tokens_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 minutes later), `usedAt` (redeemed), `invalidatedAt` (ended by another reset or a password change); index on `userId` |
+| `identity.outbox_events`             | Identity's own outbox (`user.verification_requested`, `user.password_reset_request_received`, `user.password_reset_requested`), same shape, CHECK and indexes as `public.outbox_events`; the relay drains it and the admin live feed reads it                                                                                                                                                                                                                     |
+| `identity.outbox_event_history`      | Its append-only history, same shape as `public.outbox_event_history`                                                                                                                                                                                                                                                                                                                                                                                              |
+| `identity.processed_messages`        | Identity consumer dedupe (`processedAt` is `timestamptz`): the `identity-password-reset-request` consumer                                                                                                                                                                                                                                                                                                                                                         |
 
 A session authenticates only while `revokedAt` is null and `expiresAt` lies ahead. Registration
 inserts with `ON CONFLICT DO NOTHING` (`createMany` with `skipDuplicates`), so of two concurrent
@@ -551,8 +553,14 @@ session transaction, which also re-reads `passwordHash` under it and inserts no 
 longer the hash the password was checked against. Every password
 transaction of one user therefore runs one at a time: of concurrent redemptions of one or of
 several of the user's links exactly one wins, and an earlier or leaked link can never set the
-password after another reset or a change. A reset request locks the user row too, then inserts
-its token and writes `user.password_reset_requested` in one transaction; earlier links stay usable.
+password after another reset or a change. A reset request itself only inserts
+`user.password_reset_request_received` into `identity.outbox_events`; the worker's consumer then
+locks the user row of the address's account, if there is one, inserts its token and writes
+`user.password_reset_requested` in one transaction with its `processed_messages` row; earlier links
+stay usable. An unknown address is kept only in that event: in its row, which the retention job
+deletes 14 days after it was published, in the stream for its 7-day `max_age`, and, when the request
+exhausts its retries or fails the consumer's schema gate, in the DLQ, which keeps the full envelope
+(the address included) for its 30-day `max_age`.
 
 ### `outbox_events`
 

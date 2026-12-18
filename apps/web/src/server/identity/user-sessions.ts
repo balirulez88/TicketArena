@@ -1,5 +1,8 @@
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
-import { toHex } from "./hmac";
+import { hashSessionToken, newSessionToken } from "@ticketarena/identity";
+
+// Shared with the worker, which issues reset links (packages/identity).
+export { hashSessionToken, lockUser, newSessionToken } from "@ticketarena/identity";
 
 /** The authentication cookie: a user session's token. `ta_session` stays the device identity. */
 export const AUTH_COOKIE = "ta_auth";
@@ -9,20 +12,6 @@ export const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 // 32 random bytes in base64url: 43 characters, 256 bits.
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
-
-/** A fresh, unguessable session token for the `ta_auth` cookie. */
-export function newSessionToken(): string {
-  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-}
-
-/**
- * The only form of a token the database holds: a leaked `user_sessions` table authenticates
- * nothing. A plain SHA-256 is enough because the token is random (no dictionary to try).
- */
-export async function hashSessionToken(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return toHex(new Uint8Array(digest));
-}
 
 export interface LiveUserSession {
   readonly id: string;
@@ -71,19 +60,6 @@ export async function revokeSession(
     where: { tokenHash: await hashSessionToken(token), revokedAt: null },
     data: { revokedAt: now },
   });
-}
-
-/**
- * Takes the user's row lock (`FOR UPDATE`) and returns the password hash read under it, or
- * `undefined` when there is no such user. Every identity transaction that writes a user's password,
- * sessions or tokens takes this lock first (a sign-out included: it takes the lock of the user its
- * session belongs to), so per user they run one at a time and always in one
- * lock order (user row, then the rows it governs), which also keeps them free of deadlocks.
- */
-export async function lockUser(tx: TransactionClient, userId: string): Promise<string | undefined> {
-  const [row] = await tx.$queryRaw<{ passwordHash: string }[]>`
-    SELECT "passwordHash" FROM "identity"."users" WHERE "id" = ${userId}::uuid FOR UPDATE`;
-  return row?.passwordHash;
 }
 
 /** The id of the user a token's session belongs to, live or not; `undefined` for any other token. */

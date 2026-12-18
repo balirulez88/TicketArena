@@ -13,6 +13,7 @@ import {
   openMockMailbox,
 } from "./mock-mailbox";
 import { noAccountLimits } from "./testing/account-limits";
+import { deliverResetRequests } from "./testing/reset-requests";
 import { lazyBooking } from "./trpc";
 
 // Seam 1: the mock mailbox's data endpoint, its unlock form and what its page shows, on a real
@@ -75,6 +76,7 @@ async function recordPasswordReset(): Promise<RecordedConfirmation> {
     logger: silentLogger,
     limits: noAccountLimits,
   }).requestReset(email, "en");
+  await deliverResetRequests(db, email, () => now);
   const event = await db().identityOutboxEvent.findFirstOrThrow({ where: { aggregateId: userId } });
   await db().notification.create({
     data: {

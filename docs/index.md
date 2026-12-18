@@ -52,7 +52,7 @@ below shows what is built.
 ## What exists today
 
 - Turborepo + pnpm monorepo: `apps/web`, `apps/worker`, `packages/db`, `packages/contracts`,
-  `packages/booking`, `packages/messaging`, `packages/waiting-room`.
+  `packages/booking`, `packages/identity`, `packages/messaging`, `packages/waiting-room`.
 - `apps/web`: Next.js App Router with an end-to-end tRPC tracer (`health.check`), validated
   server env (`parseServerEnv`), shadcn/ui tokens on Tailwind v4. The database client is built on
   a procedure's first `ctx.db()` call, so requests that do not use it never need `DATABASE_URL`.
@@ -141,14 +141,17 @@ below shows what is built.
   user request a new link (`account.resendConfirmation`: invalidates earlier tokens, 1 per 60 s and
   5 per 24 h per user, `RATE_LIMITED` past it, fails closed without Redis, a no-op once confirmed).
   Password reset (ticket 88): `/[locale]/forgot-password` asks for a link
-  (`account.requestPasswordReset`: the same answer whether or not the email has an account, also
-  when issuing a known address's link fails; 3 per email and 10 per IP within any 60 minutes,
-  `RATE_LIMITED` past it, fails closed); a known address gets a
-  single-use reset token (only its hash in `identity.password_reset_tokens`, valid 30 minutes) and
-  `user.password_reset_requested` (link `/<locale>/reset-password?token=...`) in the identity outbox
-  in one transaction, mailed by the mock Notification service like a confirmation.
-  `/[locale]/reset-password` redeems it (`account.resetPassword`, 10 per IP within any 15 minutes,
-  fails closed) with the same conditional update,
+  (`account.requestPasswordReset`: 3 per email and 10 per IP within any 60 minutes, `RATE_LIMITED`
+  past it, fails closed; then, for any address, known, unknown or malformed, one insert of
+  `user.password_reset_request_received` into the identity outbox and the same answer, without
+  reading the account, so neither the answer nor its timing tells whether it has one). In the
+  background the worker's identity consumer (`identity-password-reset-request`, idempotent) gives
+  a known address a single-use reset token (only its hash in `identity.password_reset_tokens`,
+  valid 30 minutes) and `user.password_reset_requested` (link `/<locale>/reset-password?token=...`)
+  in the identity outbox in one transaction, at most one per request even when it is delivered
+  twice, mailed by the mock Notification service like a confirmation; an unknown address gets
+  nothing. `/[locale]/reset-password` redeems it (`account.resetPassword`, 10 per IP within any 15
+  minutes, fails closed) with the same conditional update,
   under the user's row lock, in one transaction that sets the password, revokes every session of
   the user and invalidates every other unused reset token; an unusable token is `TOKEN_INVALID`.
   On `/[locale]/account/security` a signed-in user changes the password with the current one
@@ -156,7 +159,11 @@ below shows what is built.
   of the user's email; revokes every other session and invalidates every unused reset token, under
   the same lock) and signs out everywhere (`account.signOutEverywhere`, revokes every session). Both
   are `AUTH_REQUIRED` and change nothing when the browser's session ended while they waited for
-  the lock.
+  the lock; a change whose sign-in reservation ended first gets no verdict at all
+  (`SERVICE_UNAVAILABLE`), and a current password verified only past it never costs the new
+  password's hash. The reset limits are sliding windows on Redis's own clock (`TIME` in the
+  script), so every web instance counts in one window; the sign-in and registration limits use
+  the app clock.
   The mock mailbox (`/[locale]/mock-mailbox`, `GET /api/mock-mailbox`) lists the recorded emails
   with their confirmation and reset links for the holder of `MOCK_MAILBOX_SECRET` (header
   `x-mock-mailbox-key`, or a form that sets an httpOnly cookie); off (404) unless
@@ -169,7 +176,7 @@ below shows what is built.
   `booking.holdSeats` / `booking.getHold` / `booking.activeHold` / `booking.releaseHold` (`packages/booking`), which write
   `seat.held` and `hold.released` outbox events; the worker's sweeper expires abandoned holds every 15 s and writes `hold.expired`, and expires unpaid orders at `paymentDeadline + 60 s` (`order.expired`, seats freed); `orders` and `order_lines` back `booking.placeOrder` / `booking.getOrder`, which write
   `order.placed`; envelope schemas live in `packages/contracts`.
-- `packages/messaging` and `apps/worker`: the `MessageBus` port with its JetStream adapter, the outbox relay (one per service outbox: booking, payment, notification, identity; 250 ms, batch of 100; a full stream rejects publishes and the rows wait `PENDING`, measured as outbox lag; a row that fails permanently 5 times becomes `FAILED`, keeps its payload and history, releases its aggregate, raises the `/health` alert and is recovered by `outbox:requeue`, [ADR 0022](adr/0022-terminal-failed-outbox-events.md)), the consumer runner, consumer recovery (`consumer:recover` recreates a durable by ADR 0011's rules: ack floor, `processed_messages` checkpoint scan, earliest; `outbox:republish` re-sends `PUBLISHED` rows of a time range under their original ids; an hourly retention job deletes published outbox rows and `processed_messages` after 14 days; [runbook](messaging/consumer-recovery.md)), the sweeper, the waiting-room admission ticker and reaper, and the worker app with `/health` (Redis, `FAILED` outbox rows, and consumer lag, pending acks, redeliveries, DLQ size and oldest age).
+- `packages/messaging` and `apps/worker`: the `MessageBus` port with its JetStream adapter, the outbox relay (one per service outbox: booking, payment, notification, identity; 250 ms, batch of 100; a full stream rejects publishes and the rows wait `PENDING`, measured as outbox lag; a row that fails permanently 5 times becomes `FAILED`, keeps its payload and history, releases its aggregate, raises the `/health` alert and is recovered by `outbox:requeue`, [ADR 0022](adr/0022-terminal-failed-outbox-events.md)), the consumer runner (the durable consumers of mock Payment, the booking saga, mock Notification, and Identity's reset link step on `user.password_reset_request_received`), consumer recovery (`consumer:recover` recreates a durable by ADR 0011's rules: ack floor, `processed_messages` checkpoint scan, earliest; `outbox:republish` re-sends `PUBLISHED` rows of a time range under their original ids; an hourly retention job deletes published outbox rows and `processed_messages` after 14 days; [runbook](messaging/consumer-recovery.md)), the sweeper, the waiting-room admission ticker and reaper, and the worker app with `/health` (Redis, `FAILED` outbox rows, and consumer lag, pending acks, redeliveries, DLQ size and oldest age).
 - `packages/waiting-room`: `QueueService` with the `QueueStore` port, its node-redis and Upstash
   REST adapters (the same atomic Lua scripts and key layout, configurable key prefix, one shared
   contract suite run against both) and the schedule `AdmissionPolicy`; served as
@@ -208,16 +215,16 @@ A buyer can hold up to 6 seats per event in one all-or-nothing action (the limit
 The `/grill-me` session settled every former open decision; see the
 [MVP spec](specs/ticketarena-mvp.md) and [ADRs 0004–0013](adr/index.md):
 
-| Former open decision        | Settled by                                                                                                                                                                            |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Broker                      | NATS JetStream behind `MessageBus` ([0004](adr/0004-nats-jetstream-message-bus.md))                                                                                                   |
-| Outbox relay hosting        | Polling relay in one worker app on Fly.io ([0013](adr/0013-deployment-topology.md))                                                                                                   |
-| Admission order and rate    | Random pre-queue, then FIFO; one-second window + `maxActive` ([0008](adr/0008-waiting-room-admission.md), [0026](adr/0026-strict-one-second-admission-window.md))                     |
-| Queue position delivery     | Client polling every 3s ([0008](adr/0008-waiting-room-admission.md))                                                                                                                  |
-| Seat holds, oversell        | Postgres rows, ordered `FOR UPDATE`, buyer advisory lock ([0005](adr/0005-postgres-seat-state-row-locks.md))                                                                          |
-| Payments, idempotency       | Simulated provider, saga + ledger, three layers ([0006](adr/0006-booking-saga-payment-ledger.md), [0007](adr/0007-three-layer-idempotency.md))                                        |
-| Identity                    | Anonymous sessions behind `IdentityService` ([0012](adr/0012-identity-service-seam.md)); accounts with own database sessions ([0032](adr/0032-own-database-sessions-and-argon2id.md)) |
-| Deployment and load testing | Vercel, Neon, Upstash, Fly.io; k6 locally ([0013](adr/0013-deployment-topology.md))                                                                                                   |
+| Former open decision        | Settled by                                                                                                                                                                                                                                                                       |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Broker                      | NATS JetStream behind `MessageBus` ([0004](adr/0004-nats-jetstream-message-bus.md))                                                                                                                                                                                              |
+| Outbox relay hosting        | Polling relay in one worker app on Fly.io ([0013](adr/0013-deployment-topology.md))                                                                                                                                                                                              |
+| Admission order and rate    | Random pre-queue, then FIFO; one-second window + `maxActive` ([0008](adr/0008-waiting-room-admission.md), [0026](adr/0026-strict-one-second-admission-window.md))                                                                                                                |
+| Queue position delivery     | Client polling every 3s ([0008](adr/0008-waiting-room-admission.md))                                                                                                                                                                                                             |
+| Seat holds, oversell        | Postgres rows, ordered `FOR UPDATE`, buyer advisory lock ([0005](adr/0005-postgres-seat-state-row-locks.md))                                                                                                                                                                     |
+| Payments, idempotency       | Simulated provider, saga + ledger, three layers ([0006](adr/0006-booking-saga-payment-ledger.md), [0007](adr/0007-three-layer-idempotency.md))                                                                                                                                   |
+| Identity                    | Anonymous sessions behind `IdentityService` ([0012](adr/0012-identity-service-seam.md)); accounts with own database sessions ([0032](adr/0032-own-database-sessions-and-argon2id.md)); reset intake in the worker ([0033](adr/0033-identity-reset-intake-runs-in-the-worker.md)) |
+| Deployment and load testing | Vercel, Neon, Upstash, Fly.io; k6 locally ([0013](adr/0013-deployment-topology.md))                                                                                                                                                                                              |
 
 ## Open decisions
 

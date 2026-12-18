@@ -4,15 +4,16 @@
 
 ## Module boundaries
 
-| Workspace               | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Depends on                                   |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
-| `apps/web`              | Next.js App Router UI, the tRPC API and the seat map stream (the only public entry)                                                                                                                                                                                                                                                                                                                                                                                                                                | `db`, `booking`, `contracts`, `waiting-room` |
-| `packages/db`           | Prisma schema, migrations, client factory over the Neon adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                    | (none)                                       |
-| `packages/contracts`    | Zod schemas for the event envelope and payloads (`seat.held`, `hold.released`, `hold.expired`, `order.placed`, `payment.succeeded`, `payment.failed`, `order.confirmed`, `order.cancelled`, `order.expired`); `Logger` port, id helpers                                                                                                                                                                                                                                                                            | (none)                                       |
-| `packages/booking`      | `BookingService`: `holdSeats` (1–6 seats, buyer limit), `getHold`, `activeHold` (the session's live hold for an event, seats priced), `releaseHold`, `placeOrder`, `getOrder`, `sweepExpired` (sweeper step: holds, then overdue orders), `reconcileRefunds` / `retryRefund` / `refundPendingAgeMax` (refund reconciler, `refund-reconciler.ts`); payment saga handler over the pure `decide` matrix (confirms, or cancels on a final failure); `BookingMetrics` and `SagaMetrics` ports, Redis adapter and reader | `contracts`, `db`                            |
-| `packages/waiting-room` | `QueueService` (`join`, `status`, `leave`), `QueueStore` port with a node-redis adapter (atomic Lua scripts, prefixed keys), `AdmissionPolicy` (schedule). See [waiting-room](waiting-room.md)                                                                                                                                                                                                                                                                                                                     | (none)                                       |
-| `packages/messaging`    | `MessageBus` port, JetStream adapter (the only `@nats-io/*` importer), outbox relay, consumer runner                                                                                                                                                                                                                                                                                                                                                                                                               | `db`                                         |
-| `apps/worker`           | Long-running worker: validates env, ensures the topology, runs the relay, the sweeper, the refund reconciler and consumer runners, serves `/health`; hosts the mock Payment and Notification modules                                                                                                                                                                                                                                                                                                               | `db`, `booking`, `messaging`                 |
+| Workspace               | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Depends on                                               |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| `apps/web`              | Next.js App Router UI, the tRPC API and the seat map stream (the only public entry)                                                                                                                                                                                                                                                                                                                                                                                                                                | `db`, `booking`, `contracts`, `identity`, `waiting-room` |
+| `packages/db`           | Prisma schema, migrations, client factory over the Neon adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                    | (none)                                                   |
+| `packages/contracts`    | Zod schemas for the event envelope and payloads (`seat.held`, `hold.released`, `hold.expired`, `order.placed`, `payment.succeeded`, `payment.failed`, `order.confirmed`, `order.cancelled`, `order.expired`); `Logger` port, id helpers                                                                                                                                                                                                                                                                            | (none)                                                   |
+| `packages/booking`      | `BookingService`: `holdSeats` (1–6 seats, buyer limit), `getHold`, `activeHold` (the session's live hold for an event, seats priced), `releaseHold`, `placeOrder`, `getOrder`, `sweepExpired` (sweeper step: holds, then overdue orders), `reconcileRefunds` / `retryRefund` / `refundPendingAgeMax` (refund reconciler, `refund-reconciler.ts`); payment saga handler over the pure `decide` matrix (confirms, or cancels on a final failure); `BookingMetrics` and `SagaMetrics` ports, Redis adapter and reader | `contracts`, `db`                                        |
+| `packages/waiting-room` | `QueueService` (`join`, `status`, `leave`), `QueueStore` port with a node-redis adapter (atomic Lua scripts, prefixed keys), `AdmissionPolicy` (schedule). See [waiting-room](waiting-room.md)                                                                                                                                                                                                                                                                                                                     | (none)                                                   |
+| `packages/messaging`    | `MessageBus` port, JetStream adapter (the only `@nats-io/*` importer), outbox relay, consumer runner                                                                                                                                                                                                                                                                                                                                                                                                               | `db`                                                     |
+| `packages/identity`     | The Identity service's code the web app and the worker share: `normalizeEmail`, token creation and hashing, `lockUser`, and `issueRequestedResetLink` (the background step of a password reset request: the token and the mail's event in the caller's transaction)                                                                                                                                                                                                                                                | `contracts`, `db`                                        |
+| `apps/worker`           | Long-running worker: validates env, ensures the topology, runs the relay, the sweeper, the refund reconciler and consumer runners, serves `/health`; hosts the mock Payment and Notification modules and the Identity reset link step                                                                                                                                                                                                                                                                              | `db`, `booking`, `identity`, `messaging`                 |
 
 New modules are added when a slice needs them, not speculatively.
 
@@ -57,8 +58,10 @@ New modules are added when a slice needs them, not speculatively.
 
 Decisions: [ADR 0012](../adr/0012-identity-service-seam.md) (the seam) and
 [ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md) (accounts, sessions, two cookies).
-Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
-([database](../database/index.md#identity-schema)).
+Code: `apps/web/src/server/identity/`, and `packages/identity` for what the web app and the
+worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
+`issueRequestedResetLink`, the background step of a reset request; no `process.env`). Tables: the
+`identity` schema ([database](../database/index.md#identity-schema)).
 
 - **Session cookie:** `apps/web/src/proxy.ts` (Next.js 16 `proxy.ts`) issues `ta_session` on first
   visit: a random 128-bit id plus its HMAC-SHA256 under `SESSION_SECRET`; `httpOnly`, `Secure`,
@@ -89,7 +92,8 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   (`presented`, `issue`, `clear`); the token never appears in a response body.
 - **Sign-in and registration rate limits** (`identity/account-limits.ts`, `ctx.accountLimits`):
   on the shared Upstash store, one atomic Lua script per step, decided by the app clock
-  (`ctx.now`; key expiry only collects ended windows). Sign-in: an address that failed 20 times in
+  (`ctx.now`; key expiry only collects ended windows). Only these ticket 84 limits use the app
+  clock; the password reset limits below use Redis's. Sign-in: an address that failed 20 times in
   a 15-minute window (fixed, from its first failure) is refused, even with the right password;
   after 5 failures for one email, one attempt per minute for that email from any address, until
   15 minutes pass without a failure (no hard lockout). Registration: 5 per address per hour
@@ -139,21 +143,42 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   (no sign-in) first takes the reset request limit (`ctx.accountLimits.beforeResetRequest`: 3 per
   normalized email and 10 per client address within any 60 minutes: a sliding log per key, a
   sorted set of request times trimmed to the window, both keys checked and recorded in one Lua
-  script by the app clock, so a request either key refuses is recorded in neither; keys hold
-  SHA-256 digests; the same trusted address and shared `unknown` bucket as sign-in). It counts an
-  unknown email like a known one, and then answers the same (`null`) whether or not the address has
-  an account; only a known one gets a link: in one transaction that locks the user row, a reset
-  token (random 256-bit, only its SHA-256 in `identity.password_reset_tokens`, single-use, valid 30
-  minutes) and `user.password_reset_requested` (`userId`, `email`, site-relative link
-  `/<locale>/reset-password?token=<token>`) in the identity outbox. When that transaction fails
-  (a lock or write error, which only a known address can meet), the error is logged with the user
-  id and error name only and the request still answers as for an unknown address. Earlier links
-  stay usable until one is redeemed. Past the limit it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with
-  `retryAfterMs`; an unreachable or unconfigured store refuses it with `SERVICE_UNAVAILABLE` and no
-  domain code (fail closed). **Accepted trade-off:** the response time still differs, since only a
-  known address runs the transaction, so timing may tell an existing account from an unknown one;
-  the equal answer protects the content, not the timing, and making both branches asynchronous is
-  out of scope. `account.resetPassword({ token, password })` (no sign-in; the new password 12 to 128
+  script, so a request either key refuses is recorded in neither; keys hold SHA-256 digests; the
+  same trusted address and shared `unknown` bucket as sign-in). It counts an unknown email like a
+  known one. Past the limit it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with `retryAfterMs`; an
+  unreachable or unconfigured store refuses it with `SERVICE_UNAVAILABLE` and no domain code (fail
+  closed). **The reset limits run on Redis's clock:** the sliding-log script reads `TIME` once per
+  call and scores and ages every key of that call by it, so every web instance counts in one
+  window and an instance whose clock is off can neither shorten a window nor let a request outlive
+  it; the web app's clock is not passed in. The window lengths are the limits' config
+  (`windowsMs`, production `RESET_REQUEST_WINDOW_MS` and `PASSWORD_RESET_WINDOW_MS`), injectable
+  only so a test can wait a short one out in real time, since a test cannot move Redis's clock.
+  The ticket 84 sign-in and registration limits keep the app clock.
+  **Asynchronous, durable intake:** a request the limits let through does the same for every
+  address, known, unknown or malformed: one insert of `user.password_reset_request_received`
+  (`{ email, locale }`, the email normalized; aggregate `password_reset_request`) into the identity
+  outbox, then the answer (`null`). The request path never reads the account, so neither the
+  answer nor its timing tells an existing account from an unknown one, and a later failure of the
+  background step cannot change an answer already given. The identity relay publishes the event,
+  and the worker's identity consumer `identity-password-reset-request` (identity
+  `processed_messages`, ADR 0007 and ADR 0009; retries, DLQ and recovery as every consumer's) runs
+  `issueRequestedResetLink` in its transaction: it looks the address up; for an account it takes
+  the user row lock, inserts a reset token (random 256-bit, only its SHA-256 in
+  `identity.password_reset_tokens`, single-use, valid 30 minutes from when the step ran) and writes
+  `user.password_reset_requested` (`userId`, `email`, site-relative link
+  `/<locale>/reset-password?token=<token>`, caused by the request) to the identity outbox; for any
+  other address it writes nothing. The token's row takes the request's id, so a request delivered
+  again under another message id finds its link issued and adds nothing: at most one token and one
+  mail per request (per request that found an account when it was delivered). An unknown address
+  is kept only inside the event: in the outbox until the retention job deletes it 14 days after it
+  was published, in the stream for its 7-day `max_age`, and, for a request that exhausts its
+  retries or fails the consumer's schema gate, in the DLQ, which keeps the full envelope (the
+  address included) for its 30-day `max_age`. The request's address is bounded to 254 characters
+  after normalizing (lower-casing can lengthen it): a longer one is `BAD_REQUEST` naming `email`
+  and records nothing, and `requestReset` checks the event against its contract before writing
+  it, so no recorded request is dead-lettered as `schema_invalid`. Earlier links stay usable until one is redeemed. The mail now arrives after two relay
+  hops instead of one (a few hundred milliseconds more at the 250 ms poll).
+  `account.resetPassword({ token, password })` (no sign-in; the new password 12 to 128
   characters) first takes the redemption limit (`ctx.accountLimits.beforePasswordReset`: 10 per
   client address within any 15 minutes, the same sliding log; `RATE_LIMITED` past it,
   `SERVICE_UNAVAILABLE` without a domain code when the store cannot answer, and then nothing else
@@ -173,7 +198,9 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   password counts as a failed attempt, and the limits fail closed (`RATE_LIMITED`, or
   `SERVICE_UNAVAILABLE` without a domain code). A wrong current password is `FORBIDDEN` /
   `INVALID_CREDENTIALS` and changes nothing. With the right one the new password is hashed, still
-  under the same reservation, then the transaction locks the user row, is refused as
+  under the same reservation (the reservation's end is checked right after the current password's
+  verification: a check that ends past it is refused as lapsed before the new password is ever
+  hashed), then the transaction locks the user row, is refused as
   `INVALID_CREDENTIALS` if the hash it checked was replaced meanwhile (a reset or another change
   committed first), then locks the presented session's row, reads the app clock, and is refused as
   `AUTH_REQUIRED` if that session is no longer live at that time (a sign-out, a reset or a
@@ -183,16 +210,18 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   reservation's end is the change's deadline, checked last inside the transaction as a sign-in's
   is: a change that would commit at or after it rolls back (no new password, no revocation, no
   invalidated link). A current password, right or wrong, whose check or commit outlived the
-  reservation gets no verdict: it counts as a failed attempt, is logged as lapsed ("it outlived its
-  sign-in reservation", not as a limiter outage) and is answered `SERVICE_UNAVAILABLE` without a
-  domain code. The attempt is settled only once the transaction decided.
+  reservation gets no verdict, and neither does any other refusal reached past it (a session that
+  ended while the change waited is lapsed then, not `AUTH_REQUIRED`): it counts as a failed
+  attempt, is logged as lapsed ("it outlived its sign-in reservation", not as a limiter outage) and
+  is answered `SERVICE_UNAVAILABLE` without a domain code. The attempt is settled only once the
+  transaction decided.
   `account.signOutEverywhere()` needs a user; it locks the user row, then the presented session's
   row, reads the app clock after both, and is `AUTH_REQUIRED` with nothing changed when that
   session ended (or expired) while it waited; otherwise it revokes every session of the user (this
   browser's included) at that time and clears the cookie.
   Every transaction that writes a user's password, sessions or tokens takes that user's row lock
-  first, so they run one at a time per user (one shared helper, `lockUser` in
-  `identity/user-sessions.ts`, which email confirmation and sign-in use too); a plain sign-out
+  first, so they run one at a time per user (one shared helper, `lockUser` in `packages/identity`,
+  which email confirmation, sign-in and the worker's reset link step use too); a plain sign-out
   finds the user its session belongs to and takes that lock too. The session row lock
   (`lockLiveSession`) also orders a change or a sign-out everywhere against a sign-in that rotates
   the same session out from another account's transaction, so neither ever commits from a session
@@ -202,8 +231,8 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   after a reset or a change committed creates no session, and one that committed first is revoked
   by them. Of concurrent redemptions of one or of two links exactly one succeeds and the other is
   `TOKEN_INVALID`, and an earlier or leaked link never sets the password after a reset or a change.
-  Passwords, tokens, their hashes and links are never logged; the request for an unknown email
-  logs nothing that names it.
+  Passwords, emails, tokens, their hashes and links are never logged: the request logs its
+  correlation id, the worker's step the user id or that no account matched.
 - **Mock mailbox** (`server/mock-mailbox.ts`, ticket 87): a development view of the emails the
   mock Notification service recorded, like the live feed is an operator view of the outboxes. It
   lists the newest 100 `notification.notifications` rows of channel `EMAIL` (recipient, template,

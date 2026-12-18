@@ -1,5 +1,6 @@
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
+import { normalizeEmail } from "@ticketarena/identity";
 import type { Locale } from "../../i18n/routing";
 import { AuthRequiredError, issueConfirmation } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
@@ -47,11 +48,6 @@ export class SignInLapsedError extends Error {
     super("SIGN_IN_LAPSED: the sign-in finished after its deadline");
     this.name = "SignInLapsedError";
   }
-}
-
-/** The stored form of an address: trimmed and lower-cased, so one address is one account. */
-export function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
 }
 
 export interface Credentials {

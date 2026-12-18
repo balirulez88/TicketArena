@@ -1,27 +1,17 @@
 import { randomUUID } from "node:crypto";
-import type { Logger } from "@ticketarena/contracts";
+import { type Logger, userPasswordResetRequestReceivedPayloadSchema } from "@ticketarena/contracts";
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
+import { normalizeEmail, PASSWORD_RESET_REQUEST_RECEIVED } from "@ticketarena/identity";
 import type { Locale } from "../../i18n/routing";
 import {
   type AccountLimits,
   AccountLimitsUnavailableError,
   RateLimitedError,
 } from "./account-limits";
-import { InvalidCredentialsError, normalizeEmail } from "./accounts";
+import { InvalidCredentialsError } from "./accounts";
 import { AuthRequiredError, TokenInvalidError } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
-import {
-  hashSessionToken,
-  lockLiveSession,
-  lockUser,
-  newSessionToken,
-  revokeUserSessions,
-} from "./user-sessions";
-
-/** A reset link works this long after it was issued (spec: password reset). */
-export const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
-
-export const PASSWORD_RESET_REQUESTED = "user.password_reset_requested";
+import { hashSessionToken, lockLiveSession, lockUser, revokeUserSessions } from "./user-sessions";
 
 // 32 random bytes in base64url, as `newSessionToken` makes them.
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
@@ -69,14 +59,15 @@ async function invalidateResetTokens(
 
 /**
  * A forgotten password's reset and a signed-in user's password change. Nothing here logs a
- * password, a token, its hash or the link; log lines carry the user id only, and a request for an
- * unknown email logs nothing that names it.
+ * password, an email, a token, its hash or the link; log lines carry ids only.
  */
 export interface PasswordService {
   /**
-   * Issues a reset link to the address's account, if there is one; answers the same either way,
-   * also when issuing a known address's link fails (the failure is logged). Earlier links stay
-   * usable until one of them is redeemed or the password is changed.
+   * Records a reset request for the address (`user.password_reset_request_received`, one insert)
+   * and nothing else: no account is looked up. The Identity service's background step (the
+   * worker's consumer) issues the link afterwards when the address has an account, so the answer
+   * and its timing are the same for every address and whatever that step later meets. Earlier
+   * links stay usable until one of them is redeemed or the password is changed.
    */
   requestReset(email: string, locale: Locale): Promise<void>;
   /**
@@ -93,7 +84,8 @@ export interface PasswordService {
    * checked as a sign-in of the user's email is, under the same limits (`RateLimitedError`,
    * `AccountLimitsUnavailableError`), so a stolen session cannot guess it faster than a sign-in.
    * The change commits only inside that attempt's reservation: past it, a right and a wrong
-   * current password alike get `PasswordChangeLapsedError` and nothing is written.
+   * current password, and an ended session, alike get `PasswordChangeLapsedError` and nothing is
+   * written; a current password verified only past it never costs the new password's hash.
    */
   change(
     userId: string,
@@ -127,51 +119,6 @@ export function createPasswordService({
   limits,
   hasher = ARGON2ID,
 }: PasswordServiceConfig): PasswordService {
-  /** The user's new reset link and the mail's outbox event, in one transaction. */
-  async function issueResetLink(
-    user: { readonly id: string; readonly email: string },
-    locale: Locale,
-  ): Promise<void> {
-    await db().$transaction(async (tx) => {
-      await lockUser(tx, user.id);
-      const at = now();
-      const token = newSessionToken();
-      await tx.passwordResetToken.create({
-        data: {
-          id: randomUUID(),
-          userId: user.id,
-          tokenHash: await hashSessionToken(token),
-          createdAt: at,
-          expiresAt: new Date(at.getTime() + PASSWORD_RESET_TTL_MS),
-        },
-      });
-      // Same transaction as the token (ADR 0003): a mail is requested exactly when its link
-      // exists. The raw token leaves only inside the event.
-      const id = randomUUID();
-      await tx.identityOutboxEvent.create({
-        data: {
-          id,
-          aggregateType: "user",
-          aggregateId: user.id,
-          eventType: PASSWORD_RESET_REQUESTED,
-          payload: {
-            id,
-            type: PASSWORD_RESET_REQUESTED,
-            version: 1,
-            occurredAt: at.toISOString(),
-            correlationId: randomUUID(),
-            causationId: null,
-            payload: {
-              userId: user.id,
-              email: user.email,
-              link: `/${locale}/reset-password?token=${token}`,
-            },
-          },
-        },
-      });
-    });
-  }
-
   /** Settles an attempt best effort, as a sign-in does: an unsettled one lapses on its own. */
   async function settle(step: () => Promise<void>): Promise<void> {
     try {
@@ -197,7 +144,13 @@ export function createPasswordService({
     }: { readonly currentPassword: string; readonly newPassword: string },
     deadline: Date,
   ): Promise<void> {
-    if (!(await hasher.verify(user.passwordHash, currentPassword))) {
+    const right = await hasher.verify(user.passwordHash, currentPassword);
+    // Checked before the second argon2: a verdict reached past the reservation is withheld anyway,
+    // so hashing the new password then would only spend work on a change that cannot commit.
+    if (now() >= deadline) {
+      throw new PasswordChangeLapsedError();
+    }
+    if (!right) {
       throw new InvalidCredentialsError();
     }
     const passwordHash = await hasher.hash(newPassword);
@@ -228,28 +181,42 @@ export function createPasswordService({
 
   return {
     async requestReset(email, locale) {
-      const user = await db().user.findUnique({ where: { email: normalizeEmail(email) } });
-      if (user === null) {
-        return;
-      }
-      try {
-        await issueResetLink(user, locale);
-      } catch (error) {
-        // Answered as for an unknown address: an error only a known address can meet would tell
-        // the two apart. Logged with the user id only, never the address, the token or the link.
-        logger.error(
-          { userId: user.id, err: error instanceof Error ? error.name : "unknown" },
-          "password reset link not issued",
-        );
-        return;
-      }
-      logger.info({ userId: user.id }, "password reset link issued");
+      // The same single insert for every address, known, unknown or malformed: the request path
+      // never reads the account, so neither its answer nor its timing can tell them apart. The
+      // event is the durable hand-off to the background step (ADR 0003); its address is kept only
+      // as long as the outbox and the stream keep events.
+      const id = randomUUID();
+      const correlationId = randomUUID();
+      // Checked against the contract before it is written: an event its consumer cannot parse would
+      // only be dead-lettered, so the producer refuses it here instead.
+      const payload = userPasswordResetRequestReceivedPayloadSchema.parse({
+        email: normalizeEmail(email),
+        locale,
+      });
+      await db().identityOutboxEvent.create({
+        data: {
+          id,
+          aggregateType: "password_reset_request",
+          aggregateId: id,
+          eventType: PASSWORD_RESET_REQUEST_RECEIVED,
+          payload: {
+            id,
+            type: PASSWORD_RESET_REQUEST_RECEIVED,
+            version: 1,
+            occurredAt: now().toISOString(),
+            correlationId,
+            causationId: null,
+            payload,
+          },
+        },
+      });
+      logger.info({ correlationId }, "password reset request recorded");
     },
 
     async reset(token, password) {
       // Before anything else: the procedure needs no sign-in, so this limit is what bounds the
       // lookups and argon2 hashes one address can make the server do.
-      await limited(() => limits.beforePasswordReset(now()));
+      await limited(() => limits.beforePasswordReset());
       if (!TOKEN_SHAPE.test(token)) {
         throw new TokenInvalidError();
       }
@@ -306,15 +273,18 @@ export function createPasswordService({
       } catch (error) {
         if (
           error instanceof InvalidCredentialsError ||
-          error instanceof PasswordChangeLapsedError
+          error instanceof PasswordChangeLapsedError ||
+          // An ended session found only past the reservation is lapsed too: past it no domain
+          // refusal's verdict reaches the client.
+          (error instanceof AuthRequiredError && now() >= attempt.expiresAt)
         ) {
-          // A lapsed right password is settled exactly as a wrong one, so neither the answer nor
-          // the limits' next refusal tells them apart; counting it as a failure errs towards the
-          // limit, never past it.
+          // A lapsed attempt is settled exactly as a wrong password, so neither the answer nor
+          // the limits' next refusal tells a right one from a wrong one; counting it as a failure
+          // errs towards the limit, never past it.
           await limited(() => attempt.failed(now()));
           // Past its reservation the limits no longer count this attempt, so its verdict is
           // withheld, or the limit would no longer bound the guesses answered.
-          if (error instanceof PasswordChangeLapsedError || now() >= attempt.expiresAt) {
+          if (!(error instanceof InvalidCredentialsError) || now() >= attempt.expiresAt) {
             logger.info({ userId }, "password change refused: it outlived its sign-in reservation");
             throw new PasswordChangeLapsedError();
           }

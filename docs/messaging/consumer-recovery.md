@@ -33,7 +33,8 @@ pnpm --filter @ticketarena/worker consumer:recover --consumer <durable name> [--
 The consumer is one of the worker's durables (`payment`, `payment-refund`, `booking-saga`,
 `booking-saga-failed`, `booking-saga-refunded`, `notification`, `notification-cancelled`,
 `notification-expired`, `notification-refund-requested`, `notification-refunded`,
-`notification-verification`, `notification-password-reset`). The script uses that
+`notification-verification`, `notification-password-reset`, and Identity's
+`identity-password-reset-request`). The script uses that
 consumer's own filter subject and its own service's `processed_messages`. An unknown name is refused,
 and the error lists the valid ones. The script deletes the durable if it exists and creates it again
 with the worker's settings. It prints the rule it used and the first stream sequence the consumer

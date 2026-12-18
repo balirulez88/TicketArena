@@ -38,4 +38,5 @@ number sequentially, and never rewrite an accepted decision; supersede it with a
 | [0029](0029-locale-prefixed-routes-with-next-intl.md)           | Locale-prefixed public routes with next-intl                    | Accepted                                  |
 | [0030](0030-catalog-read-through-cache.md)                      | Catalog read-through cache with an expiry, no invalidation      | Accepted                                  |
 | [0031](0031-utc-storage-venue-local-time.md)                    | Event times stored in UTC, shown in the venue's time zone       | Accepted                                  |
-| [0032](0032-own-database-sessions-and-argon2id.md)              | Own database sessions, argon2id, and two cookies (amends 0012)  | Accepted                                  |
+| [0032](0032-own-database-sessions-and-argon2id.md)              | Own database sessions, argon2id, and two cookies (amends 0012)  | Accepted; one line amended by 0033        |
+| [0033](0033-identity-reset-intake-runs-in-the-worker.md)        | Identity's reset intake runs in the worker (amends 0032)        | Accepted                                  |

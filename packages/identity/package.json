@@ -1,0 +1,18 @@
+{
+  "name": "@ticketarena/identity",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Identity service's code that the web app and the worker share: tokens, the user lock, and issuing a requested password reset link.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@ticketarena/contracts": "workspace:*",
+    "@ticketarena/db": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "typescript": "6.0.3"
+  }
+}

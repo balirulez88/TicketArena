@@ -11,10 +11,12 @@ import {
   paymentRefundRequestedPayloadSchema,
   paymentSucceededPayloadSchema,
   userPasswordResetRequestedPayloadSchema,
+  userPasswordResetRequestReceivedPayloadSchema,
   userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import type { ConsumerRunnerOptions, MessageSchema } from "@ticketarena/messaging";
+import { createPasswordResetRequestHandler } from "./identity/password-reset-request-handler.js";
 import {
   createMockNotificationProvider,
   createNotificationHandler,
@@ -45,6 +47,9 @@ const ENVELOPE_SCHEMAS = {
   "ta.user.password_reset_requested": {
     1: envelopeSchema(userPasswordResetRequestedPayloadSchema),
   },
+  "ta.user.password_reset_request_received": {
+    1: envelopeSchema(userPasswordResetRequestReceivedPayloadSchema),
+  },
 } satisfies Record<string, Readonly<Record<number, MessageSchema>>>;
 
 type ConsumedSubject = keyof typeof ENVELOPE_SCHEMAS;
@@ -73,7 +78,8 @@ export interface ServiceConsumerDeps {
  * (payment results and refunds), then mock Notification for confirmations, cancellations,
  * expiries, refunds initiated and completed (spec: Messaging), email confirmation links
  * (identity's `user.verification_requested`) and password reset links
- * (`user.password_reset_requested`).
+ * (`user.password_reset_requested`); and Identity's own background step that issues the reset link
+ * a recorded request asks for (`user.password_reset_request_received`).
  */
 export function createServiceConsumers(
   deps: ServiceConsumerDeps,
@@ -172,6 +178,12 @@ export function createServiceConsumers(
       consumer: "notification-password-reset",
       ...subscribedTo("ta.user.password_reset_requested"),
       ...notificationSteps,
+    },
+    {
+      service: "identity",
+      consumer: "identity-password-reset-request",
+      ...subscribedTo("ta.user.password_reset_request_received"),
+      handler: createPasswordResetRequestHandler({ clock: deps.clock, ...loggerOption }),
     },
   ];
 }

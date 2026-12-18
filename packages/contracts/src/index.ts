@@ -25,6 +25,10 @@ export { type PaymentRefundedPayload, paymentRefundedPayloadSchema } from "./pay
 export { type PaymentSucceededPayload, paymentSucceededPayloadSchema } from "./payment-succeeded";
 export { type SeatHeldPayload, seatHeldPayloadSchema } from "./seat-held";
 export {
+  type UserPasswordResetRequestReceivedPayload,
+  userPasswordResetRequestReceivedPayloadSchema,
+} from "./user-password-reset-request-received";
+export {
   type UserPasswordResetRequestedPayload,
   userPasswordResetRequestedPayloadSchema,
 } from "./user-password-reset-requested";

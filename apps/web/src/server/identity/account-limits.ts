@@ -16,14 +16,20 @@ export const SIGN_IN_EMAIL_SPACING_MS = MINUTE_MS;
 export const SIGN_IN_EMAIL_QUIET_MS = 15 * MINUTE_MS;
 export const REGISTRATIONS_PER_ADDRESS = 5;
 export const REGISTRATION_WINDOW_MS = 60 * MINUTE_MS;
-/** Password reset requests: this many per email and per address in one window. */
+/** Password reset requests: this many per email and per address within any sliding window. */
 export const RESET_REQUESTS_PER_EMAIL = 3;
 export const RESET_REQUESTS_PER_ADDRESS = 10;
 export const RESET_REQUEST_WINDOW_MS = 60 * MINUTE_MS;
+/**
+ * Reset link redemptions: this many per address within any sliding window. Each one that finds a
+ * usable link costs an argon2 hash, and the procedure needs no sign-in.
+ */
+export const PASSWORD_RESETS_PER_ADDRESS = 10;
+export const PASSWORD_RESET_WINDOW_MS = 15 * MINUTE_MS;
 
 /**
- * A sign-in, registration, password reset request or confirmation resend refused by its rate limit; `retryAfterMs` is when
- * the window that refused it ends.
+ * A request refused by its rate limit (sign-in, registration, password reset request or
+ * redemption, password change, confirmation resend); `retryAfterMs` is when it may be let through.
  */
 export class RateLimitedError extends Error {
   readonly code = "RATE_LIMITED";
@@ -31,6 +37,17 @@ export class RateLimitedError extends Error {
   constructor(readonly retryAfterMs: number) {
     super(`RATE_LIMITED: too many requests; retry in ${retryAfterMs} ms`);
     this.name = "RateLimitedError";
+  }
+}
+
+/**
+ * The limits could not answer: their store is unreachable or not configured. The request is refused
+ * (fail closed) without a domain code, as an outage is nothing the client can act on.
+ */
+export class AccountLimitsUnavailableError extends Error {
+  constructor(options?: ErrorOptions) {
+    super("Account requests are unavailable right now; try again later", options);
+    this.name = "AccountLimitsUnavailableError";
   }
 }
 
@@ -53,7 +70,7 @@ export interface SignInAttempt {
 }
 
 /**
- * The sign-in, registration and password reset request limits of one request's client address. Each step throws
+ * The account limits of one request's client address. Each step throws
  * `RateLimitedError` when the limit refuses, and rejects with any other error when the store cannot
  * be reached or is not configured: the caller must then refuse the request (fail closed).
  */
@@ -70,6 +87,8 @@ export interface AccountLimits {
    * whether or not the email has an account, so the limit itself tells nothing about that.
    */
   beforeResetRequest(email: string, at: Date): Promise<void>;
+  /** Before a reset link is redeemed (before the token is even looked up); counts the address. */
+  beforePasswordReset(at: Date): Promise<void>;
 }
 
 /** Binds the limits to the client address of a request with these headers. */
@@ -220,34 +239,30 @@ redis.call('HINCRBY', KEYS[1], 'count', 1)
 return 0
 `;
 
-// KEYS: email requests {start, count}, address requests {start, count}. ARGV: now, email limit,
-// address limit, window. Both fixed windows are checked before either is counted, so a request one
-// of them refuses uses up neither: a flood for one victim's email cannot also spend the address's
-// allowance, nor the other way round.
-const BEFORE_RESET_REQUEST = `
+// KEYS: one sorted set per limited key, each member a counted request scored by its time. ARGV:
+// now, window, member, then each key's limit. A sliding log: a request is let through when every
+// key holds fewer than its limit of requests younger than the window, so no burst at a window's
+// edge can double the allowance. All keys are checked before any is written, so a request one of
+// them refuses is recorded in none: a flood for one victim's email cannot also spend the address's
+// allowance, nor the other way round. The reply is the wait until the oldest refusing request ages
+// out.
+const SLIDING_LOG = `
 local now = tonumber(ARGV[1])
-local window = tonumber(ARGV[4])
+local window = tonumber(ARGV[2])
 local wait = 0
-local fresh = {}
 for i, key in ipairs(KEYS) do
-  local state = redis.call('HMGET', key, 'start', 'count')
-  local start = tonumber(state[1])
-  if start == nil or now - start >= window then
-    fresh[i] = true
-  elseif tonumber(state[2]) >= tonumber(ARGV[i + 1]) then
-    wait = math.max(wait, start + window - now)
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+  if redis.call('ZCARD', key) >= tonumber(ARGV[i + 3]) then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    wait = math.max(wait, tonumber(oldest[2]) + window - now)
   end
 end
 if wait > 0 then
   return wait
 end
 for i, key in ipairs(KEYS) do
-  if fresh[i] then
-    redis.call('HSET', key, 'start', ARGV[1], 'count', 1)
-    redis.call('PEXPIRE', key, window)
-  else
-    redis.call('HINCRBY', key, 'count', 1)
-  end
+  redis.call('ZADD', key, now, ARGV[3])
+  redis.call('PEXPIRE', key, window)
 end
 return 0
 `;
@@ -337,19 +352,31 @@ export function createAccountLimits({
         );
       },
       async beforeResetRequest(email, at) {
+        // Key names of their own: the fixed-window hashes the earlier names held would fail a
+        // sorted-set command until they expired.
         refuseUnlessZero(
           await run(
-            BEFORE_RESET_REQUEST,
+            SLIDING_LOG,
             [
-              `${prefix}account:rate:reset-email:${digest(normalizeEmail(email))}`,
-              `${prefix}account:rate:reset-address:${address}`,
+              `${prefix}account:rate:reset-request-email:${digest(normalizeEmail(email))}`,
+              `${prefix}account:rate:reset-request-address:${address}`,
             ],
             [
               at.getTime(),
+              RESET_REQUEST_WINDOW_MS,
+              randomUUID(),
               RESET_REQUESTS_PER_EMAIL,
               RESET_REQUESTS_PER_ADDRESS,
-              RESET_REQUEST_WINDOW_MS,
             ],
+          ),
+        );
+      },
+      async beforePasswordReset(at) {
+        refuseUnlessZero(
+          await run(
+            SLIDING_LOG,
+            [`${prefix}account:rate:password-reset-address:${address}`],
+            [at.getTime(), PASSWORD_RESET_WINDOW_MS, randomUUID(), PASSWORD_RESETS_PER_ADDRESS],
           ),
         );
       },

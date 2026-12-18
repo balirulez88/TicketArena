@@ -290,6 +290,80 @@ describe("account.requestPasswordReset", () => {
       expect(await sameUser.client.session.whoami.query()).toMatchObject({ kind: "user", userId });
     },
   );
+
+  test("the per-email window slides: three requests at t0, +40 and +50 minutes; a 4th at +61 minutes is accepted, a 5th at +62 is RATE_LIMITED", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = new Date("2027-03-04T10:00:00.000Z").getTime();
+    const newBrowser = server();
+    const email = uniqueEmail();
+    const requestAt = async (minutes: number, address: string) => {
+      vi.setSystemTime(t0 + minutes * MINUTE_MS);
+      return (await newBrowser(address)).client.account.requestPasswordReset.mutate({ email });
+    };
+
+    await requestAt(0, "198.51.100.30");
+    await requestAt(40, "198.51.100.31");
+    await requestAt(50, "198.51.100.32");
+    await requestAt(61, "198.51.100.33");
+    const limited = await rejectionOf<AppRouter>(requestAt(62, "198.51.100.34"));
+
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+    // The request at +40 minutes is the oldest left; it ages out at +100.
+    expect(limited.data?.retryAfterMs).toBe(38 * MINUTE_MS);
+  });
+
+  test("the per-IP window slides: one request at t0 and nine at +50 minutes; an 11th at +61 minutes is accepted, a 12th at +62 is RATE_LIMITED", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = new Date("2027-03-05T10:00:00.000Z").getTime();
+    const browser = await server()("203.0.113.42");
+    const requestAt = (minutes: number) => {
+      vi.setSystemTime(t0 + minutes * MINUTE_MS);
+      return browser.client.account.requestPasswordReset.mutate({ email: uniqueEmail() });
+    };
+
+    await requestAt(0);
+    for (let request = 0; request < 9; request += 1) {
+      await requestAt(50);
+    }
+    await requestAt(61);
+    const limited = await rejectionOf<AppRouter>(requestAt(62));
+
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+  });
+
+  test("a known email whose request fails while it is processed answers as an unknown email, and the error is logged without the email, token or link", async () => {
+    const newBrowser = server();
+    const { email, userId } = await registered(newBrowser);
+    const unknown = await (await newBrowser()).client.account.requestPasswordReset.mutate({
+      email: uniqueEmail(),
+    });
+    // A real write failure in Postgres, on this user's reset link only.
+    const failing = `fail_reset_${userId.replaceAll("-", "")}`;
+    await db().$executeRawUnsafe(
+      `CREATE FUNCTION ${failing}() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN RAISE EXCEPTION 'injected write failure'; END $$`,
+    );
+    await db().$executeRawUnsafe(
+      `CREATE TRIGGER ${failing} BEFORE INSERT ON "identity"."password_reset_tokens" FOR EACH ROW
+       WHEN (NEW."userId" = '${userId}'::uuid) EXECUTE FUNCTION ${failing}()`,
+    );
+    logLines = [];
+    try {
+      const known = await (await newBrowser()).client.account.requestPasswordReset.mutate({
+        email,
+      });
+
+      expect(known).toEqual(unknown);
+    } finally {
+      await db().$executeRawUnsafe(`DROP TRIGGER ${failing} ON "identity"."password_reset_tokens"`);
+      await db().$executeRawUnsafe(`DROP FUNCTION ${failing}()`);
+    }
+    expect(await resetsOf(userId)).toEqual([]);
+    const errors = logLines.filter((line) => line.includes("password reset link not issued"));
+    expect(errors).toHaveLength(1);
+    expect(errors.join("")).not.toContain(email);
+    expect(errors.join("")).not.toContain("reset-password");
+  });
 });
 
 describe("account.resetPassword", () => {
@@ -336,19 +410,24 @@ describe("account.resetPassword", () => {
     const { email, userId } = await registered(newBrowser);
     await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
     const token = await latestResetToken(userId);
-    const [first, second] = [await newBrowser(), await newBrowser()];
+    const [first, second] = [await newBrowser(), await newBrowser("198.51.100.2")];
 
-    const outcomes = await Promise.allSettled([
-      first.client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
-      second.client.account.resetPassword.mutate({ token, password: `${NEW_PASSWORD} two` }),
-    ]);
+    // Both redemptions passed the token check and wait on the user row before either may decide.
+    const outcomes = await whileUserRowLocked(db, userId, async (enqueue) => ({
+      won: await enqueue(
+        first.client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
+      ),
+      lost: await enqueue(
+        rejectionOf<AppRouter>(
+          second.client.account.resetPassword.mutate({ token, password: `${NEW_PASSWORD} two` }),
+        ),
+      ),
+    }));
 
-    const won = outcomes.findIndex((outcome) => outcome.status === "fulfilled");
-    expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
-    const refused = outcomes.find((outcome) => outcome.status === "rejected");
-    expectTokenInvalid(await rejectionOf<AppRouter>(Promise.reject(refused?.reason)));
-    const winner = won === 0 ? NEW_PASSWORD : `${NEW_PASSWORD} two`;
-    expect(await passwordWorks(newBrowser, email, winner)).toBe(true);
+    await outcomes.won();
+    expectTokenInvalid(await outcomes.lost());
+    expect(await passwordWorks(newBrowser, email, NEW_PASSWORD)).toBe(true);
+    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} two`)).toBe(false);
   });
 
   test("two concurrent redemptions of an already used token are both TOKEN_INVALID", async () => {
@@ -433,6 +512,85 @@ describe("account.resetPassword", () => {
         (await newBrowser()).client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
       ),
     );
+  });
+
+  test("the 11th redemption from one IP within 15 minutes is RATE_LIMITED, even with a valid token; another IP is unaffected", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = new Date("2027-03-06T10:00:00.000Z").getTime();
+    vi.setSystemTime(start);
+    const newBrowser = server();
+    const { email, userId } = await registered(newBrowser);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+    const token = await latestResetToken(userId);
+    const guesser = await newBrowser("203.0.113.50");
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      vi.setSystemTime(start + attempt * MINUTE_MS);
+      expectTokenInvalid(
+        await rejectionOf<AppRouter>(
+          guesser.client.account.resetPassword.mutate({
+            token: "A".repeat(43),
+            password: NEW_PASSWORD,
+          }),
+        ),
+      );
+    }
+
+    vi.setSystemTime(start + 15 * MINUTE_MS - 1);
+    const limited = await rejectionOf<AppRouter>(
+      guesser.client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
+    );
+
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+    expect(limited.data?.retryAfterMs).toBe(1);
+    await (await newBrowser("203.0.113.51")).client.account.resetPassword.mutate({
+      token,
+      password: NEW_PASSWORD,
+    });
+    expect(await passwordWorks(newBrowser, email, NEW_PASSWORD)).toBe(true);
+  });
+
+  test("while the rate-limit store is down a redemption is refused without a domain code, and the link stays usable", async () => {
+    const up = server();
+    const { email, userId } = await registered(up);
+    await (await up()).client.account.requestPasswordReset.mutate({ email });
+    const token = await latestResetToken(userId);
+    const down = server({ ...deployed(), UPSTASH_REDIS_REST_URL: await refusedUrl() });
+
+    const refusal = await rejectionOf<AppRouter>(
+      (await down()).client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
+    );
+
+    expect(refusal.data?.code).toBe("SERVICE_UNAVAILABLE");
+    expect(refusal.data?.domainCode).toBeUndefined();
+    await (await up()).client.account.resetPassword.mutate({ token, password: NEW_PASSWORD });
+  });
+
+  test("a browser signed in to the reset account loses its ta_auth; one signed in to another account keeps it", async () => {
+    const newBrowser = server();
+    const reset = await registered(newBrowser);
+    const other = await registered(newBrowser);
+    const otherCookie = other.browser.jar.get("ta_auth");
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email: reset.email });
+
+    await other.browser.client.account.resetPassword.mutate({
+      token: await latestResetToken(reset.userId),
+      password: NEW_PASSWORD,
+    });
+
+    expect(other.browser.jar.get("ta_auth")).toBe(otherCookie);
+    expect(await other.browser.client.session.whoami.query()).toMatchObject({
+      kind: "user",
+      userId: other.userId,
+    });
+
+    const own = await signedIn(newBrowser, reset.email, NEW_PASSWORD);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email: reset.email });
+    await own.client.account.resetPassword.mutate({
+      token: await latestResetToken(reset.userId),
+      password: `${NEW_PASSWORD} again`,
+    });
+
+    expect(own.jar.has("ta_auth")).toBe(false);
   });
 });
 
@@ -541,21 +699,26 @@ describe("two reset tokens A and B of one user", () => {
 
   test("concurrent redemptions of A and B: exactly one succeeds, the other is TOKEN_INVALID, and the password is the winner's", async () => {
     const newBrowser = server();
-    const { email, a, b } = await twoTokens(newBrowser);
-    const [first, second] = [await newBrowser(), await newBrowser()];
+    const { email, userId, a, b } = await twoTokens(newBrowser);
+    const [first, second] = [await newBrowser(), await newBrowser("198.51.100.2")];
 
-    const outcomes = await Promise.allSettled([
-      first.client.account.resetPassword.mutate({ token: a, password: `${NEW_PASSWORD} a` }),
-      second.client.account.resetPassword.mutate({ token: b, password: `${NEW_PASSWORD} b` }),
-    ]);
+    // A's redemption queues on the user row first, B's second: A commits, and B, deciding only
+    // after it, finds its link invalidated.
+    const outcomes = await whileUserRowLocked(db, userId, async (enqueue) => ({
+      a: await enqueue(
+        first.client.account.resetPassword.mutate({ token: a, password: `${NEW_PASSWORD} a` }),
+      ),
+      b: await enqueue(
+        rejectionOf<AppRouter>(
+          second.client.account.resetPassword.mutate({ token: b, password: `${NEW_PASSWORD} b` }),
+        ),
+      ),
+    }));
 
-    expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
-    const refused = outcomes.find((outcome) => outcome.status === "rejected");
-    expectTokenInvalid(await rejectionOf<AppRouter>(Promise.reject(refused?.reason)));
-    const winner = outcomes[0]?.status === "fulfilled" ? "a" : "b";
-    const loser = winner === "a" ? "b" : "a";
-    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} ${winner}`)).toBe(true);
-    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} ${loser}`)).toBe(false);
+    await outcomes.a();
+    expectTokenInvalid(await outcomes.b());
+    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} a`)).toBe(true);
+    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} b`)).toBe(false);
   });
 });
 
@@ -615,6 +778,58 @@ describe("account.changePassword", () => {
     expect(refusal.message).toContain("newPassword");
   });
 
+  test("after five wrong current passwords a change within the minute is RATE_LIMITED, even with the right one; a minute after the last failure it is let through", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = new Date("2027-03-07T10:00:00.000Z").getTime();
+    vi.setSystemTime(start);
+    const newBrowser = server();
+    const { browser } = await registered(newBrowser);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const refusal = await rejectionOf<AppRouter>(
+        browser.client.account.changePassword.mutate({
+          currentPassword: "not the password at all",
+          newPassword: NEW_PASSWORD,
+        }),
+      );
+      expect(refusal.data).toMatchObject({ domainCode: "INVALID_CREDENTIALS" });
+    }
+
+    vi.setSystemTime(start + MINUTE_MS - 1);
+    const limited = await rejectionOf<AppRouter>(
+      browser.client.account.changePassword.mutate({
+        currentPassword: PASSWORD,
+        newPassword: NEW_PASSWORD,
+      }),
+    );
+
+    expect(limited.data).toMatchObject({ code: "TOO_MANY_REQUESTS", domainCode: "RATE_LIMITED" });
+    vi.setSystemTime(start + MINUTE_MS);
+    await browser.client.account.changePassword.mutate({
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+  });
+
+  test("while the rate-limit store is down a change is refused without a domain code and the password stays", async () => {
+    const up = server();
+    const { browser, email } = await registered(up);
+    const down = await presenting(
+      server({ ...deployed(), UPSTASH_REDIS_REST_URL: await refusedUrl() }),
+      browser.jar.get("ta_auth") ?? "",
+    );
+
+    const refusal = await rejectionOf<AppRouter>(
+      down.client.account.changePassword.mutate({
+        currentPassword: PASSWORD,
+        newPassword: NEW_PASSWORD,
+      }),
+    );
+
+    expect(refusal.data?.code).toBe("SERVICE_UNAVAILABLE");
+    expect(refusal.data?.domainCode).toBeUndefined();
+    expect(await passwordWorks(up, email, PASSWORD)).toBe(true);
+  });
+
   test("a guest's change is AUTH_REQUIRED", async () => {
     const browser = await server()();
 
@@ -663,6 +878,95 @@ describe("account.signOutEverywhere", () => {
     const refusal = await rejectionOf<AppRouter>(browser.client.account.signOutEverywhere.mutate());
 
     expect(refusal.data).toMatchObject({ code: "UNAUTHORIZED", domainCode: "AUTH_REQUIRED" });
+  });
+});
+
+describe("a password change or sign-out everywhere queued behind another change of the account", () => {
+  const changeTo = (browser: Browser, newPassword = `${NEW_PASSWORD} change`) =>
+    rejectionOf<AppRouter>(
+      browser.client.account.changePassword.mutate({ currentPassword: PASSWORD, newPassword }),
+    );
+
+  test("a change behind a sign-out of its own session is AUTH_REQUIRED and the password stays", async () => {
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+    const sameSession = await presenting(newBrowser, browser.jar.get("ta_auth") ?? "");
+
+    const { signOut, change } = await whileUserRowLocked(db, userId, async (enqueue) => ({
+      signOut: await enqueue(browser.client.account.signOut.mutate()),
+      change: await enqueue(changeTo(sameSession)),
+    }));
+
+    await signOut();
+    expect((await change()).data).toMatchObject({
+      code: "UNAUTHORIZED",
+      domainCode: "AUTH_REQUIRED",
+    });
+    expect(await passwordWorks(newBrowser, email, PASSWORD)).toBe(true);
+    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} change`)).toBe(false);
+  });
+
+  test("a sign-out everywhere behind a sign-out of its own session is AUTH_REQUIRED and ends no other session", async () => {
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+    const phone = await signedIn(newBrowser, email);
+    const sameSession = await presenting(newBrowser, browser.jar.get("ta_auth") ?? "");
+
+    const { signOut, everywhere } = await whileUserRowLocked(db, userId, async (enqueue) => ({
+      signOut: await enqueue(browser.client.account.signOut.mutate()),
+      everywhere: await enqueue(
+        rejectionOf<AppRouter>(sameSession.client.account.signOutEverywhere.mutate()),
+      ),
+    }));
+
+    await signOut();
+    expect((await everywhere()).data).toMatchObject({
+      code: "UNAUTHORIZED",
+      domainCode: "AUTH_REQUIRED",
+    });
+    expect(await phone.client.session.whoami.query()).toMatchObject({ kind: "user", userId });
+  });
+
+  test("a change behind a reset is INVALID_CREDENTIALS and the reset's password stays", async () => {
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+    const token = await latestResetToken(userId);
+    const mailClient = await newBrowser();
+
+    const { reset, change } = await whileUserRowLocked(db, userId, async (enqueue) => ({
+      reset: await enqueue(
+        mailClient.client.account.resetPassword.mutate({ token, password: NEW_PASSWORD }),
+      ),
+      change: await enqueue(changeTo(browser)),
+    }));
+
+    await reset();
+    expect((await change()).data).toMatchObject({
+      code: "FORBIDDEN",
+      domainCode: "INVALID_CREDENTIALS",
+    });
+    expect(await passwordWorks(newBrowser, email, NEW_PASSWORD)).toBe(true);
+    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} change`)).toBe(false);
+  });
+
+  test("a change behind a sign-out everywhere is AUTH_REQUIRED and the password stays", async () => {
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+    const phone = await signedIn(newBrowser, email);
+
+    const { everywhere, change } = await whileUserRowLocked(db, userId, async (enqueue) => ({
+      everywhere: await enqueue(phone.client.account.signOutEverywhere.mutate()),
+      change: await enqueue(changeTo(browser)),
+    }));
+
+    await everywhere();
+    expect((await change()).data).toMatchObject({
+      code: "UNAUTHORIZED",
+      domainCode: "AUTH_REQUIRED",
+    });
+    expect(await passwordWorks(newBrowser, email, PASSWORD)).toBe(true);
+    expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} change`)).toBe(false);
   });
 });
 

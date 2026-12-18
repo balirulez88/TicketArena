@@ -1,7 +1,11 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { routing } from "../../i18n/routing";
-import { RateLimitedError, type SignInAttempt } from "../identity/account-limits";
+import {
+  AccountLimitsUnavailableError,
+  RateLimitedError,
+  type SignInAttempt,
+} from "../identity/account-limits";
 import {
   type AccountService,
   createAccountService,
@@ -82,7 +86,12 @@ function emailConfirmationFor(ctx: TRPCContext): EmailConfirmationService {
 }
 
 function passwordServiceFor(ctx: TRPCContext): PasswordService {
-  return createPasswordService({ db: ctx.db, now: ctx.now, logger: ctx.logger });
+  return createPasswordService({
+    db: ctx.db,
+    now: ctx.now,
+    logger: ctx.logger,
+    limits: ctx.accountLimits,
+  });
 }
 
 /** The signed-in user's id; a guest is refused with `AUTH_REQUIRED`. */
@@ -116,18 +125,25 @@ async function limitStep<T>(ctx: TRPCContext, step: () => Promise<T>): Promise<T
   try {
     return await step();
   } catch (error) {
-    if (error instanceof RateLimitedError) {
-      throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: error.message, cause: error });
-    }
-    ctx.logger.error(
-      { err: error instanceof Error ? error.message : String(error) },
-      "account request refused: the rate limiter is unavailable",
-    );
-    throw new TRPCError({
-      code: "SERVICE_UNAVAILABLE",
-      message: "Account requests are unavailable right now; try again later",
-    });
+    throw limitRefusal(ctx, error);
   }
+}
+
+/** The answer to a request its limits refused (`RateLimitedError`) or could not check (any other). */
+function limitRefusal(ctx: TRPCContext, error: unknown): TRPCError {
+  if (error instanceof RateLimitedError) {
+    return new TRPCError({ code: "TOO_MANY_REQUESTS", message: error.message, cause: error });
+  }
+  const cause = error instanceof AccountLimitsUnavailableError ? error.cause : error;
+  ctx.logger.error(
+    { err: cause instanceof Error ? cause.message : String(cause) },
+    "account request refused: the rate limiter is unavailable",
+  );
+  // No cause: an outage has no domain code, and its detail stays in the server log.
+  return new TRPCError({
+    code: "SERVICE_UNAVAILABLE",
+    message: "Account requests are unavailable right now; try again later",
+  });
 }
 
 /**
@@ -230,7 +246,14 @@ export const accountRouter = createTRPCRouter({
    * Revokes every session of the signed-in user, this browser's included, and clears its cookie.
    */
   signOutEverywhere: publicProcedure.mutation(async ({ ctx }) => {
-    await accountServiceFor(ctx).signOutEverywhere(signedInUser(ctx));
+    try {
+      await accountServiceFor(ctx).signOutEverywhere(signedInUser(ctx), ctx.authCookie.presented);
+    } catch (error) {
+      if (error instanceof AuthRequiredError) {
+        throw authRequired(error);
+      }
+      throw error;
+    }
     ctx.authCookie.clear();
   }),
 
@@ -246,24 +269,32 @@ export const accountRouter = createTRPCRouter({
     }),
 
   /**
-   * Redeems a reset link: sets the password and ends every session of the user. Needs no sign-in;
-   * a cookie this browser held belongs to an ended session, so it is cleared too.
+   * Redeems a reset link: sets the password and ends every session of the user. Needs no sign-in,
+   * and is limited per address (fail closed). When this browser was signed in to that user, its
+   * cookie now names an ended session and is cleared; a sign-in to another account is kept.
    */
   resetPassword: publicProcedure.input(resetPasswordInput).mutation(async ({ ctx, input }) => {
+    let userId: string;
     try {
-      await passwordServiceFor(ctx).reset(input.token, input.password);
+      userId = await passwordServiceFor(ctx).reset(input.token, input.password);
     } catch (error) {
       if (error instanceof TokenInvalidError) {
         throw tokenInvalid(error);
       }
+      if (error instanceof RateLimitedError || error instanceof AccountLimitsUnavailableError) {
+        throw limitRefusal(ctx, error);
+      }
       throw error;
     }
-    if (ctx.authCookie.presented !== undefined) {
+    if (ctx.principal.kind === "user" && ctx.principal.userId === userId) {
       ctx.authCookie.clear();
     }
   }),
 
-  /** The signed-in user's new password; their other sessions end, this one keeps working. */
+  /**
+   * The signed-in user's new password; their other sessions end, this one keeps working. A wrong
+   * current password counts against the sign-in limits of the user's email (fail closed).
+   */
   changePassword: publicProcedure.input(changePasswordInput).mutation(async ({ ctx, input }) => {
     const userId = signedInUser(ctx);
     try {
@@ -275,6 +306,9 @@ export const accountRouter = createTRPCRouter({
       }
       if (error instanceof AuthRequiredError) {
         throw authRequired(error);
+      }
+      if (error instanceof RateLimitedError || error instanceof AccountLimitsUnavailableError) {
+        throw limitRefusal(ctx, error);
       }
       throw error;
     }

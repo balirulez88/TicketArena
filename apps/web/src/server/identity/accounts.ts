@@ -1,14 +1,16 @@
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import type { Locale } from "../../i18n/routing";
-import { issueConfirmation } from "./email-confirmation";
+import { AuthRequiredError, issueConfirmation } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
 import {
   createSession,
   type IssuedSession,
+  lockLiveSession,
   lockUser,
   revokeSession,
   revokeUserSessions,
+  sessionOwner,
 } from "./user-sessions";
 
 /**
@@ -95,8 +97,11 @@ export interface AccountService {
   ): Promise<SignedIn>;
   /** Revokes the presented session; a missing, unknown or ended one is a no-op. */
   signOut(presentedToken: string | undefined): Promise<void>;
-  /** Revokes every session of the user, the caller's own included. */
-  signOutEverywhere(userId: string): Promise<void>;
+  /**
+   * Revokes every session of the user, the caller's own (`presentedToken`) included;
+   * `AuthRequiredError` and nothing changed when that session has ended meanwhile.
+   */
+  signOutEverywhere(userId: string, presentedToken: string | undefined): Promise<void>;
 }
 
 export interface AccountServiceConfig {
@@ -167,16 +172,30 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
     },
 
     async signOut(presentedToken) {
-      await revokeSession(db(), presentedToken, now());
+      await db().$transaction(async (tx) => {
+        const owner = await sessionOwner(tx, presentedToken);
+        if (owner === undefined) {
+          return;
+        }
+        // Under its user's row lock like every other session writer, so a password change or a
+        // sign-out everywhere that checks this session under the lock is ordered against it.
+        await lockUser(tx, owner);
+        await revokeSession(tx, presentedToken, now());
+      });
       logger.info({}, "signed out");
     },
 
-    async signOutEverywhere(userId) {
+    async signOutEverywhere(userId, presentedToken) {
       await db().$transaction(async (tx) => {
-        // The user row lock orders this against a password change of the user, which takes it
-        // first too: a change never commits from a session this has already ended.
         await lockUser(tx, userId);
-        await revokeUserSessions(tx, userId, now());
+        // The user was resolved from the session before this waited for the lock: a sign-out, a
+        // reset or another sign-out everywhere that committed meanwhile ended it, and a request
+        // must not act from an ended session.
+        const at = now();
+        if (!(await lockLiveSession(tx, userId, presentedToken, at))) {
+          throw new AuthRequiredError();
+        }
+        await revokeUserSessions(tx, userId, at);
       });
       logger.info({ userId }, "signed out everywhere");
     },

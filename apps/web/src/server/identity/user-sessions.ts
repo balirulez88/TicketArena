@@ -76,7 +76,8 @@ export async function revokeSession(
 /**
  * Takes the user's row lock (`FOR UPDATE`) and returns the password hash read under it, or
  * `undefined` when there is no such user. Every identity transaction that writes a user's password,
- * sessions or tokens takes this lock first, so per user they run one at a time and always in one
+ * sessions or tokens takes this lock first (a sign-out included: it takes the lock of the user its
+ * session belongs to), so per user they run one at a time and always in one
  * lock order (user row, then the rows it governs), which also keeps them free of deadlocks.
  */
 export async function lockUser(tx: TransactionClient, userId: string): Promise<string | undefined> {
@@ -85,33 +86,69 @@ export async function lockUser(tx: TransactionClient, userId: string): Promise<s
   return row?.passwordHash;
 }
 
+/** The id of the user a token's session belongs to, live or not; `undefined` for any other token. */
+export async function sessionOwner(
+  tx: TransactionClient,
+  token: string | undefined,
+): Promise<string | undefined> {
+  if (token === undefined || !TOKEN_SHAPE.test(token)) {
+    return undefined;
+  }
+  const session = await tx.userSession.findUnique({
+    where: { tokenHash: await hashSessionToken(token) },
+    select: { userId: true },
+  });
+  return session?.userId;
+}
+
 /**
- * Ends every live session of the user, except the one `keep` names when it is one of the user's
- * live sessions; `kept` tells whether it was. Run inside the caller's transaction, under the user's
- * row lock, so a password change, a reset and a sign-out everywhere of one user are ordered.
+ * Locks the session a token names (`FOR UPDATE`) and tells whether it is a live session of the
+ * user at `now`. Call it under the user's row lock, after `lockUser`: the session row lock makes
+ * any transaction that ends this session (a sign-out, a sign-in that rotates it, a reset or a
+ * sign-out everywhere) either commit before the answer, which then sees it ended, or wait until
+ * the caller commits. The caller may therefore act from this session until it commits.
+ */
+export async function lockLiveSession(
+  tx: TransactionClient,
+  userId: string,
+  token: string | undefined,
+  now: Date,
+): Promise<boolean> {
+  if (token === undefined || !TOKEN_SHAPE.test(token)) {
+    return false;
+  }
+  const tokenHash = await hashSessionToken(token);
+  await tx.$queryRaw`
+    SELECT 1 FROM "identity"."user_sessions" WHERE "tokenHash" = ${tokenHash} FOR UPDATE`;
+  // Read after the lock is held, so it sees the latest committed state of the row.
+  const live = await tx.userSession.count({
+    where: { userId, tokenHash, revokedAt: null, expiresAt: { gt: now } },
+  });
+  return live === 1;
+}
+
+/**
+ * Ends every live session of the user, except the one `keep` names. Run inside the caller's
+ * transaction, under the user's row lock, so a password change, a reset and a sign-out everywhere
+ * of one user are ordered; a caller that keeps its own session has checked it with
+ * `lockLiveSession` first.
  */
 export async function revokeUserSessions(
   tx: TransactionClient,
   userId: string,
   now: Date,
   { keep }: { readonly keep?: string | undefined } = {},
-): Promise<{ readonly kept: boolean }> {
+): Promise<void> {
   const keepHash =
     keep === undefined || !TOKEN_SHAPE.test(keep) ? undefined : await hashSessionToken(keep);
-  const kept =
-    keepHash !== undefined &&
-    (await tx.userSession.count({
-      where: { userId, tokenHash: keepHash, revokedAt: null, expiresAt: { gt: now } },
-    })) === 1;
   await tx.userSession.updateMany({
     where: {
       userId,
       revokedAt: null,
-      ...(kept && keepHash !== undefined ? { tokenHash: { not: keepHash } } : {}),
+      ...(keepHash === undefined ? {} : { tokenHash: { not: keepHash } }),
     },
     data: { revokedAt: now },
   });
-  return { kept };
 }
 
 /** A new session's token, created at `issuedAt` and valid until `expiresAt`. */

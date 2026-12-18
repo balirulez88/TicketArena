@@ -137,42 +137,64 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
 - **Password reset, password change, sign-out everywhere** (`identity/password-reset.ts`,
   `AccountService.signOutEverywhere`; ticket 88). `account.requestPasswordReset({ email, locale })`
   (no sign-in) first takes the reset request limit (`ctx.accountLimits.beforeResetRequest`: 3 per
-  normalized email and 10 per client address per hour, two fixed windows checked and counted in one
-  Lua script by the app clock, so a request either window refuses counts in neither; keys hold
+  normalized email and 10 per client address within any 60 minutes: a sliding log per key, a
+  sorted set of request times trimmed to the window, both keys checked and recorded in one Lua
+  script by the app clock, so a request either key refuses is recorded in neither; keys hold
   SHA-256 digests; the same trusted address and shared `unknown` bucket as sign-in). It counts an
   unknown email like a known one, and then answers the same (`null`) whether or not the address has
   an account; only a known one gets a link: in one transaction that locks the user row, a reset
   token (random 256-bit, only its SHA-256 in `identity.password_reset_tokens`, single-use, valid 30
   minutes) and `user.password_reset_requested` (`userId`, `email`, site-relative link
-  `/<locale>/reset-password?token=<token>`) in the identity outbox. Earlier links stay usable until
-  one is redeemed. Past the limit it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with `retryAfterMs`;
-  an unreachable or unconfigured store refuses it with `SERVICE_UNAVAILABLE` and no domain code
-  (fail closed). `account.resetPassword({ token, password })` (no sign-in; the new password 12 to
-  128 characters) first looks for a usable token (by its SHA-256: unused, not invalidated,
-  unexpired) without a lock and answers `TOKEN_INVALID` when there is none, so a made-up, used or
-  expired token costs no argon2 hash (the procedure needs no sign-in and has no rate limit); only
-  then is the password hashed, outside the transaction. The transaction locks the token's user row
-  and redeems it with one conditional update (unused, not invalidated, unexpired, read by the app
-  clock after the lock); the same transaction invalidates every other unused reset token of the
-  user, sets the password and revokes every session of the user, and the response clears the
-  browser's `ta_auth`. An unknown, malformed, expired, used or invalidated token (a confirmation
-  token included) is `BAD_REQUEST` / `TOKEN_INVALID`. `account.changePassword({ currentPassword,
-  newPassword })` needs a user (`UNAUTHORIZED` / `AUTH_REQUIRED`); a wrong current password is
-  `FORBIDDEN` / `INVALID_CREDENTIALS` and changes nothing. With the right one it locks the user row,
-  refuses if the hash it checked was replaced meanwhile or the presented session ended, then
-  revokes every other session of the user, invalidates every unused reset token and sets the new
-  password; the current session and its cookie keep working. `account.signOutEverywhere()` needs a
-  user, locks the user row, revokes every session of the user (this browser's included) and clears
-  the cookie. All four password and session transactions of one user take the user row lock first,
-  so they run one at a time per user (one shared helper, `lockUser` in `identity/user-sessions.ts`,
-  which email confirmation and sign-in use too). A sign-in checks the password outside any lock,
-  then, in its session transaction, takes the user row lock and is refused as
-  `INVALID_CREDENTIALS` when the password hash is no longer the one it checked: a sign-in with the
-  old password whose session would land after a reset or a change committed creates no session,
-  and one that committed first is revoked by them. Of concurrent redemptions of one or of two links exactly one
-  succeeds and the other is `TOKEN_INVALID`, and an earlier or leaked link never sets the password
-  after a reset or a change. Passwords, tokens, their hashes and links are never logged; the
-  request for an unknown email logs nothing that names it.
+  `/<locale>/reset-password?token=<token>`) in the identity outbox. When that transaction fails
+  (a lock or write error, which only a known address can meet), the error is logged with the user
+  id and error name only and the request still answers as for an unknown address. Earlier links
+  stay usable until one is redeemed. Past the limit it is `TOO_MANY_REQUESTS` / `RATE_LIMITED` with
+  `retryAfterMs`; an unreachable or unconfigured store refuses it with `SERVICE_UNAVAILABLE` and no
+  domain code (fail closed). **Accepted trade-off:** the response time still differs, since only a
+  known address runs the transaction, so timing may tell an existing account from an unknown one;
+  the equal answer protects the content, not the timing, and making both branches asynchronous is
+  out of scope. `account.resetPassword({ token, password })` (no sign-in; the new password 12 to 128
+  characters) first takes the redemption limit (`ctx.accountLimits.beforePasswordReset`: 10 per
+  client address within any 15 minutes, the same sliding log; `RATE_LIMITED` past it,
+  `SERVICE_UNAVAILABLE` without a domain code when the store cannot answer, and then nothing else
+  runs), then looks for a usable token (by its SHA-256: unused, not invalidated, unexpired) without
+  a lock and answers `TOKEN_INVALID` when there is none, so a made-up, used or expired token costs
+  no argon2 hash; only then is the password hashed, outside the transaction. The transaction locks
+  the token's user row and redeems it with one conditional update (unused, not invalidated,
+  unexpired, read by the app clock after the lock); the same transaction invalidates every other
+  unused reset token of the user, sets the password and revokes every session of the user. The
+  response clears the browser's `ta_auth` only when the browser was signed in to that user; a
+  browser signed in to another account keeps its cookie. An unknown, malformed, expired, used or
+  invalidated token (a confirmation token included) is `BAD_REQUEST` / `TOKEN_INVALID`.
+  `account.changePassword({ currentPassword, newPassword })` needs a user (`UNAUTHORIZED` /
+  `AUTH_REQUIRED`). The current password is checked as a sign-in of the user's email is: the
+  sign-in limits (`beforeSignIn`, 20 failures per address per 15 minutes; after 5 failures of the
+  email one attempt per minute) reserve the attempt before any argon2 runs, a wrong current
+  password counts as a failed attempt, and the limits fail closed (`RATE_LIMITED`, or
+  `SERVICE_UNAVAILABLE` without a domain code). A wrong current password is `FORBIDDEN` /
+  `INVALID_CREDENTIALS` and changes nothing. With the right one it locks the user row, is refused
+  as `INVALID_CREDENTIALS` if the hash it checked was replaced meanwhile (a reset or another change
+  committed first), then locks the presented session's row and is refused as `AUTH_REQUIRED` if
+  that session is no longer live (a sign-out, a reset or a sign-out everywhere committed first);
+  otherwise it revokes every other session of the user, invalidates every unused reset token and
+  sets the new password; the current session and its cookie keep working.
+  `account.signOutEverywhere()` needs a user; it locks the user row, then the presented session's
+  row, and is `AUTH_REQUIRED` with nothing changed when that session ended while it waited;
+  otherwise it revokes every session of the user (this browser's included) and clears the cookie.
+  Every transaction that writes a user's password, sessions or tokens takes that user's row lock
+  first, so they run one at a time per user (one shared helper, `lockUser` in
+  `identity/user-sessions.ts`, which email confirmation and sign-in use too); a plain sign-out
+  finds the user its session belongs to and takes that lock too. The session row lock
+  (`lockLiveSession`) also orders a change or a sign-out everywhere against a sign-in that rotates
+  the same session out from another account's transaction, so neither ever commits from a session
+  that ended first. A sign-in checks the password outside any lock, then, in its session
+  transaction, takes the user row lock and is refused as `INVALID_CREDENTIALS` when the password
+  hash is no longer the one it checked: a sign-in with the old password whose session would land
+  after a reset or a change committed creates no session, and one that committed first is revoked
+  by them. Of concurrent redemptions of one or of two links exactly one succeeds and the other is
+  `TOKEN_INVALID`, and an earlier or leaked link never sets the password after a reset or a change.
+  Passwords, tokens, their hashes and links are never logged; the request for an unknown email
+  logs nothing that names it.
 - **Mock mailbox** (`server/mock-mailbox.ts`, ticket 87): a development view of the emails the
   mock Notification service recorded, like the live feed is an operator view of the outboxes. It
   lists the newest 100 `notification.notifications` rows of channel `EMAIL` (recipient, template,

@@ -588,10 +588,20 @@ model User {
   /// Null until the user confirms the address.
   emailVerifiedAt         DateTime?                @db.Timestamptz(3)
   createdAt               DateTime                 @db.Timestamptz(3)
-  /// When the password was last set by a reset or a password change, in the same transaction as the
-  /// new hash; null while it is still the one chosen at registration. A reset request made before
-  /// this time issues no link (ADR 0033).
-  passwordChangedAt       DateTime?                @db.Timestamptz(3)
+  /// The registration's place in `identity.account_event_seq`, taken by the insert itself in the
+  /// registration's transaction. A reset request whose `requestSeq` is not above it was made before
+  /// the account existed and issues no link (ADR 0033). Users from before the sequence were numbered
+  /// in `createdAt` order by its migration. The default is `nextval('identity.account_event_seq')`,
+  /// a sequence shared with reset requests and password writes, not one of its own: Prisma writes any
+  /// `nextval` default as `autoincrement()`. Only the migrations create it, so schema-only flows
+  /// (`prisma db push`, a baseline built from this schema) are unsupported for this column: they would
+  /// give it a sequence of its own. `account-event-seq-migration.test.ts` pins the shared default.
+  createdSeq              BigInt                   @default(autoincrement())
+  /// The last password write's place in `identity.account_event_seq` (a reset or a password change,
+  /// taken under the user lock in the transaction that writes the hash); null while the password is
+  /// still the one chosen at registration. A reset request whose `requestSeq` is not above it issues
+  /// no link (ADR 0033).
+  passwordChangedSeq      BigInt?
   sessions                UserSession[]
   emailVerificationTokens EmailVerificationToken[]
   passwordResetTokens     PasswordResetToken[]
@@ -639,12 +649,12 @@ model EmailVerificationToken {
 }
 
 /// A password reset link. Only the SHA-256 of its random token is stored. Usable once, until
-/// `expiresAt` (30 minutes after it was issued), and only while neither `usedAt` (redeemed) nor
+/// `expiresAt` (30 minutes after its request, on Postgres's clock), and only while neither `usedAt` (redeemed) nor
 /// `invalidatedAt` (another reset or a password change ended it) is set; redemption is one
 /// conditional UPDATE on exactly those columns under the user's row lock, so of concurrent
 /// redemptions of any of the user's links one wins. `id` is the id of the
-/// `user.password_reset_request_received` event that asked for the link, so a request delivered
-/// twice issues at most one.
+/// `user.password_reset_request_received` event that asked for the link; the request's
+/// `password_reset_request_decisions` row (`issued`) is written in the same transaction.
 model PasswordResetToken {
   id            String    @id @db.Uuid
   userId        String    @db.Uuid
@@ -661,22 +671,23 @@ model PasswordResetToken {
   @@schema("identity")
 }
 
-/// The final link-less outcome of a password reset request, keyed by the id of its
-/// `user.password_reset_request_received` event: `no_account` (no account had the address when the
-/// request was made), `password_changed` (the password was reset or changed after the request) or
-/// `expired` (processed 30 minutes or more after the request). A request that issued a link has its
-/// `password_reset_tokens` row instead. Any later delivery of the request, under any message id,
-/// finds its outcome here and decides nothing again. Deleted 14 days after `decidedAt` by the
-/// retention job, long past the request's 30-minute window, after which every delivery is `expired`
-/// anyway.
-model PasswordResetRequestOutcome {
+/// The one final decision of a password reset request, keyed by the id of its
+/// `user.password_reset_request_received` event: `issued` (its link's token and mail were written in
+/// the same transaction), `no_account` (no account had the address before the request),
+/// `password_changed` (the password was reset or changed after the request) or `expired` (processed
+/// 30 minutes or more after the request). The consumer takes the request's advisory lock, reads this
+/// row and decides only when there is none, so concurrent deliveries of one request, under any
+/// message ids, wait for each other and the primary key admits one decision. Deleted 14 days after
+/// `decidedAt` by the retention job, long past the request's 30-minute window, after which every
+/// delivery is `expired` anyway.
+model PasswordResetRequestDecision {
   requestId String   @id @db.Uuid
-  /// `no_account`, `password_changed` or `expired` (CHECK in the migration).
+  /// `issued`, `no_account`, `password_changed` or `expired` (CHECK in the migration).
   outcome   String
   decidedAt DateTime @db.Timestamptz(3)
 
   @@index([decidedAt])
-  @@map("password_reset_request_outcomes")
+  @@map("password_reset_request_decisions")
   @@schema("identity")
 }
 

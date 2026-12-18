@@ -3,6 +3,7 @@ import { type Logger, userPasswordResetRequestReceivedPayloadSchema } from "@tic
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
 import {
   type DatabaseClock,
+  nextAccountEventSeq,
   normalizeEmail,
   PASSWORD_RESET_REQUEST_RECEIVED,
   postgresClock,
@@ -116,8 +117,9 @@ export interface PasswordServiceConfig {
   /** The argon2id functions; injectable so a test can observe when (and whether) they run. */
   readonly hasher?: PasswordHasher;
   /**
-   * The clock of a request's time and of `passwordChangedAt`: Postgres's unless a test pins it.
-   * Not `now`, so a web instance's clock skew cannot reorder a request against a change (ADR 0033).
+   * The clock a reset link's 30 minutes run on (a request's time and the redemption's expiry
+   * checks): Postgres's unless a test pins it. Not `now`, so a web instance's clock skew cannot
+   * lengthen or shorten a link (ADR 0033).
    */
   readonly databaseClock?: DatabaseClock | undefined;
 }
@@ -181,11 +183,11 @@ export function createPasswordService({
       }
       await revokeUserSessions(tx, user.id, at, { keep: currentToken });
       await invalidateResetTokens(tx, user.id, at);
-      // Stamped with the hash, on the clock a request's time is read from: a reset request made
-      // before this time issues no link.
+      // Stamped with the hash, under the user lock: a reset request whose place in the sequence
+      // comes before this one issues no link (ADR 0033).
       await tx.user.update({
         where: { id: user.id },
-        data: { passwordHash, passwordChangedAt: await databaseClock(tx) },
+        data: { passwordHash, passwordChangedSeq: await nextAccountEventSeq(tx) },
       });
       // Checked last, inside the transaction, as a sign-in does: a change that commits did so
       // inside its reservation, and a late one rolls back every write above.
@@ -203,15 +205,19 @@ export function createPasswordService({
       // as long as the outbox and the stream keep events.
       const id = randomUUID();
       const correlationId = randomUUID();
-      // Postgres's clock, not this instance's: the background step orders the request against
-      // `createdAt` and `passwordChangedAt`, which are read from it too (ADR 0033). Read before the
-      // insert, so the event never exists before its time.
+      // Postgres's clock, not this instance's: the link expires 30 minutes after it, and the
+      // consumer and the redemption read the time from it too (ADR 0033).
       const occurredAt = await databaseClock(db());
+      // The request's place among registrations and password writes: the background step issues a
+      // link only for an account created, and last given a password, before it. Taken before the
+      // insert, so a change stamped after it can never count as earlier.
+      const requestSeq = Number(await nextAccountEventSeq(db()));
       // Checked against the contract before it is written: an event its consumer cannot parse would
       // only be dead-lettered, so the producer refuses it here instead.
       const payload = userPasswordResetRequestReceivedPayloadSchema.parse({
         email: normalizeEmail(email),
         locale,
+        requestSeq,
       });
       await db().identityOutboxEvent.create({
         data: {
@@ -280,11 +286,11 @@ export function createPasswordService({
           throw new TokenInvalidError();
         }
         await invalidateResetTokens(tx, found.userId, at);
-        // Stamped with the hash, on the clock a request's time is read from: a reset request made
-        // before this time issues no link.
+        // Stamped with the hash, under the user lock: a reset request whose place in the sequence
+        // comes before this one issues no link (ADR 0033).
         await tx.user.update({
           where: { id: found.userId },
-          data: { passwordHash, passwordChangedAt: databaseAt },
+          data: { passwordHash, passwordChangedSeq: await nextAccountEventSeq(tx) },
         });
         await revokeUserSessions(tx, found.userId, at);
       });

@@ -1,6 +1,6 @@
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
-import { type DatabaseClock, normalizeEmail, postgresClock } from "@ticketarena/identity";
+import { normalizeEmail } from "@ticketarena/identity";
 import type { Locale } from "../../i18n/routing";
 import { AuthRequiredError, issueConfirmation } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
@@ -104,19 +104,9 @@ export interface AccountServiceConfig {
   readonly db: () => PrismaClient;
   readonly now: () => Date;
   readonly logger: Logger;
-  /**
-   * The clock of `users.createdAt`: Postgres's unless a test pins it. A reset request is ordered
-   * against it on that one clock, never on a web instance's (ADR 0033).
-   */
-  readonly databaseClock?: DatabaseClock | undefined;
 }
 
-export function createAccountService({
-  db,
-  now,
-  logger,
-  databaseClock = postgresClock,
-}: AccountServiceConfig): AccountService {
+export function createAccountService({ db, now, logger }: AccountServiceConfig): AccountService {
   return {
     async register(registration, presentedToken) {
       const email = normalizeEmail(registration.email);
@@ -127,7 +117,7 @@ export function createAccountService({
         // The unique index decides a concurrent registration of one address: exactly one insert
         // lands, the other inserts nothing and is refused.
         const { count } = await tx.user.createMany({
-          data: [{ id: userId, email, passwordHash, createdAt: await databaseClock(tx) }],
+          data: [{ id: userId, email, passwordHash, createdAt: at }],
           skipDuplicates: true,
         });
         if (count === 0) {

@@ -5,6 +5,7 @@ import {
   userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient } from "@ticketarena/db";
+import { nextAccountEventSeq } from "@ticketarena/identity";
 import { connectJetStreamMessageBus, type MessageBus } from "@ticketarena/messaging";
 import { setupTestDatabase, setupTestNats } from "@ticketarena/test-infra";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -178,7 +179,7 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
         occurredAt: new Date().toISOString(),
         correlationId: randomUUID(),
         causationId: null,
-        payload: { email, locale: "en" },
+        payload: { email, locale: "en", requestSeq: Number(await nextAccountEventSeq(prisma)) },
       };
       await prisma.identityOutboxEvent.create({
         data: {
@@ -248,15 +249,8 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
       const userId = randomUUID();
       const email = `user-${userId}@example.com`;
       const requestedAt = new Date();
-      // The password was reset or changed a second after the request, before the worker saw it.
       await prisma.user.create({
-        data: {
-          id: userId,
-          email,
-          passwordHash: "h",
-          createdAt: new Date(requestedAt.getTime() - 60_000),
-          passwordChangedAt: new Date(requestedAt.getTime() + 1_000),
-        },
+        data: { id: userId, email, passwordHash: "h", createdAt: requestedAt },
       });
       const request = {
         id: randomUUID(),
@@ -265,8 +259,13 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
         occurredAt: requestedAt.toISOString(),
         correlationId: randomUUID(),
         causationId: null,
-        payload: { email, locale: "en" },
+        payload: { email, locale: "en", requestSeq: Number(await nextAccountEventSeq(prisma)) },
       };
+      // The password was reset or changed after the request, before the worker saw it.
+      await prisma.user.update({
+        where: { id: userId },
+        data: { passwordChangedSeq: await nextAccountEventSeq(prisma) },
+      });
       await prisma.identityOutboxEvent.create({
         data: {
           id: request.id,
@@ -289,8 +288,75 @@ describe("user.password_reset_request_received -> identity consumer -> identity 
 
       expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
       expect(
-        await prisma.passwordResetRequestOutcome.findUnique({ where: { requestId: request.id } }),
+        await prisma.passwordResetRequestDecision.findUnique({ where: { requestId: request.id } }),
       ).toMatchObject({ outcome: "password_changed" });
+      expect(
+        await prisma.identityOutboxEvent.count({
+          where: { eventType: "user.password_reset_requested", aggregateId: userId },
+        }),
+      ).toBe(0);
+      expect(provider.deliveries()).toEqual([]);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("decides a request recorded before requestSeq existed expired, with no link, instead of dead-lettering it", async () => {
+    const provider = createMockNotificationProvider();
+    const worker = await startWorker({
+      bus,
+      prisma,
+      port: 0,
+      relay: { intervalMs: 20 },
+      consumers: createServiceConsumers({
+        prisma,
+        clock: { now: () => new Date(), sleep: async () => undefined },
+        random: { next: () => 0 },
+        newId: randomUUID,
+        notificationProvider: provider,
+      }),
+    });
+    try {
+      const userId = randomUUID();
+      const email = `user-${userId}@example.com`;
+      await prisma.user.create({
+        data: { id: userId, email, passwordHash: "h", createdAt: new Date() },
+      });
+      // A row the web app wrote before the deploy that added `requestSeq` (ADR 0033).
+      const request = {
+        id: randomUUID(),
+        type: "user.password_reset_request_received",
+        version: 1,
+        occurredAt: new Date().toISOString(),
+        correlationId: randomUUID(),
+        causationId: null,
+        payload: { email, locale: "en" },
+      };
+      await prisma.identityOutboxEvent.create({
+        data: {
+          id: request.id,
+          aggregateType: "password_reset_request",
+          aggregateId: request.id,
+          eventType: request.type,
+          payload: request,
+        },
+      });
+
+      // A dead-lettered message writes no processed_messages row: this one was handled.
+      await expect
+        .poll(
+          () =>
+            prisma.identityProcessedMessage.count({
+              where: { consumer: "identity-password-reset-request", messageId: request.id },
+            }),
+          { timeout: 15_000 },
+        )
+        .toBe(1);
+
+      expect(
+        await prisma.passwordResetRequestDecision.findUnique({ where: { requestId: request.id } }),
+      ).toMatchObject({ outcome: "expired" });
+      expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
       expect(
         await prisma.identityOutboxEvent.count({
           where: { eventType: "user.password_reset_requested", aggregateId: userId },

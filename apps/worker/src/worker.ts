@@ -35,7 +35,7 @@ export const RECONCILE_INTERVAL_MS = 5 * 60_000;
 
 /**
  * How often the retention job deletes outbox rows, processed_messages and Identity's reset request
- * outcomes past 14 days (ADR 0011, ADR 0033).
+ * decisions past 14 days (ADR 0011, ADR 0033).
  */
 export const RETENTION_INTERVAL_MS = 60 * 60_000;
 
@@ -333,7 +333,7 @@ function startRetention(options: WorkerOptions, jobs: WorkerComponent[]): void {
       const pruned = await pruneRetention({ prisma: options.prisma, now: retention.now() });
       if (
         Object.values(pruned).some((rows) => rows.outbox + rows.processed > 0) ||
-        pruned.identity.resetRequestOutcomes > 0
+        pruned.identity.resetRequestDecisions > 0
       ) {
         logger.info({ pruned }, "retention job deleted rows past the retention");
       }

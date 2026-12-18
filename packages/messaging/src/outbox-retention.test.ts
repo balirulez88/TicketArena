@@ -26,7 +26,7 @@ beforeEach(async () => {
   await prisma.identityOutboxEvent.deleteMany();
   await prisma.identityProcessedMessage.deleteMany();
   await prisma.orphanRefundObligation.deleteMany();
-  await prisma.passwordResetRequestOutcome.deleteMany();
+  await prisma.passwordResetRequestDecision.deleteMany();
 });
 
 const NOW = new Date("2027-04-01T12:00:00.000Z");
@@ -221,23 +221,23 @@ describe("pruneRetention", () => {
     });
   });
 
-  it("deletes the identity password reset request outcomes decided more than 14 days ago and keeps newer ones", async () => {
-    const outcome = (decidedAt: Date) => ({
+  it("deletes the identity password reset request decisions made more than 14 days ago, issued ones included, and keeps newer ones", async () => {
+    const decision = (decidedAt: Date, outcome = "no_account") => ({
       requestId: crypto.randomUUID(),
-      outcome: "no_account",
+      outcome,
       decidedAt,
     });
-    const recent = outcome(RECENT);
-    await prisma.passwordResetRequestOutcome.createMany({
-      data: [outcome(OLD), outcome(OLD), recent],
+    const recent = decision(RECENT, "issued");
+    await prisma.passwordResetRequestDecision.createMany({
+      data: [decision(OLD), decision(OLD, "issued"), recent],
     });
 
     const pruned = await pruneRetention({ prisma, now: NOW, batchSize: 1 });
 
     expect(
-      (await prisma.passwordResetRequestOutcome.findMany()).map((kept) => kept.requestId),
+      (await prisma.passwordResetRequestDecision.findMany()).map((kept) => kept.requestId),
     ).toEqual([recent.requestId]);
-    expect(pruned.identity).toMatchObject({ resetRequestOutcomes: 2 });
+    expect(pruned.identity).toMatchObject({ resetRequestDecisions: 2 });
   });
 
   it("keeps an unknown_order refund request until its orphan refund obligation exists (refund cutover)", async () => {

@@ -173,7 +173,7 @@ NATS figures as unavailable.
   consumers still deduplicate). `outbox-republish.test.ts` (including a lost stream), `outbox-republish-main.test.ts`.
 - **Retention** (`outbox-retention.ts`): `pruneRetention({ prisma, now })` deletes, in every service schema and
   in batches of 1,000, the outbox rows `PUBLISHED` more than `RETENTION_MS` (14 days) ago and the
-  `processed_messages` rows older than that, and Identity's `password_reset_request_outcomes` decided more than
+  `processed_messages` rows older than that, and Identity's `password_reset_request_decisions` decided more than
   14 days ago. It never deletes a `PENDING` or `FAILED` row, a row with
   `outbox_event_history` (so the history's CASCADE never fires), or a booking `unknown_order`
   `payment.refund_requested` whose orphan refund obligation does not exist yet (the reconciler's cutover catch-up
@@ -295,8 +295,10 @@ payload against the schema before writing it; one holding what `jsonb` cannot st
 lone UTF-16 surrogate, is recorded empty, the address no account has, and the schema refuses such
 text; every such address thus shares the one per-email reset request limit bucket of the empty
 address, which throttles only addresses no account can have and so reveals nothing about which
-accounts exist) and `locale`. Its `occurredAt` is the request time the consumer decides the
-request as of, read from Postgres's clock, not the web instance's (ADR 0033). The web app writes it for every reset request its limits let through, before
+accounts exist), `locale` and `requestSeq` (the request's place in `identity.account_event_seq`,
+taken just before the insert: a positive integer within JSON's safe integers; the consumer orders
+the request against registrations and password writes by it, never by a time). Its `occurredAt`,
+read from Postgres's clock, not the web instance's, starts the link's 30 minutes (ADR 0033). The web app writes it for every reset request its limits let through, before
 and without any account lookup, so the request's answer and timing are the same for every address.
 Its aggregate is `password_reset_request` / its own id; it starts its own chain (a fresh
 `correlationId`, `causationId: null`). Published on `ta.user.password_reset_request_received` (the
@@ -314,20 +316,24 @@ on `ta.user.password_reset_requested`.
 `apps/worker/src/identity/password-reset-request-handler.ts`) consumes
 `user.password_reset_request_received`: in the runner's transaction, with its identity
 `processed_messages` row, it runs `issueRequestedResetLink` from `packages/identity`, which decides
-the request as of its `occurredAt`. Under the user row lock it inserts the reset token (expiring
-`occurredAt` + 30 minutes) and `user.password_reset_requested` only when the account existed at
-the request (`createdAt <= occurredAt`), its password has not changed since (`passwordChangedAt`
-null or `<= occurredAt`) and the 30 minutes are not over, every one of these times read from
-Postgres's clock (ADR 0033); otherwise it
-records the link-less outcome (`no_account`, `password_changed`, `expired`) in
-`identity.password_reset_request_outcomes`. The token's row and the outcome's row both take the
-request's event id and every delivery reads them first, so the outcome is final per request: a
-request delivered again under another message id (past the broker's duplicate window) adds
-nothing and is never reconsidered, whatever changed meanwhile. A
+each request once (ADR 0033). It first claims the request (`pg_advisory_xact_lock` on a key derived
+from its event id) and reads its row in `identity.password_reset_request_decisions`; when there is
+one it writes nothing more. Only then does it look the address up and take the user row lock. It
+inserts the reset token (expiring `occurredAt` + 30 minutes) and `user.password_reset_requested`
+with an `issued` decision only when the account was registered before the request
+(`users.createdSeq < requestSeq`), its password has not been reset or changed since
+(`users.passwordChangedSeq` null or `< requestSeq`) and the 30 minutes are not over on Postgres's
+clock; otherwise it records `no_account`, `password_changed` or `expired`. The consumer's schema
+(`receivedPasswordResetRequestPayloadSchema`) also accepts a `version: 1` event without `requestSeq`,
+recorded before the deploy that added it, and decides it `expired` with no link instead of
+dead-lettering it (ADR 0033); the producer's schema still requires `requestSeq`. One decision row per
+request (its primary key): a request delivered again under another message id (past the broker's
+duplicate window), even concurrently, waits on the claim, adds nothing and is never reconsidered,
+whatever changed meanwhile. A
 failure rolls the transaction back and the message is retried and dead-lettered by ADR 0011's rules;
 the request was answered long before. A dead-lettered request keeps its full envelope, the address
 included, for the DLQ's 30-day `max_age`.
-It logs the user id or the link-less outcome, never the address, the token or the link.
+It logs the user id or the decision, never the address, the token or the link.
 
 ## Notification
 

@@ -263,7 +263,11 @@ describe("account.requestPasswordReset", () => {
         type: "user.password_reset_request_received",
         version: 1,
         causationId: null,
-        payload: { email: email.trim().toLowerCase(), locale: "en" },
+        payload: {
+          email: email.trim().toLowerCase(),
+          locale: "en",
+          requestSeq: expect.any(Number),
+        },
       });
     }
     expect(await db().passwordResetToken.count()).toBe(tokensBefore);
@@ -338,7 +342,9 @@ describe("account.requestPasswordReset", () => {
         }),
       ).toBe(mailsBefore);
       expect(
-        await db().passwordResetRequestOutcome.findUnique({ where: { requestId: added[0] ?? "" } }),
+        await db().passwordResetRequestDecision.findUnique({
+          where: { requestId: added[0] ?? "" },
+        }),
       ).toMatchObject({ outcome: "no_account" });
     },
   );
@@ -845,50 +851,85 @@ describe("two reset tokens A and B of one user", () => {
   });
 });
 
-describe("a reset request made before a password reset or change and processed after it", () => {
-  // The background step decides a request as of when it was made: the reset or change ended every
-  // link of the user, so a request older than it must not hand out a new one.
+describe("a reset request and an account change in the same millisecond", () => {
+  // The background step decides a request as of when it was made: a reset or change ended every
+  // link of the user, so a request older than it must not hand out a new one, and an account
+  // registered after it never counts for it. Postgres's clock stands still here, so the request and
+  // the change share one millisecond: only the account event sequence can order them.
   const start = new Date("2027-03-04T10:00:00.000Z").getTime();
 
-  test("after a reset with an earlier link, the pending request issues no link", async () => {
+  function frozenServer() {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(start);
-    const newBrowser = server();
+    return server();
+  }
+
+  test("(a) a password change committed after the request: the request issues no link", async () => {
+    const newBrowser = frozenServer();
+    const { browser, email, userId } = await registered(newBrowser);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+    await browser.client.account.changePassword.mutate({
+      currentPassword: PASSWORD,
+      newPassword: NEW_PASSWORD,
+    });
+
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(0);
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
+  });
+
+  test("(a) a reset with an earlier link committed after the request: the request issues no link", async () => {
+    const newBrowser = frozenServer();
     const { email, userId } = await registered(newBrowser);
     await requestedReset(newBrowser, email);
     const token = await latestResetToken(userId);
-    vi.setSystemTime(start + MINUTE_MS);
     await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
-
-    vi.setSystemTime(start + 2 * MINUTE_MS);
     await (await newBrowser()).client.account.resetPassword.mutate({
       token,
       password: NEW_PASSWORD,
     });
-    vi.setSystemTime(start + 3 * MINUTE_MS);
+
     await deliverResetRequests(db, email, appClock);
 
     expect(await resetsOf(userId)).toHaveLength(1);
     expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
   });
 
-  test("after a password change, the pending request issues no link; a request made after it does", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(start);
-    const newBrowser = server();
+  test("(b) a password change committed before the request: the request issues a link", async () => {
+    const newBrowser = frozenServer();
     const { browser, email, userId } = await registered(newBrowser);
-    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
-
-    vi.setSystemTime(start + MINUTE_MS);
     await browser.client.account.changePassword.mutate({
       currentPassword: PASSWORD,
       newPassword: NEW_PASSWORD,
     });
-    vi.setSystemTime(start + 2 * MINUTE_MS);
-    await deliverResetRequests(db, email, appClock);
-    expect(await resetsOf(userId)).toHaveLength(0);
 
     await requestedReset(newBrowser, email);
+
+    expect(await resetsOf(userId)).toHaveLength(1);
+  });
+
+  test("(c) a registration committed after the request: the request issues no link", async () => {
+    const newBrowser = frozenServer();
+    const email = uniqueEmail();
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+    const { userId } = await (await newBrowser()).client.account.register.mutate({
+      email,
+      password: PASSWORD,
+    });
+
+    await deliverResetRequests(db, email, appClock);
+
+    expect(await resetsOf(userId)).toHaveLength(0);
+    expect(await db().passwordResetToken.count({ where: { userId } })).toBe(0);
+  });
+
+  test("(d) a registration committed before the request: the request issues a link", async () => {
+    const newBrowser = frozenServer();
+    const { email, userId } = await registered(newBrowser);
+
+    await requestedReset(newBrowser, email);
+
     expect(await resetsOf(userId)).toHaveLength(1);
   });
 });

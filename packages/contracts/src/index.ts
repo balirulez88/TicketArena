@@ -26,6 +26,8 @@ export { type PaymentSucceededPayload, paymentSucceededPayloadSchema } from "./p
 export { type SeatHeldPayload, seatHeldPayloadSchema } from "./seat-held";
 export {
   isJsonbStorableText,
+  type ReceivedPasswordResetRequestPayload,
+  receivedPasswordResetRequestPayloadSchema,
   type UserPasswordResetRequestReceivedPayload,
   userPasswordResetRequestReceivedPayloadSchema,
 } from "./user-password-reset-request-received";

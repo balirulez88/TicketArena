@@ -95,12 +95,7 @@ const accountOutput = z.object({
 });
 
 function accountServiceFor(ctx: TRPCContext): AccountService {
-  return createAccountService({
-    db: ctx.db,
-    now: ctx.now,
-    logger: ctx.logger,
-    databaseClock: ctx.databaseClock,
-  });
+  return createAccountService({ db: ctx.db, now: ctx.now, logger: ctx.logger });
 }
 
 function emailConfirmationFor(ctx: TRPCContext): EmailConfirmationService {

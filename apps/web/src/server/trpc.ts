@@ -101,8 +101,8 @@ export interface TRPCContext {
    */
   readonly confirmationResendLimit?: ResendLimit | undefined;
   /**
-   * The clock a reset request, a registration and a password change are ordered on: Postgres's
-   * when absent (ADR 0033). Set only by a test that pins the time.
+   * The clock a reset link's 30 minutes run on (the request's time, the background step's and the
+   * redemption's checks): Postgres's when absent (ADR 0033). Set only by a test that pins the time.
    */
   readonly databaseClock?: DatabaseClock | undefined;
   /** Counts one catalog query of this request's client; never rejects. Used by `catalogProcedure`. */

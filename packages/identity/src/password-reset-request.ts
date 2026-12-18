@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   causedBy,
+  type ReceivedPasswordResetRequestPayload,
   type UserPasswordResetRequestedPayload,
-  type UserPasswordResetRequestReceivedPayload,
 } from "@ticketarena/contracts";
 import type { TransactionClient } from "@ticketarena/db";
 import { z } from "zod";
@@ -25,58 +25,89 @@ export const PASSWORD_RESET_REQUEST_RECEIVED = "user.password_reset_request_rece
 export interface ReceivedResetRequest {
   readonly id: string;
   /**
-   * When the web app recorded the request, read from Postgres's clock (`DatabaseClock`): the time
-   * the request is decided as of.
+   * When the web app recorded the request, read from Postgres's clock (`DatabaseClock`): its link
+   * expires 30 minutes after it.
    */
   readonly occurredAt: string;
   readonly correlationId: string;
-  readonly payload: UserPasswordResetRequestReceivedPayload;
+  /**
+   * `requestSeq` orders the request against registrations and password writes; a request recorded
+   * before it existed has none and gets no link.
+   */
+  readonly payload: ReceivedPasswordResetRequestPayload;
 }
 
-/** Why a request issued no link; recorded once per request as its final outcome. */
-export const linklessResetOutcomeSchema = z.enum(["no_account", "password_changed", "expired"]);
+/** A request's one final decision, recorded once in `password_reset_request_decisions`. */
+export const resetRequestDecisionSchema = z.enum([
+  "issued",
+  "no_account",
+  "password_changed",
+  "expired",
+]);
 
-export type LinklessResetOutcome = z.infer<typeof linklessResetOutcomeSchema>;
+export type ResetRequestDecision = z.infer<typeof resetRequestDecisionSchema>;
+
+/** Why a request issued no link. */
+export type LinklessResetOutcome = Exclude<ResetRequestDecision, "issued">;
 
 /** What one delivery of a request did; never the address, the token or the link. */
 export type ResetRequestOutcome =
   | { readonly kind: "issued"; readonly userId: string }
-  | { readonly kind: "already_issued"; readonly userId: string }
-  | { readonly kind: "already_decided"; readonly outcome: LinklessResetOutcome }
+  | { readonly kind: "already_decided"; readonly decision: ResetRequestDecision }
   | { readonly kind: LinklessResetOutcome };
 
 /**
- * Issues the link a received reset request asks for, inside the caller's transaction, deciding the
- * request as of the time it was made (its `occurredAt`), not of when it is processed:
+ * Decides a received reset request inside the caller's transaction, as of the request rather than
+ * of when it is processed:
  *
- * - `no_account`: no account had the address when the request was made (none now, or one created
- *   after it), so registering the address later never earns that request a link;
+ * - `no_account`: no account had the address before the request (none now, or one registered after
+ *   it), so registering the address later never earns that request a link;
  * - `password_changed`: the password was reset or changed after the request, which ended every
  *   link of the user then, so the request must not hand out a new one;
  * - `expired`: the request's 30 minutes are over; a link always expires 30 minutes after its
- *   request, never later, however late it is processed;
- * - otherwise the user's new reset token and the mail's `user.password_reset_requested` event, in
- *   this one transaction (ADR 0003).
+ *   request, never later, however late it is processed. A request recorded before `requestSeq`
+ *   existed is decided `expired` too, as nothing orders it against the account's changes;
+ * - `issued`: the user's new reset token and the mail's `user.password_reset_requested` event.
  *
- * Every time compared here is Postgres's (`clock`): the request's `occurredAt`, `createdAt`,
- * `passwordChangedAt` and the time the request is processed, so no instance's clock skew reorders
- * them.
+ * "Before" and "after" are places in `identity.account_event_seq` (the request's `requestSeq`
+ * against `users.createdSeq` and `users.passwordChangedSeq`), which never tie, not times; only the
+ * 30 minutes are times, on Postgres's clock (`clock`), so no instance's clock skew moves them.
  *
- * The outcome is final per request: an issued token's row takes the request's id, and a link-less
- * outcome is recorded in `password_reset_request_outcomes` under it, so a request delivered again
- * (under any message id) finds its decision and writes nothing. At most one token and one mail per
- * request, and none for a request once decided against.
+ * One transaction decides each request, once. It first claims the request with a transaction-scoped
+ * advisory lock on its id, so a concurrent delivery (under any message id) waits for this one to
+ * commit or roll back, then reads the request's decision and, when there is one, returns it and
+ * writes nothing. Otherwise it writes exactly one `password_reset_request_decisions` row (with the
+ * token and the outbox row when `issued`) before committing. The row's primary key is the final
+ * guarantee: two decisions of one request can never both commit. A registration that took its place
+ * before the request but commits only after a delivery looked for the account is not seen by that
+ * delivery, which decides `no_account`; that fails closed, and the request's decision stays final.
  */
 export async function issueRequestedResetLink(
   tx: TransactionClient,
   request: ReceivedResetRequest,
   clock: DatabaseClock,
 ): Promise<ResetRequestOutcome> {
-  const requestedAt = new Date(request.occurredAt);
-  const decided = await decisionOf(tx, request.id);
-  if (decided !== undefined) {
-    return decided;
+  // Lock order: the request's claim, then the user's row (`lockUser`). Nothing that takes a user
+  // lock takes a request's claim, so the two never wait on each other in the opposite order.
+  await tx.$executeRaw`
+    SELECT pg_advisory_xact_lock(hashtextextended(${`password_reset_request:${request.id}`}, 0))`;
+  const decided = await tx.passwordResetRequestDecision.findUnique({
+    where: { requestId: request.id },
+    select: { outcome: true },
+  });
+  if (decided !== null) {
+    return {
+      kind: "already_decided",
+      decision: resetRequestDecisionSchema.parse(decided.outcome),
+    };
   }
+  if (request.payload.requestSeq === undefined) {
+    // Recorded before the deploy that added `requestSeq`: nothing orders it against the account's
+    // changes, so it must not issue a link. Deciding it `expired` (the user asks again) instead of
+    // dead-lettering it leaves the request with one final decision, like any other (ADR 0033).
+    return decideWithoutLink(tx, request.id, "expired", await clock(tx));
+  }
+  const requestSeq = BigInt(request.payload.requestSeq);
   const user = await tx.user.findUnique({
     where: { email: request.payload.email },
     select: { id: true, email: true },
@@ -85,29 +116,28 @@ export async function issueRequestedResetLink(
   if (user === null || (await lockUser(tx, user.id)) === undefined) {
     return decideWithoutLink(tx, request.id, "no_account", await clock(tx));
   }
-  // Under the user lock: a concurrent delivery of the same request waits for this one's commit
-  // and then finds its decision. So does a reset or a password change, which takes the same lock,
-  // so the account read below is the one the link would be issued against.
-  const again = await decisionOf(tx, request.id);
-  if (again !== undefined) {
-    return again;
-  }
+  // Read under the user lock, which every reset and password change takes before stamping
+  // `passwordChangedSeq`: one that took its place before this request has committed by now.
   const account = await tx.user.findUniqueOrThrow({
     where: { id: user.id },
-    select: { createdAt: true, passwordChangedAt: true },
+    select: { createdSeq: true, passwordChangedSeq: true },
   });
-  // Read after the lock, so the wait for it counts against the request's window.
+  // Read after the locks, so the wait for them counts against the request's window.
   const at = await clock(tx);
-  if (account.createdAt > requestedAt) {
+  if (account.createdSeq > requestSeq) {
     return decideWithoutLink(tx, request.id, "no_account", at);
   }
-  if (account.passwordChangedAt !== null && account.passwordChangedAt > requestedAt) {
+  if (account.passwordChangedSeq !== null && account.passwordChangedSeq > requestSeq) {
     return decideWithoutLink(tx, request.id, "password_changed", at);
   }
+  const requestedAt = new Date(request.occurredAt);
   const expiresAt = new Date(requestedAt.getTime() + PASSWORD_RESET_TTL_MS);
   if (at >= expiresAt) {
     return decideWithoutLink(tx, request.id, "expired", at);
   }
+  await tx.passwordResetRequestDecision.create({
+    data: { requestId: request.id, outcome: "issued", decidedAt: at },
+  });
   const token = newSessionToken();
   await tx.passwordResetToken.create({
     data: {
@@ -144,42 +174,15 @@ export async function issueRequestedResetLink(
   return { kind: "issued", userId: user.id };
 }
 
-/** The request's earlier final outcome, when a delivery already decided it. */
-async function decisionOf(
-  tx: TransactionClient,
-  requestId: string,
-): Promise<ResetRequestOutcome | undefined> {
-  const issued = await tx.passwordResetToken.findUnique({
-    where: { id: requestId },
-    select: { userId: true },
-  });
-  if (issued !== null) {
-    return { kind: "already_issued", userId: issued.userId };
-  }
-  const outcome = await tx.passwordResetRequestOutcome.findUnique({
-    where: { requestId },
-    select: { outcome: true },
-  });
-  return outcome === null
-    ? undefined
-    : { kind: "already_decided", outcome: linklessResetOutcomeSchema.parse(outcome.outcome) };
-}
-
-/**
- * Records the request's link-less outcome. Duplicates skipped (`ON CONFLICT DO NOTHING`): a concurrent delivery of a
- * request without an account (no user lock to queue on) waits for the first one's row and then
- * leaves it; both reached the same outcome, since an account created after the request never
- * counts for it.
- */
+/** Records the request's link-less decision; a duplicate fails the transaction (primary key). */
 async function decideWithoutLink(
   tx: TransactionClient,
   requestId: string,
   outcome: LinklessResetOutcome,
   at: Date,
 ): Promise<ResetRequestOutcome> {
-  await tx.passwordResetRequestOutcome.createMany({
-    data: [{ requestId, outcome, decidedAt: at }],
-    skipDuplicates: true,
+  await tx.passwordResetRequestDecision.create({
+    data: { requestId, outcome, decidedAt: at },
   });
   return { kind: outcome };
 }

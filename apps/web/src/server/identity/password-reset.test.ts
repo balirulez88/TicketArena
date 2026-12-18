@@ -26,7 +26,7 @@ import { createSession, hashSessionToken } from "./user-sessions";
 // through. A password change likewise runs no argon2 for a request its limit refuses. Observed
 // through the service's hasher seam, which here records every call and hands it to the real
 // argon2id functions. Real Postgres and Redis (Upstash REST); the clock is the injected `now`, and
-// Postgres's clock is pinned to it, except where a test orders requests on Postgres's own clock.
+// Postgres's clock is pinned to it, except where a test runs a web clock hours off Postgres's.
 
 const database = setupTestDatabase();
 const upstash = setupTestUpstash();
@@ -367,7 +367,7 @@ describe("PasswordService.change keeps its sign-in reservation through both argo
   });
 });
 
-describe("a reset request is ordered against a password change on Postgres's clock, not the web instance's", () => {
+describe("a reset request is ordered against a password change by the account event sequence, not the web instance's clock", () => {
   // Each web instance's clock is hours off from Postgres's; Postgres's clock is the real one.
   const SKEW_MS = 3 * 60 * 60 * 1000;
 
@@ -422,7 +422,7 @@ describe("a reset request is ordered against a password change on Postgres's clo
   });
 });
 
-describe("a reset request is ordered against a registration on Postgres's clock, not the web instance's", () => {
+describe("a reset request is ordered against a registration by the account event sequence, not the web instance's clock", () => {
   const SKEW_MS = 3 * 60 * 60 * 1000;
 
   test("a request made after a registration on a clock hours ahead, on a clock hours behind, issues a link", async () => {
@@ -442,5 +442,45 @@ describe("a reset request is ordered against a registration on Postgres's clock,
     await deliverResetRequests(db, email);
 
     expect(await db().passwordResetToken.count({ where: { userId } })).toBe(1);
+  });
+});
+
+describe("a reset link's expiry is checked on Postgres's clock, not the web instance's", () => {
+  // The link was issued on Postgres's clock (expiring 30 minutes after its request); the web
+  // instance that redeems it runs hours off that clock.
+  const SKEW_MS = 3 * 60 * 60 * 1000;
+  const EXPIRES_AT = ISSUED_AT.getTime() + PASSWORD_RESET_TTL_MS;
+
+  function redeemingService(webNow: number, databaseNow: number) {
+    return createPasswordService({
+      db,
+      now: () => new Date(webNow),
+      databaseClock: async () => new Date(databaseNow),
+      logger: silentLogger,
+      limits: limitsFor("203.0.113.95"),
+    });
+  }
+
+  test("a link redeems while Postgres's clock is inside its 30 minutes, with the web clock hours past them", async () => {
+    const token = await userWithResetLink();
+
+    const userId = await redeemingService(EXPIRES_AT + SKEW_MS, EXPIRES_AT - 1).reset(
+      token,
+      NEW_PASSWORD,
+    );
+
+    expect(await db().passwordResetToken.findMany({ where: { userId } })).toMatchObject([
+      { usedAt: new Date(EXPIRES_AT + SKEW_MS) },
+    ]);
+  });
+
+  test("a link is TOKEN_INVALID once Postgres's clock reaches its expiresAt, with the web clock hours before it", async () => {
+    const token = await userWithResetLink();
+
+    expect(
+      await rejection(
+        redeemingService(ISSUED_AT.getTime() - SKEW_MS, EXPIRES_AT).reset(token, NEW_PASSWORD),
+      ),
+    ).toBeInstanceOf(TokenInvalidError);
   });
 });

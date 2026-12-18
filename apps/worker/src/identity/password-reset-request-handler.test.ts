@@ -4,7 +4,8 @@ import {
   type Logger,
   userPasswordResetRequestedPayloadSchema,
 } from "@ticketarena/contracts";
-import { createPrismaClient, type PrismaClient } from "@ticketarena/db";
+import { createPrismaClient, type PrismaClient, type TransactionClient } from "@ticketarena/db";
+import { nextAccountEventSeq } from "@ticketarena/identity";
 import {
   connectJetStreamMessageBus,
   createConsumerRunner,
@@ -16,7 +17,9 @@ import { createPasswordResetRequestHandler } from "./password-reset-request-hand
 
 // The Identity service's background step for a recorded reset request, run by a real consumer
 // runner on its identity `processed_messages`, over the real broker and Postgres. Only the clock is
-// injected: the Postgres clock the request is decided on (ADR 0033), pinned so a test can move it.
+// injected: the Postgres clock the request's 30 minutes run on (ADR 0033), pinned so a test can move
+// it, and so a request and an account change can share one millisecond. Their order is the real
+// `identity.account_event_seq`.
 const database = setupTestDatabase();
 const nats = setupTestNats();
 
@@ -54,9 +57,9 @@ const logger: Logger = {
 
 /**
  * A request as the web app records it: the normalized address and the page's language, made at
- * `occurredAt`.
+ * `occurredAt`, taking its place in the account event sequence now.
  */
-function requestReceived(email: string, locale = "en", occurredAt = ISSUED_AT) {
+async function requestReceived(email: string, locale = "en", occurredAt = ISSUED_AT) {
   const id = randomUUID();
   return {
     id,
@@ -65,8 +68,16 @@ function requestReceived(email: string, locale = "en", occurredAt = ISSUED_AT) {
     occurredAt: occurredAt.toISOString(),
     correlationId: randomUUID(),
     causationId: null,
-    payload: { email, locale },
+    payload: { email, locale, requestSeq: Number(await nextAccountEventSeq(prisma)) },
   };
+}
+
+/** A password reset or change of the user, as the web app stamps it: its place in the sequence now. */
+async function passwordChanged(userId: string) {
+  await prisma.user.update({
+    where: { id: userId },
+    data: { passwordHash: "changed", passwordChangedSeq: await nextAccountEventSeq(prisma) },
+  });
 }
 
 async function knownUser(createdAt = ISSUED_AT) {
@@ -82,25 +93,95 @@ async function knownUser(createdAt = ISSUED_AT) {
  * An identity consumer for reset requests on a fresh durable name and subject, whose Postgres clock
  * reads `now`.
  */
-async function requestRunner(now = ISSUED_AT) {
+async function requestRunner(
+  now = ISSUED_AT,
+  afterHandling: () => Promise<void> = async () => undefined,
+) {
   sequence += 1;
   const subject = `ta.user.password_reset_request_case${sequence}`;
   const consumer = `identity-password-reset-request-case${sequence}`;
+  // This runner's own log lines (its handler's and the runner's), also kept in `logLines`.
+  const messages: string[] = [];
+  const runnerLogger: Logger = {
+    info: (fields, message) => {
+      messages.push(message ?? "");
+      logger.info(fields, message);
+    },
+    warn: (fields, message) => {
+      messages.push(message ?? "");
+      logger.warn(fields, message);
+    },
+    error: (fields, message) => {
+      messages.push(message ?? "");
+      logger.error(fields, message);
+    },
+    child: () => runnerLogger,
+  };
+  const handle = createPasswordResetRequestHandler({
+    databaseClock: async () => now,
+    logger: runnerLogger,
+  });
   const runner = await createConsumerRunner({
     bus,
     prisma,
     service: "identity",
     consumer,
     filterSubject: subject,
-    handler: createPasswordResetRequestHandler({ databaseClock: async () => now, logger }),
+    logger: runnerLogger,
+    handler: async (tx: TransactionClient, message: { readonly data: string }) => {
+      const result = await handle(tx, message);
+      await afterHandling();
+      return result;
+    },
   });
-  return { runner, subject, consumer };
+  return { runner, subject, consumer, messages };
 }
+
+/**
+ * A runner whose delivery, once the handler decided, keeps its transaction open until `commit`:
+ * `decided` settles then, so a test can act while that decision is not yet committed.
+ */
+async function pausedRunner() {
+  let decided = (): void => undefined;
+  const decision = new Promise<void>((resolve) => {
+    decided = resolve;
+  });
+  let commit = (): void => undefined;
+  const committed = new Promise<void>((resolve) => {
+    commit = resolve;
+  });
+  const consumer = await requestRunner(ISSUED_AT, async () => {
+    decided();
+    await committed;
+  });
+  return { consumer, decided: decision, commit };
+}
+
+/**
+ * Waits until this many sessions of the test database wait on an advisory lock (a request's claim),
+ * not on a row, a transaction id or anything else another test might hold.
+ */
+async function claimWaiters(count: number): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const [row] = await prisma.$queryRaw<{ waiting: number }[]>`
+          SELECT count(DISTINCT l.pid)::int AS waiting
+          FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE l.locktype = 'advisory' AND NOT l.granted AND a.datname = current_database()`;
+        return row?.waiting ?? 0;
+      },
+      { timeout: 10_000 },
+    )
+    .toBeGreaterThanOrEqual(count);
+}
+
+type Request = Awaited<ReturnType<typeof requestReceived>>;
 
 /** Delivers the request under `msgId` and waits until the runner has handled it. */
 async function deliver(
   { runner, subject }: Awaited<ReturnType<typeof requestRunner>>,
-  envelope: ReturnType<typeof requestReceived>,
+  envelope: Request,
   msgId = envelope.id,
 ) {
   await bus.publish({ subject, data: JSON.stringify(envelope), msgId });
@@ -118,7 +199,7 @@ describe("identity password reset request consumer", () => {
   it("issues one reset token and one user.password_reset_requested for an address with an account, caused by the request", async () => {
     const { userId, email } = await knownUser();
     const consumer = await requestRunner();
-    const request = requestReceived(email, "hu");
+    const request = await requestReceived(email, "hu");
     try {
       await deliver(consumer, request);
     } finally {
@@ -157,7 +238,7 @@ describe("identity password reset request consumer", () => {
   it("issues nothing more when the same request is delivered again, under its own or another message id", async () => {
     const { userId, email } = await knownUser();
     const consumer = await requestRunner();
-    const request = requestReceived(email);
+    const request = await requestReceived(email);
     try {
       await deliver(consumer, request);
       // The same request under another message id, as after a relay crash past the broker's
@@ -169,6 +250,7 @@ describe("identity password reset request consumer", () => {
 
     expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
     expect(await resetMails(userId)).toHaveLength(1);
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "issued", decidedAt: ISSUED_AT });
     expect(
       await prisma.identityProcessedMessage.count({ where: { consumer: consumer.consumer } }),
     ).toBe(2);
@@ -181,8 +263,8 @@ describe("identity password reset request consumer", () => {
       where: { eventType: "user.password_reset_requested" },
     });
     const requests = [
-      requestReceived(`nobody-${randomUUID()}@example.com`),
-      requestReceived(`not an address ${randomUUID()}`),
+      await requestReceived(`nobody-${randomUUID()}@example.com`),
+      await requestReceived(`not an address ${randomUUID()}`),
     ];
     try {
       for (const request of requests) {
@@ -209,8 +291,8 @@ describe("identity password reset request consumer", () => {
     const consumer = await requestRunner();
     logLines = [];
     try {
-      await deliver(consumer, requestReceived(email));
-      await deliver(consumer, requestReceived(unknown));
+      await deliver(consumer, await requestReceived(email));
+      await deliver(consumer, await requestReceived(unknown));
     } finally {
       await consumer.runner.stop();
     }
@@ -225,7 +307,7 @@ describe("identity password reset request consumer", () => {
   it("issues one link for a request processed within its window, expiring 30 minutes after the request", async () => {
     const { userId, email } = await knownUser();
     const consumer = await requestRunner(at(29));
-    const request = requestReceived(email);
+    const request = await requestReceived(email);
     try {
       await deliver(consumer, request);
     } finally {
@@ -241,7 +323,7 @@ describe("identity password reset request consumer", () => {
   it("issues no link for a request processed 30 minutes or more after it was made, and a redelivery on a lagging clock issues none either", async () => {
     const { userId, email } = await knownUser();
     const late = await requestRunner(at(30));
-    const request = requestReceived(email);
+    const request = await requestReceived(email);
     try {
       await deliver(late, request);
     } finally {
@@ -258,15 +340,16 @@ describe("identity password reset request consumer", () => {
 
     expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
     expect(await resetMails(userId)).toHaveLength(0);
-    expect(await outcomeOf(request.id)).toMatchObject({ outcome: "expired", decidedAt: at(30) });
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "expired", decidedAt: at(30) });
   });
 
-  it("issues no link for a request made before a password reset or change and processed after it, nor on its redelivery", async () => {
+  // The request and the account change share one millisecond on the pinned clock: only their
+  // places in the account event sequence order them.
+  it("(a) issues no link for a request followed by a password reset or change in the same millisecond, nor on its redelivery", async () => {
     const { userId, email } = await knownUser();
-    const request = requestReceived(email, "en", at(1));
-    // The web's reset or change committed after the request was made.
-    await prisma.user.update({ where: { id: userId }, data: { passwordChangedAt: at(2) } });
-    const consumer = await requestRunner(at(3));
+    const request = await requestReceived(email);
+    await passwordChanged(userId);
+    const consumer = await requestRunner();
     try {
       await deliver(consumer, request);
       await deliver(consumer, request, `${request.id}:again`);
@@ -276,18 +359,51 @@ describe("identity password reset request consumer", () => {
 
     expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
     expect(await resetMails(userId)).toHaveLength(0);
-    expect(await outcomeOf(request.id)).toMatchObject({ outcome: "password_changed" });
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "password_changed" });
     expect(
       await prisma.identityProcessedMessage.count({ where: { consumer: consumer.consumer } }),
     ).toBe(2);
   });
 
-  it("issues a link for a request made after the latest password change", async () => {
+  it("(b) issues a link for a request made after a password reset or change in the same millisecond", async () => {
     const { userId, email } = await knownUser();
-    await prisma.user.update({ where: { id: userId }, data: { passwordChangedAt: at(1) } });
-    const consumer = await requestRunner(at(3));
+    await passwordChanged(userId);
+    const request = await requestReceived(email);
+    const consumer = await requestRunner();
     try {
-      await deliver(consumer, requestReceived(email, "en", at(1)));
+      await deliver(consumer, request);
+    } finally {
+      await consumer.runner.stop();
+    }
+
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
+    expect(await resetMails(userId)).toHaveLength(1);
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "issued" });
+  });
+
+  it("(c) issues no link for an address registered after the request in the same millisecond, nor on its redelivery", async () => {
+    const email = `late-${randomUUID()}@example.com`;
+    const request = await requestReceived(email);
+    const { userId } = await knownUserWith(email, ISSUED_AT);
+    const consumer = await requestRunner();
+    try {
+      await deliver(consumer, request);
+      await deliver(consumer, request, `${request.id}:again`);
+    } finally {
+      await consumer.runner.stop();
+    }
+
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
+    expect(await resetMails(userId)).toHaveLength(0);
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "no_account" });
+  });
+
+  it("(d) issues a link for an address registered before the request in the same millisecond", async () => {
+    const { userId, email } = await knownUser(ISSUED_AT);
+    const request = await requestReceived(email);
+    const consumer = await requestRunner();
+    try {
+      await deliver(consumer, request);
     } finally {
       await consumer.runner.stop();
     }
@@ -296,27 +412,9 @@ describe("identity password reset request consumer", () => {
     expect(await resetMails(userId)).toHaveLength(1);
   });
 
-  it("issues no link for an address registered after the request and before it was processed, nor on its redelivery", async () => {
-    const email = `late-${randomUUID()}@example.com`;
-    const request = requestReceived(email, "en", at(1));
-    const consumer = await requestRunner(at(3));
-    let userId = "";
-    try {
-      ({ userId } = await knownUserWith(email, at(2)));
-      await deliver(consumer, request);
-      await deliver(consumer, request, `${request.id}:again`);
-    } finally {
-      await consumer.runner.stop();
-    }
-
-    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
-    expect(await resetMails(userId)).toHaveLength(0);
-    expect(await outcomeOf(request.id)).toMatchObject({ outcome: "no_account" });
-  });
-
   it("an unknown address's outcome is final: an account registered with it before a redelivery gets no link", async () => {
     const email = `later-${randomUUID()}@example.com`;
-    const request = requestReceived(email);
+    const request = await requestReceived(email);
     const consumer = await requestRunner(at(1));
     let userId = "";
     try {
@@ -329,12 +427,103 @@ describe("identity password reset request consumer", () => {
 
     expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
     expect(await resetMails(userId)).toHaveLength(0);
-    expect(await outcomeOf(request.id)).toMatchObject({ outcome: "no_account", decidedAt: at(1) });
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "no_account", decidedAt: at(1) });
   });
 });
 
-const outcomeOf = (requestId: string) =>
-  prisma.passwordResetRequestOutcome.findUnique({ where: { requestId } });
+describe("concurrent deliveries of one request", () => {
+  // Two workers deliver one request under different message ids (two consumers, each with its own
+  // processed_messages), and the first one's transaction is held open after it decided: the second
+  // runs while that decision is not yet committed, exactly where the two could disagree.
+  it("a registration committing between them cannot make one decide no_account and the other issue a link", async () => {
+    const email = `in-flight-${randomUUID()}@example.com`;
+    // The registration takes its place in the sequence before the request and commits only after
+    // the first delivery decided: an account the request may count, invisible to that delivery.
+    let commitRegistration = (): void => undefined;
+    const registrationCommits = new Promise<void>((resolve) => {
+      commitRegistration = resolve;
+    });
+    let registeredSeq = (): void => undefined;
+    const seqTaken = new Promise<void>((resolve) => {
+      registeredSeq = resolve;
+    });
+    const userId = randomUUID();
+    const registration = prisma.$transaction(
+      async (tx) => {
+        await tx.user.create({
+          data: { id: userId, email, passwordHash: "h", createdAt: ISSUED_AT },
+        });
+        registeredSeq();
+        await registrationCommits;
+      },
+      { timeout: 30_000 },
+    );
+    await seqTaken;
+    const request = await requestReceived(email);
+    const first = await pausedRunner();
+    const second = await requestRunner();
+    try {
+      const firstDelivery = deliver(first.consumer, request);
+      await first.decided;
+      commitRegistration();
+      await registration;
+      // The second waits on the request's claim (an advisory lock) until the first commits.
+      const secondDelivery = deliver(second, request, `${request.id}:other-worker`);
+      await claimWaiters(1);
+      first.commit();
+      await Promise.all([firstDelivery, secondDelivery]);
+    } finally {
+      first.commit();
+      commitRegistration();
+      await Promise.allSettled([registration]);
+      await first.consumer.runner.stop();
+      await second.runner.stop();
+    }
+
+    // Its first and only attempt found the first's decision: no error, no unique violation, no retry.
+    expect(second.messages).toEqual(["password reset request already decided", "message handled"]);
+    expect(
+      await prisma.passwordResetRequestDecision.findMany({ where: { requestId: request.id } }),
+    ).toMatchObject([{ outcome: "no_account" }]);
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
+    expect(await resetMails(userId)).toHaveLength(0);
+  });
+
+  it("of two concurrent deliveries of a known account's request, one token and one mail are written", async () => {
+    const { userId, email } = await knownUser();
+    const request = await requestReceived(email);
+    const first = await pausedRunner();
+    const second = await requestRunner();
+    try {
+      const firstDelivery = deliver(first.consumer, request);
+      await first.decided;
+      // The second waits on the request's claim (an advisory lock) until the first commits.
+      const secondDelivery = deliver(second, request, `${request.id}:other-worker`);
+      await claimWaiters(1);
+      first.commit();
+      await Promise.all([firstDelivery, secondDelivery]);
+    } finally {
+      first.commit();
+      await first.consumer.runner.stop();
+      await second.runner.stop();
+    }
+
+    expect(second.messages).toEqual(["password reset request already decided", "message handled"]);
+    expect(
+      await prisma.passwordResetRequestDecision.findMany({ where: { requestId: request.id } }),
+    ).toMatchObject([{ outcome: "issued" }]);
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
+    expect(await resetMails(userId)).toHaveLength(1);
+    expect(
+      await prisma.identityProcessedMessage.count({
+        where: { consumer: { in: [first.consumer.consumer, second.consumer] } },
+      }),
+    ).toBe(2);
+  });
+});
+
+const decisionOf = (requestId: string) =>
+  prisma.passwordResetRequestDecision.findUnique({ where: { requestId } });
 
 async function knownUserWith(email: string, createdAt: Date) {
   const userId = randomUUID();

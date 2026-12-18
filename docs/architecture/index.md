@@ -155,34 +155,39 @@ worker share (token creation and hashing, `normalizeEmail`, `lockUser`, and
   only so a test can wait a short one out in real time, since a test cannot move Redis's clock.
   The ticket 84 sign-in and registration limits keep the app clock.
   **Asynchronous, durable intake:** a request the limits let through does the same for every
-  address, known, unknown or malformed: one insert of `user.password_reset_request_received`
-  (`{ email, locale }`, the email normalized; aggregate `password_reset_request`) into the identity
-  outbox, then the answer (`null`). The request path never reads the account, so neither the
-  answer nor its timing tells an existing account from an unknown one, and a later failure of the
-  background step cannot change an answer already given. The identity relay publishes the event,
-  and the worker's identity consumer `identity-password-reset-request` (identity
-  `processed_messages`, ADR 0007 and ADR 0009; retries, DLQ and recovery as every consumer's) runs
-  `issueRequestedResetLink` in its transaction. **It decides the request as of when it was made**
-  (the event's `occurredAt`, its time at intake), not when it runs: it looks the address up
-  and, under the user row lock, issues a link only if the account existed then
-  (`users.createdAt <= occurredAt`), its password has not changed since
-  (`users.passwordChangedAt`, stamped by every reset and change in the transaction that writes the
-  hash, null since registration, must be null or `<= occurredAt`) and the request's 30 minutes are
-  not over at the time read after the lock. **Every time compared here is Postgres's**
-  (`postgresClock`, `clock_timestamp()`; ADR 0033): `occurredAt`, `createdAt`,
-  `passwordChangedAt`, the consumer's time and the redemption's expiry check, so clock skew
-  between app instances, even of hours, cannot reorder a request against a registration, a reset
-  or a change; the services take it as `databaseClock`, injectable only so a test can pin it. The
-  link is then a reset token (random 256-bit,
-  only its SHA-256 in `identity.password_reset_tokens`, single-use, `expiresAt` = `occurredAt` + 30
-  minutes, however late it was issued) and `user.password_reset_requested` (`userId`, `email`,
-  site-relative link `/<locale>/reset-password?token=<token>`, caused by the request) in the
-  identity outbox. Otherwise it records the link-less outcome (`no_account`, `password_changed`,
-  `expired`) in `identity.password_reset_request_outcomes`. **The outcome is final per request:**
-  the token's row and the outcome's row both take the request's event id, and every delivery reads
-  them first, so a request delivered again under another message id never reconsiders it: at most
-  one token and one mail per request, none once decided against, and never a link that a later
-  reset or change, or a later registration of the address, would have ruled out. An unknown address
+  address, known, unknown or malformed: it takes its place in `identity.account_event_seq`
+  (`nextval`) and inserts `user.password_reset_request_received` (`{ email, locale, requestSeq }`,
+  the email normalized; aggregate `password_reset_request`) into the identity outbox, then answers
+  (`null`). The request path never reads the account, so neither the answer nor its timing tells
+  an existing account from an unknown one, and a later failure of the background step cannot
+  change an answer already given. The identity relay publishes the event, and the worker's identity
+  consumer `identity-password-reset-request` (identity `processed_messages`, ADR 0007 and ADR 0009;
+  retries, DLQ and recovery as every consumer's) runs `issueRequestedResetLink` in its
+  transaction. **One transaction decides each request, once** (ADR 0033): it claims the request
+  (`pg_advisory_xact_lock` on a key derived from its event id), reads the request's row in
+  `identity.password_reset_request_decisions` and, when there is one, writes nothing more; only
+  then does it look the address up, take the user row lock and write exactly one decision row:
+  `issued`, `no_account`, `password_changed` or `expired`. Concurrent deliveries of one request
+  under different message ids wait on the claim and then find the decision, and the row's primary
+  key admits one decision even so. **It decides the request as of when it was made**, by one
+  sequence, never by timestamps: a registration takes `users.createdSeq` (the insert's default),
+  and every reset and change takes `users.passwordChangedSeq` under the user lock in the
+  transaction that writes the hash (null since registration), from the same
+  `identity.account_event_seq`. A link only if `createdSeq < requestSeq` and `passwordChangedSeq`
+  is null or `< requestSeq`, so a request and a change in the same millisecond still have one
+  order. A registration that took its place before the request but commits only after the consumer
+  looked the address up is not seen and decided `no_account` (fail closed). **The 30 minutes run
+  on Postgres's clock** (`postgresClock`, `clock_timestamp()`): the request's `occurredAt` (read
+  at intake), the consumer's time (read after its locks) and the redemption's expiry checks, so
+  clock skew between app instances, even of hours, neither lengthens nor shortens a link; the
+  services take it as `databaseClock`, injectable only so a test can pin it. An `issued` request
+  gets a reset token (random 256-bit, only its SHA-256 in `identity.password_reset_tokens`, its
+  `id` the request's event id, single-use, `expiresAt` = `occurredAt` + 30 minutes, however late
+  it was issued) and `user.password_reset_requested` (`userId`, `email`, site-relative link
+  `/<locale>/reset-password?token=<token>`, caused by the request) in the identity outbox, in the
+  transaction of its decision. **The decision is final per request:** at most one token and one
+  mail per request, none once decided against, and never a link that a later reset or change, or
+  a later registration of the address, would have ruled out. An unknown address
   is kept only inside the event: in the outbox until the retention job deletes it 14 days after it
   was published, in the stream for its 7-day `max_age`, and, for a request that exhausts its
   retries or fails the consumer's schema gate, in the DLQ, which keeps the full envelope (the

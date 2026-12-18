@@ -24,9 +24,9 @@ export interface PrunedRows {
   readonly processed: number;
 }
 
-/** Identity also prunes its password reset request outcomes (ADR 0033). */
+/** Identity also prunes its password reset request decisions (ADR 0033). */
 export interface IdentityPrunedRows extends PrunedRows {
-  readonly resetRequestOutcomes: number;
+  readonly resetRequestDecisions: number;
 }
 
 /** What one run deleted, per service schema. */
@@ -71,8 +71,8 @@ const KEEP_FOR_REFUND_CUTOVER = `
  * requests above. A row is aged by `publishedAt`, the time its message entered the stream, so a row
  * outlives its stream copy by at least seven days and recovery can re-publish it.
  *
- * Identity's `password_reset_request_outcomes` go after the same retention by `decidedAt`: a
- * request's outcome is decided after its event was published, so it outlives every copy of the
+ * Identity's `password_reset_request_decisions`, issued ones included, go after the same retention
+ * by `decidedAt`: a request is decided after its event was published, so it outlives every copy of the
  * event recovery could still deliver, and past the request's 30 minutes any delivery is decided
  * `expired` anyway (ADR 0033).
  */
@@ -122,10 +122,10 @@ export async function pruneRetention(options: PruneRetentionOptions): Promise<Pr
     notification: await prune("notification"),
     identity: {
       ...(await prune("identity")),
-      resetRequestOutcomes: await deleteInBatches(
+      resetRequestDecisions: await deleteInBatches(
         options.prisma,
-        `DELETE FROM "identity"."password_reset_request_outcomes" WHERE "requestId" IN (
-           SELECT "requestId" FROM "identity"."password_reset_request_outcomes"
+        `DELETE FROM "identity"."password_reset_request_decisions" WHERE "requestId" IN (
+           SELECT "requestId" FROM "identity"."password_reset_request_decisions"
            WHERE "decidedAt" < $1::timestamptz
            LIMIT $2)`,
         cutoff,

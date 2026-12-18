@@ -1,10 +1,14 @@
 import type { TransactionClient } from "@ticketarena/db";
 
 /**
- * Reads the time the reset-request ordering is decided on. Every timestamp that ordering compares
- * (a request's time, `users.createdAt`, `users.passwordChangedAt`) and the request's 30-minute
- * window come from this one clock, so clock skew between web and worker instances cannot reorder a
- * request against a registration, a reset or a change (ADR 0033). Injectable so a test can pin it.
+ * Reads the time a reset link's 30 minutes run on. Every time that window compares comes from this
+ * one clock: the request's time (`occurredAt`, read at intake, from which `expiresAt` is set), the
+ * background step's processing time (a request processed 30 minutes or more after it is `expired`),
+ * and the redemption's two expiry checks (the unlocked filter before any argon2 work, and the
+ * conditional UPDATE under the user lock). Clock skew between web and worker instances therefore
+ * cannot lengthen or shorten a link (ADR 0033). The order of a request against registrations and
+ * password writes is not a time at all: it is `identity.account_event_seq`. Injectable so a test
+ * can pin it.
  */
 export type DatabaseClock = (db: Pick<TransactionClient, "$queryRaw">) => Promise<Date>;
 

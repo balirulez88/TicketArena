@@ -11,12 +11,17 @@ import {
   PASSWORD_RESETS_PER_ADDRESS,
   RateLimitedError,
   SIGN_IN_FAILURES_PER_EMAIL,
+  SIGN_IN_RESERVATION_MS,
 } from "./account-limits";
 import { InvalidCredentialsError } from "./accounts";
 import { TokenInvalidError } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
-import { createPasswordService, PASSWORD_RESET_TTL_MS } from "./password-reset";
-import { createSession } from "./user-sessions";
+import {
+  createPasswordService,
+  PASSWORD_RESET_TTL_MS,
+  PasswordChangeLapsedError,
+} from "./password-reset";
+import { createSession, hashSessionToken } from "./user-sessions";
 
 // `resetPassword` needs no sign-in, so a made-up token must cost the server no argon2 hash: the
 // password is hashed only once a usable token was found, and only for a request its limit let
@@ -209,5 +214,105 @@ describe("a refused password request runs no argon2", () => {
 
     expect(verified).toEqual([]);
     expect(hashed).toEqual([]);
+  });
+});
+
+describe("PasswordService.change keeps its sign-in reservation through both argon2 operations", () => {
+  // The reservation is taken at ISSUED_AT and ends this much later.
+  const RESERVATION_END = new Date(ISSUED_AT.getTime() + SIGN_IN_RESERVATION_MS);
+
+  /**
+   * A service whose clock starts at ISSUED_AT and is moved by the argon2 work: to `afterVerify`
+   * once the current password was checked, to `afterHash` once the new one was hashed.
+   */
+  function clockedService(
+    address: string,
+    moves: { readonly afterVerify?: Date; readonly afterHash?: Date },
+  ) {
+    let at = ISSUED_AT;
+    return createPasswordService({
+      db,
+      now: () => at,
+      logger: silentLogger,
+      limits: limitsFor(address),
+      hasher: {
+        hash: async (password) => {
+          const passwordHash = await hashPassword(password);
+          at = moves.afterHash ?? at;
+          return passwordHash;
+        },
+        verify: async (passwordHash, password) => {
+          const right = await verifyPassword(passwordHash, password);
+          at = moves.afterVerify ?? at;
+          return right;
+        },
+      },
+    });
+  }
+
+  /** A signed-in user with a second session and an unused reset link. */
+  async function account() {
+    const { userId, token } = await signedInUser();
+    const other = await db().$transaction((tx) => createSession(tx, userId, ISSUED_AT));
+    const { email } = await db().user.findUniqueOrThrow({ where: { id: userId } });
+    await service().passwords.requestReset(email, "en");
+    return { userId, token, otherToken: other.token };
+  }
+
+  /** The password is still `PASSWORD`, the other session is live and the reset link unused. */
+  async function expectUnchanged(userId: string): Promise<void> {
+    const user = await db().user.findUniqueOrThrow({ where: { id: userId } });
+    expect(await verifyPassword(user.passwordHash, PASSWORD)).toBe(true);
+    expect(await db().userSession.count({ where: { userId, revokedAt: null } })).toBe(2);
+    expect(await db().passwordResetToken.findMany({ where: { userId } })).toMatchObject([
+      { usedAt: null, invalidatedAt: null },
+    ]);
+  }
+
+  test("a right current password whose new password is hashed only at the reservation's end is refused as lapsed and changes nothing", async () => {
+    const { userId, token } = await account();
+    const passwords = clockedService("203.0.113.80", { afterHash: RESERVATION_END });
+
+    expect(
+      await rejection(
+        passwords.change(userId, token, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }),
+      ),
+    ).toBeInstanceOf(PasswordChangeLapsedError);
+
+    await expectUnchanged(userId);
+  });
+
+  test("a wrong current password checked only at the reservation's end is refused as lapsed, without a verdict", async () => {
+    const { userId, token } = await account();
+    const passwords = clockedService("203.0.113.81", { afterVerify: RESERVATION_END });
+
+    expect(
+      await rejection(
+        passwords.change(userId, token, {
+          currentPassword: "not the password at all",
+          newPassword: NEW_PASSWORD,
+        }),
+      ),
+    ).toBeInstanceOf(PasswordChangeLapsedError);
+
+    await expectUnchanged(userId);
+  });
+
+  test("a right current password whose new password is hashed just inside the reservation commits", async () => {
+    const { userId, token, otherToken } = await account();
+    const passwords = clockedService("203.0.113.82", {
+      afterHash: new Date(RESERVATION_END.getTime() - 1),
+    });
+
+    await passwords.change(userId, token, { currentPassword: PASSWORD, newPassword: NEW_PASSWORD });
+
+    const user = await db().user.findUniqueOrThrow({ where: { id: userId } });
+    expect(await verifyPassword(user.passwordHash, NEW_PASSWORD)).toBe(true);
+    const sessions = await db().userSession.findMany({ where: { userId, revokedAt: null } });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.tokenHash).not.toBe(await hashSessionToken(otherToken));
+    expect(await db().passwordResetToken.findMany({ where: { userId } })).toMatchObject([
+      { usedAt: null, invalidatedAt: new Date(RESERVATION_END.getTime() - 1) },
+    ]);
   });
 });

@@ -1,15 +1,18 @@
-import type { PrismaClient } from "@ticketarena/db";
+import type { PrismaClient, TransactionClient } from "@ticketarena/db";
 
-// Test-only: queue requests on one user's row lock in a known order, so a test can make
-// transactions of one user overlap exactly where a race would. Real Postgres; nothing is faked.
+// Test-only: queue requests on one user's row lock (or one session's) in a known order, so a test
+// can make transactions of one user overlap exactly where a race would. Real Postgres; nothing is
+// faked.
+
+type RowLock = (tx: TransactionClient) => Promise<unknown>;
 
 /**
- * Holds a FOR UPDATE lock on the user's row until `release`. `taken` settles once the lock is held
+ * Holds a FOR UPDATE lock on one row until `release`. `taken` settles once the lock is held
  * and rejects if the holding transaction fails first; `held` settles when the transaction ends.
  */
-function lockUserRow(
+function lockRow(
   db: () => PrismaClient,
-  userId: string,
+  lockIn: RowLock,
 ): {
   taken: Promise<void>;
   release: () => void;
@@ -25,29 +28,29 @@ function lockUserRow(
   });
   const held = db().$transaction(
     async (tx) => {
-      await tx.$queryRaw`SELECT 1 FROM "identity"."users" WHERE "id" = ${userId}::uuid FOR UPDATE`;
+      await lockIn(tx);
       lockTaken();
       await released;
     },
     { timeout: 60_000 },
   );
   const endedFirst = held.then(() => {
-    throw new Error("the user row lock ended before it was taken");
+    throw new Error("the row lock ended before it was taken");
   });
   return { taken: Promise.race([signalled, endedFirst]), release, held };
 }
 
-/** Starts a request and returns it once it waits on the locked user row. */
+/** Starts a request and returns it once it waits on the locked row. */
 export type Enqueue = <T>(request: Promise<T>) => Promise<() => Promise<T>>;
 
 /** Settles only if the request finishes, which a request queued on a held lock must not do. */
 function finishedEarly(request: Promise<unknown>): Promise<never> {
   return request.then(
     () => {
-      throw new Error("the request finished before it waited on the user row");
+      throw new Error("the request finished before it waited on the locked row");
     },
     (error: unknown) => {
-      throw new Error("the request failed before it waited on the user row", { cause: error });
+      throw new Error("the request failed before it waited on the locked row", { cause: error });
     },
   );
 }
@@ -58,13 +61,46 @@ function finishedEarly(request: Promise<unknown>): Promise<never> {
  * starts, and the lock's transaction and all started requests are awaited together after the
  * release, so a failure in cleanup never hides the failure that ended the queue.
  */
-export async function whileUserRowLocked<R>(
+export function whileUserRowLocked<R>(
   db: () => PrismaClient,
   userId: string,
   queue: (enqueue: Enqueue) => Promise<R>,
   beforeRelease: () => void = () => undefined,
 ): Promise<R> {
-  const lock = lockUserRow(db, userId);
+  return whileRowLocked(
+    db,
+    (tx) => tx.$queryRaw`SELECT 1 FROM "identity"."users" WHERE "id" = ${userId}::uuid FOR UPDATE`,
+    queue,
+    beforeRelease,
+  );
+}
+
+/**
+ * As `whileUserRowLocked`, on the row of the session whose token hashes to `tokenHash`: a request
+ * queued here already holds its user's row lock and waits only for the session's.
+ */
+export function whileSessionRowLocked<R>(
+  db: () => PrismaClient,
+  tokenHash: string,
+  queue: (enqueue: Enqueue) => Promise<R>,
+  beforeRelease: () => void = () => undefined,
+): Promise<R> {
+  return whileRowLocked(
+    db,
+    (tx) =>
+      tx.$queryRaw`SELECT 1 FROM "identity"."user_sessions" WHERE "tokenHash" = ${tokenHash} FOR UPDATE`,
+    queue,
+    beforeRelease,
+  );
+}
+
+async function whileRowLocked<R>(
+  db: () => PrismaClient,
+  lockIn: RowLock,
+  queue: (enqueue: Enqueue) => Promise<R>,
+  beforeRelease: () => void,
+): Promise<R> {
+  const lock = lockRow(db, lockIn);
   await lock.taken;
   const started: Promise<unknown>[] = [];
   const enqueue: Enqueue = async (request) => {

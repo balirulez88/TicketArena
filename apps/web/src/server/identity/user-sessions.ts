@@ -102,29 +102,32 @@ export async function sessionOwner(
 }
 
 /**
- * Locks the session a token names (`FOR UPDATE`) and tells whether it is a live session of the
- * user at `now`. Call it under the user's row lock, after `lockUser`: the session row lock makes
- * any transaction that ends this session (a sign-out, a sign-in that rotates it, a reset or a
- * sign-out everywhere) either commit before the answer, which then sees it ended, or wait until
- * the caller commits. The caller may therefore act from this session until it commits.
+ * Locks the session a token names (`FOR UPDATE`), then reads the clock and returns that time when
+ * the session is a live session of the user at it; `undefined` otherwise. Call it under the user's
+ * row lock, after `lockUser`: the session row lock makes any transaction that ends this session (a
+ * sign-out, a sign-in that rotates it, a reset or a sign-out everywhere) either commit before the
+ * answer, which then sees it ended, or wait until the caller commits. The caller may therefore act
+ * from this session until it commits, and uses the returned time for everything it writes.
  */
 export async function lockLiveSession(
   tx: TransactionClient,
   userId: string,
   token: string | undefined,
-  now: Date,
-): Promise<boolean> {
+  now: () => Date,
+): Promise<Date | undefined> {
   if (token === undefined || !TOKEN_SHAPE.test(token)) {
-    return false;
+    return undefined;
   }
   const tokenHash = await hashSessionToken(token);
   await tx.$queryRaw`
     SELECT 1 FROM "identity"."user_sessions" WHERE "tokenHash" = ${tokenHash} FOR UPDATE`;
-  // Read after the lock is held, so it sees the latest committed state of the row.
+  // Both read after the lock is held: the row's latest committed state, and the time, since the
+  // wait for the lock may outlast the session, which must then count as ended.
+  const at = now();
   const live = await tx.userSession.count({
-    where: { userId, tokenHash, revokedAt: null, expiresAt: { gt: now } },
+    where: { userId, tokenHash, revokedAt: null, expiresAt: { gt: at } },
   });
-  return live === 1;
+  return live === 1 ? at : undefined;
 }
 
 /**

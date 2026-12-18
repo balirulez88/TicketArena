@@ -172,15 +172,24 @@ Code: `apps/web/src/server/identity/`. Tables: the `identity` schema
   email one attempt per minute) reserve the attempt before any argon2 runs, a wrong current
   password counts as a failed attempt, and the limits fail closed (`RATE_LIMITED`, or
   `SERVICE_UNAVAILABLE` without a domain code). A wrong current password is `FORBIDDEN` /
-  `INVALID_CREDENTIALS` and changes nothing. With the right one it locks the user row, is refused
-  as `INVALID_CREDENTIALS` if the hash it checked was replaced meanwhile (a reset or another change
-  committed first), then locks the presented session's row and is refused as `AUTH_REQUIRED` if
-  that session is no longer live (a sign-out, a reset or a sign-out everywhere committed first);
-  otherwise it revokes every other session of the user, invalidates every unused reset token and
-  sets the new password; the current session and its cookie keep working.
+  `INVALID_CREDENTIALS` and changes nothing. With the right one the new password is hashed, still
+  under the same reservation, then the transaction locks the user row, is refused as
+  `INVALID_CREDENTIALS` if the hash it checked was replaced meanwhile (a reset or another change
+  committed first), then locks the presented session's row, reads the app clock, and is refused as
+  `AUTH_REQUIRED` if that session is no longer live at that time (a sign-out, a reset or a
+  sign-out everywhere committed first, or it expired while the request waited); otherwise it
+  revokes every other session of the user, invalidates every unused reset token and sets the new
+  password, all stamped with that time; the current session and its cookie keep working. The
+  reservation's end is the change's deadline, checked last inside the transaction as a sign-in's
+  is: a change that would commit at or after it rolls back (no new password, no revocation, no
+  invalidated link). A current password, right or wrong, whose check or commit outlived the
+  reservation gets no verdict: it counts as a failed attempt, is logged as lapsed ("it outlived its
+  sign-in reservation", not as a limiter outage) and is answered `SERVICE_UNAVAILABLE` without a
+  domain code. The attempt is settled only once the transaction decided.
   `account.signOutEverywhere()` needs a user; it locks the user row, then the presented session's
-  row, and is `AUTH_REQUIRED` with nothing changed when that session ended while it waited;
-  otherwise it revokes every session of the user (this browser's included) and clears the cookie.
+  row, reads the app clock after both, and is `AUTH_REQUIRED` with nothing changed when that
+  session ended (or expired) while it waited; otherwise it revokes every session of the user (this
+  browser's included) at that time and clears the cookie.
   Every transaction that writes a user's password, sessions or tokens takes that user's row lock
   first, so they run one at a time per user (one shared helper, `lockUser` in
   `identity/user-sessions.ts`, which email confirmation and sign-in use too); a plain sign-out

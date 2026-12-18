@@ -42,6 +42,19 @@ async function limited<T>(step: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * A password change that outlived its sign-in reservation: past it the limits no longer count the
+ * attempt, so neither a right nor a wrong current password gets a verdict. Nothing was written.
+ */
+export class PasswordChangeLapsedError extends Error {
+  readonly code = "PASSWORD_CHANGE_LAPSED";
+
+  constructor() {
+    super("PASSWORD_CHANGE_LAPSED: the password change finished after its reservation");
+    this.name = "PasswordChangeLapsedError";
+  }
+}
+
 /** Ends every unused reset link of the user, so no earlier or leaked link can set the password. */
 async function invalidateResetTokens(
   tx: TransactionClient,
@@ -79,6 +92,8 @@ export interface PasswordService {
    * keeps working; `AuthRequiredError` when it has ended meanwhile. The current password is
    * checked as a sign-in of the user's email is, under the same limits (`RateLimitedError`,
    * `AccountLimitsUnavailableError`), so a stolen session cannot guess it faster than a sign-in.
+   * The change commits only inside that attempt's reservation: past it, a right and a wrong
+   * current password alike get `PasswordChangeLapsedError` and nothing is written.
    */
   change(
     userId: string,
@@ -157,10 +172,6 @@ export function createPasswordService({
     });
   }
 
-  /**
-   * Whether `password` is the user's current one, counted as a sign-in attempt of their email.
-   * The attempt is reserved before argon2 runs, so a refused one costs none.
-   */
   /** Settles an attempt best effort, as a sign-in does: an unsettled one lapses on its own. */
   async function settle(step: () => Promise<void>): Promise<void> {
     try {
@@ -173,32 +184,46 @@ export function createPasswordService({
     }
   }
 
-  async function checkCurrentPassword(
-    user: { readonly id: string; readonly email: string; readonly passwordHash: string },
-    password: string,
+  /**
+   * The change once its sign-in attempt is reserved: checks the current password, hashes the new
+   * one and commits, all before `deadline` (the reservation's end) or not at all.
+   */
+  async function changeBefore(
+    user: { readonly id: string; readonly passwordHash: string },
+    currentToken: string | undefined,
+    {
+      currentPassword,
+      newPassword,
+    }: { readonly currentPassword: string; readonly newPassword: string },
+    deadline: Date,
   ): Promise<void> {
-    const attempt = await limited(() => limits.beforeSignIn(user.email, now()));
-    let right: boolean;
-    try {
-      right = await hasher.verify(user.passwordHash, password);
-    } catch (error) {
-      await settle(() => attempt.release());
-      throw error;
+    if (!(await hasher.verify(user.passwordHash, currentPassword))) {
+      throw new InvalidCredentialsError();
     }
-    if (right) {
-      await settle(() => attempt.succeeded());
-      return;
-    }
-    await limited(() => attempt.failed(now()));
-    // As for a sign-in: past its reservation the limits no longer count this attempt, so its
-    // verdict is withheld, or the limit would no longer bound the guesses answered.
-    if (now() >= attempt.expiresAt) {
-      throw new AccountLimitsUnavailableError({
-        cause: new Error("the password check outlived its reservation"),
-      });
-    }
-    logger.info({ userId: user.id }, "password change refused: wrong current password");
-    throw new InvalidCredentialsError();
+    const passwordHash = await hasher.hash(newPassword);
+    await db().$transaction(async (tx) => {
+      // The current password was checked against this hash, outside the lock. A reset or another
+      // change that committed meanwhile replaced it, and the password checked is then no longer
+      // the current one.
+      if ((await lockUser(tx, user.id)) !== user.passwordHash) {
+        throw new InvalidCredentialsError();
+      }
+      // The browser's own session must still be live, and stay so until this commits: a
+      // sign-out, a reset or a sign-out everywhere that committed first ended it, and a change
+      // must never be made from an ended session. The time is read after both locks.
+      const at = await lockLiveSession(tx, user.id, currentToken, now);
+      if (at === undefined) {
+        throw new AuthRequiredError();
+      }
+      await revokeUserSessions(tx, user.id, at, { keep: currentToken });
+      await invalidateResetTokens(tx, user.id, at);
+      await tx.user.update({ where: { id: user.id }, data: { passwordHash } });
+      // Checked last, inside the transaction, as a sign-in does: a change that commits did so
+      // inside its reservation, and a late one rolls back every write above.
+      if (now() >= deadline) {
+        throw new PasswordChangeLapsedError();
+      }
+    });
   }
 
   return {
@@ -268,31 +293,38 @@ export function createPasswordService({
       return found.userId;
     },
 
-    async change(userId, currentToken, { currentPassword, newPassword }) {
+    async change(userId, currentToken, passwords) {
       const user = await db().user.findUnique({ where: { id: userId } });
       if (user === null) {
         throw new AuthRequiredError();
       }
-      await checkCurrentPassword(user, currentPassword);
-      const passwordHash = await hasher.hash(newPassword);
-      await db().$transaction(async (tx) => {
-        // The current password was checked against this hash, outside the lock. A reset or another
-        // change that committed meanwhile replaced it, and the password checked is then no longer
-        // the current one.
-        if ((await lockUser(tx, userId)) !== user.passwordHash) {
-          throw new InvalidCredentialsError();
+      // Reserved before argon2 runs, so a refused attempt costs none, and held until the
+      // transaction decided: both argon2 operations and the commit happen inside it.
+      const attempt = await limited(() => limits.beforeSignIn(user.email, now()));
+      try {
+        await changeBefore(user, currentToken, passwords, attempt.expiresAt);
+      } catch (error) {
+        if (
+          error instanceof InvalidCredentialsError ||
+          error instanceof PasswordChangeLapsedError
+        ) {
+          // A lapsed right password is settled exactly as a wrong one, so neither the answer nor
+          // the limits' next refusal tells them apart; counting it as a failure errs towards the
+          // limit, never past it.
+          await limited(() => attempt.failed(now()));
+          // Past its reservation the limits no longer count this attempt, so its verdict is
+          // withheld, or the limit would no longer bound the guesses answered.
+          if (error instanceof PasswordChangeLapsedError || now() >= attempt.expiresAt) {
+            logger.info({ userId }, "password change refused: it outlived its sign-in reservation");
+            throw new PasswordChangeLapsedError();
+          }
+          logger.info({ userId }, "password change refused: wrong current password");
+          throw error;
         }
-        const at = now();
-        // The browser's own session must still be live, and stay so until this commits: a
-        // sign-out, a reset or a sign-out everywhere that committed first ended it, and a change
-        // must never be made from an ended session.
-        if (!(await lockLiveSession(tx, userId, currentToken, at))) {
-          throw new AuthRequiredError();
-        }
-        await revokeUserSessions(tx, userId, at, { keep: currentToken });
-        await invalidateResetTokens(tx, userId, at);
-        await tx.user.update({ where: { id: userId }, data: { passwordHash } });
-      });
+        await settle(() => attempt.release());
+        throw error;
+      }
+      await settle(() => attempt.succeeded());
       logger.info({ userId }, "password changed");
     },
   };

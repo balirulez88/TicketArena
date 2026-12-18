@@ -22,7 +22,11 @@ import {
   TokenInvalidError,
 } from "../identity/email-confirmation";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "../identity/password";
-import { createPasswordService, type PasswordService } from "../identity/password-reset";
+import {
+  createPasswordService,
+  PasswordChangeLapsedError,
+  type PasswordService,
+} from "../identity/password-reset";
 import { createTRPCRouter, publicProcedure, type TRPCContext } from "../trpc";
 
 // RFC 5321's longest deliverable address.
@@ -306,6 +310,14 @@ export const accountRouter = createTRPCRouter({
       }
       if (error instanceof AuthRequiredError) {
         throw authRequired(error);
+      }
+      if (error instanceof PasswordChangeLapsedError) {
+        // No cause, as for a lapsed sign-in: the answer carries no domain code that would tell
+        // this apart from an outage; the service logged it as lapsed.
+        throw new TRPCError({
+          code: "SERVICE_UNAVAILABLE",
+          message: "Password change took too long; try again",
+        });
       }
       if (error instanceof RateLimitedError || error instanceof AccountLimitsUnavailableError) {
         throw limitRefusal(ctx, error);

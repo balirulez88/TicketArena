@@ -6,9 +6,10 @@ import {
 } from "@ticketarena/contracts";
 import { setupTestDatabase, setupTestUpstash } from "@ticketarena/test-infra";
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { SIGN_IN_RESERVATION_MS } from "../identity/account-limits";
 import { newCookieBrowser } from "../testing/cookie-browser";
 import { refusedUrl } from "../testing/fake-upstash";
-import { whileUserRowLocked } from "../testing/user-row-lock";
+import { whileSessionRowLocked, whileUserRowLocked } from "../testing/user-row-lock";
 import { rejectionOf } from "../testing/wire-client";
 import { createContextServices, createTRPCContextFactory, lazyBooking } from "../trpc";
 import type { AppRouter } from "./_app";
@@ -967,6 +968,138 @@ describe("a password change or sign-out everywhere queued behind another change 
     });
     expect(await passwordWorks(newBrowser, email, PASSWORD)).toBe(true);
     expect(await passwordWorks(newBrowser, email, `${NEW_PASSWORD} change`)).toBe(false);
+  });
+});
+
+describe("a password change or sign-out everywhere whose session expires while it waits for the session row", () => {
+  /**
+   * An account signed in on this browser and a phone, with an unused reset link, at a millisecond
+   * before the browser's session ends.
+   */
+  async function aboutToExpire() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-03-08T10:00:00.000Z"));
+    const newBrowser = server();
+    const account = await registered(newBrowser);
+    const phone = await signedIn(newBrowser, account.email);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({
+      email: account.email,
+    });
+    const tokenHash = await sha256(account.browser.jar.get("ta_auth") ?? "");
+    const { expiresAt } = await db().userSession.findUniqueOrThrow({ where: { tokenHash } });
+    const { passwordHash } = await db().user.findUniqueOrThrow({ where: { id: account.userId } });
+    vi.setSystemTime(expiresAt.getTime() - 1);
+    return { ...account, phone, tokenHash, expiresAt, passwordHash };
+  }
+
+  /** Nothing of the account changed: the password, the phone's session and the reset link. */
+  async function expectUnchanged(
+    userId: string,
+    phone: Browser,
+    passwordHash: string,
+  ): Promise<void> {
+    expect(await db().user.findUniqueOrThrow({ where: { id: userId } })).toMatchObject({
+      passwordHash,
+    });
+    expect(
+      await db().userSession.findUniqueOrThrow({
+        where: { tokenHash: await sha256(phone.jar.get("ta_auth") ?? "") },
+      }),
+    ).toMatchObject({ revokedAt: null });
+    expect(await db().passwordResetToken.findMany({ where: { userId } })).toMatchObject([
+      { usedAt: null, invalidatedAt: null },
+    ]);
+  }
+
+  test("a change queued while its session was live is AUTH_REQUIRED and changes nothing", async () => {
+    const { browser, userId, phone, tokenHash, expiresAt, passwordHash } = await aboutToExpire();
+
+    // The change holds the user's row and waits for its session's; the session ends meanwhile.
+    const { change } = await whileSessionRowLocked(
+      db,
+      tokenHash,
+      async (enqueue) => ({
+        change: await enqueue(
+          rejectionOf<AppRouter>(
+            browser.client.account.changePassword.mutate({
+              currentPassword: PASSWORD,
+              newPassword: NEW_PASSWORD,
+            }),
+          ),
+        ),
+      }),
+      () => vi.setSystemTime(expiresAt),
+    );
+
+    expect((await change()).data).toMatchObject({
+      code: "UNAUTHORIZED",
+      domainCode: "AUTH_REQUIRED",
+    });
+    await expectUnchanged(userId, phone, passwordHash);
+  });
+
+  test("a sign-out everywhere queued while its session was live is AUTH_REQUIRED and changes nothing", async () => {
+    const { browser, userId, phone, tokenHash, expiresAt, passwordHash } = await aboutToExpire();
+
+    const { everywhere } = await whileSessionRowLocked(
+      db,
+      tokenHash,
+      async (enqueue) => ({
+        everywhere: await enqueue(
+          rejectionOf<AppRouter>(browser.client.account.signOutEverywhere.mutate()),
+        ),
+      }),
+      () => vi.setSystemTime(expiresAt),
+    );
+
+    expect((await everywhere()).data).toMatchObject({
+      code: "UNAUTHORIZED",
+      domainCode: "AUTH_REQUIRED",
+    });
+    await expectUnchanged(userId, phone, passwordHash);
+  });
+});
+
+describe("a password change that outlives its sign-in reservation", () => {
+  test("with the right current password it is refused without a domain code, logged as lapsed, and changes nothing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = new Date("2027-03-09T10:00:00.000Z").getTime();
+    vi.setSystemTime(start);
+    const newBrowser = server();
+    const { browser, email, userId } = await registered(newBrowser);
+    const phone = await signedIn(newBrowser, email);
+    await (await newBrowser()).client.account.requestPasswordReset.mutate({ email });
+    logLines = [];
+
+    // Checked and hashed inside the reservation; its transaction may decide only after it ended.
+    const { change } = await whileUserRowLocked(
+      db,
+      userId,
+      async (enqueue) => ({
+        change: await enqueue(
+          rejectionOf<AppRouter>(
+            browser.client.account.changePassword.mutate({
+              currentPassword: PASSWORD,
+              newPassword: NEW_PASSWORD,
+            }),
+          ),
+        ),
+      }),
+      () => vi.setSystemTime(start + SIGN_IN_RESERVATION_MS),
+    );
+
+    const refusal = await change();
+    expect(refusal.data?.code).toBe("SERVICE_UNAVAILABLE");
+    expect(refusal.data?.domainCode).toBeUndefined();
+    const log = logLines.join("\n");
+    expect(log).toContain("password change refused: it outlived its sign-in reservation");
+    expect(log).not.toContain("rate limiter is unavailable");
+    expect(await phone.client.session.whoami.query()).toMatchObject({ kind: "user", userId });
+    expect(await db().passwordResetToken.findMany({ where: { userId } })).toMatchObject([
+      { usedAt: null, invalidatedAt: null },
+    ]);
+    expect(await passwordWorks(newBrowser, email, PASSWORD)).toBe(true);
+    expect(await passwordWorks(newBrowser, email, NEW_PASSWORD)).toBe(false);
   });
 });
 

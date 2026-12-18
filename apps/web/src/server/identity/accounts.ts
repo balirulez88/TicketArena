@@ -191,8 +191,8 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
         // The user was resolved from the session before this waited for the lock: a sign-out, a
         // reset or another sign-out everywhere that committed meanwhile ended it, and a request
         // must not act from an ended session.
-        const at = now();
-        if (!(await lockLiveSession(tx, userId, presentedToken, at))) {
+        const at = await lockLiveSession(tx, userId, presentedToken, now);
+        if (at === undefined) {
           throw new AuthRequiredError();
         }
         await revokeUserSessions(tx, userId, at);

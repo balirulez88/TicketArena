@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Logger } from "@ticketarena/contracts";
+import { normalizeEmail } from "@ticketarena/identity";
 import { trustedAddress } from "../catalog-rate-limit";
 import { createLazyScriptClient } from "../upstash-metrics";
-import { normalizeEmail } from "./accounts";
 
 const MINUTE_MS = 60_000;
 
@@ -16,10 +16,20 @@ export const SIGN_IN_EMAIL_SPACING_MS = MINUTE_MS;
 export const SIGN_IN_EMAIL_QUIET_MS = 15 * MINUTE_MS;
 export const REGISTRATIONS_PER_ADDRESS = 5;
 export const REGISTRATION_WINDOW_MS = 60 * MINUTE_MS;
+/** Password reset requests: this many per email and per address within any sliding window. */
+export const RESET_REQUESTS_PER_EMAIL = 3;
+export const RESET_REQUESTS_PER_ADDRESS = 10;
+export const RESET_REQUEST_WINDOW_MS = 60 * MINUTE_MS;
+/**
+ * Reset link redemptions: this many per address within any sliding window. Each one that finds a
+ * usable link costs an argon2 hash, and the procedure needs no sign-in.
+ */
+export const PASSWORD_RESETS_PER_ADDRESS = 10;
+export const PASSWORD_RESET_WINDOW_MS = 15 * MINUTE_MS;
 
 /**
- * A sign-in, registration or confirmation resend refused by its rate limit; `retryAfterMs` is when
- * the window that refused it ends.
+ * A request refused by its rate limit (sign-in, registration, password reset request or
+ * redemption, password change, confirmation resend); `retryAfterMs` is when it may be let through.
  */
 export class RateLimitedError extends Error {
   readonly code = "RATE_LIMITED";
@@ -27,6 +37,17 @@ export class RateLimitedError extends Error {
   constructor(readonly retryAfterMs: number) {
     super(`RATE_LIMITED: too many requests; retry in ${retryAfterMs} ms`);
     this.name = "RateLimitedError";
+  }
+}
+
+/**
+ * The limits could not answer: their store is unreachable or not configured. The request is refused
+ * (fail closed) without a domain code, as an outage is nothing the client can act on.
+ */
+export class AccountLimitsUnavailableError extends Error {
+  constructor(options?: ErrorOptions) {
+    super("Account requests are unavailable right now; try again later", options);
+    this.name = "AccountLimitsUnavailableError";
   }
 }
 
@@ -49,7 +70,7 @@ export interface SignInAttempt {
 }
 
 /**
- * The sign-in and registration limits of one request's client address. Each step throws
+ * The account limits of one request's client address. Each step throws
  * `RateLimitedError` when the limit refuses, and rejects with any other error when the store cannot
  * be reached or is not configured: the caller must then refuse the request (fail closed).
  */
@@ -61,6 +82,17 @@ export interface AccountLimits {
   beforeSignIn(email: string, at: Date): Promise<SignInAttempt>;
   /** Before an account is created; counts the registration for the address. */
   beforeRegistration(at: Date): Promise<void>;
+  /**
+   * Before a password reset request is recorded; counts the request for the email and the address,
+   * whether or not the email has an account, so the limit itself tells nothing about that. A
+   * sliding window on the store's own clock, so every web instance counts in one window.
+   */
+  beforeResetRequest(email: string): Promise<void>;
+  /**
+   * Before a reset link is redeemed (before the token is even looked up); counts the address. A
+   * sliding window on the store's own clock, as `beforeResetRequest`.
+   */
+  beforePasswordReset(): Promise<void>;
 }
 
 /** Binds the limits to the client address of a request with these headers. */
@@ -74,8 +106,9 @@ export type AccountLimitsFor = (headers: Headers) => AccountLimits;
  */
 export const SIGN_IN_RESERVATION_MS = 30_000;
 
-// Time comes from the app's clock (ARGV[1], ms), not from Redis, so every decision follows the
-// injected clock; key expiry only collects keys whose windows have ended. Each script reads and
+// The sign-in and registration scripts take time from the app's clock (ARGV[1], ms), not from Redis,
+// so their decisions follow the injected clock; key expiry only collects keys whose windows have
+// ended. The sliding logs below read Redis's clock instead. Each script reads and
 // writes in one atomic step. The password check runs between two scripts, so the check alone could
 // let N concurrent attempts all pass before any of them is counted; instead BEFORE_SIGN_IN reserves
 // the attempt in the same step that checks the limit, and counts failures plus unsettled
@@ -211,6 +244,38 @@ redis.call('HINCRBY', KEYS[1], 'count', 1)
 return 0
 `;
 
+// KEYS: one sorted set per limited key, each member a counted request scored by its time. ARGV:
+// window, member, then each key's limit. A sliding log: a request is let through when every key
+// holds fewer than its limit of requests younger than the window, so no burst at a window's edge can
+// double the allowance. All keys are checked before any is written, so a request one of them refuses
+// is recorded in none: a flood for one victim's email cannot also spend the address's allowance, nor
+// the other way round. The reply is the wait until the oldest refusing request ages out.
+// The time is Redis's own (TIME, ms), read once and used for every key of the call: every web
+// instance then scores and ages requests on one clock, so a skewed instance clock can neither
+// shorten a window nor make a request outlive it. Redis 5+ replicates a script by its effects, so
+// reading TIME in it is allowed.
+const SLIDING_LOG = `
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local window = tonumber(ARGV[1])
+local wait = 0
+for i, key in ipairs(KEYS) do
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+  if redis.call('ZCARD', key) >= tonumber(ARGV[i + 2]) then
+    local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+    wait = math.max(wait, tonumber(oldest[2]) + window - now)
+  end
+end
+if wait > 0 then
+  return wait
+end
+for i, key in ipairs(KEYS) do
+  redis.call('ZADD', key, now, ARGV[2])
+  redis.call('PEXPIRE', key, window)
+end
+return 0
+`;
+
 // Without a trusted address (off Vercel, or no valid platform header) every client shares one
 // bucket: stricter than per-client, but a spoofable header can never pick whose limit is used.
 const UNKNOWN_ADDRESS = "unknown";
@@ -231,6 +296,15 @@ export interface AccountLimitsConfig {
   readonly logger: Logger;
   /** Key prefix; production uses none, tests a namespace of their own. */
   readonly prefix?: string;
+  /**
+   * The sliding windows' lengths; production uses `RESET_REQUEST_WINDOW_MS` and
+   * `PASSWORD_RESET_WINDOW_MS`. Injectable only so a test can wait one out: their clock is Redis's,
+   * which a test cannot move.
+   */
+  readonly windowsMs?: {
+    readonly resetRequest?: number;
+    readonly passwordReset?: number;
+  };
 }
 
 /** The limits over the shared Upstash store; its configuration is read on the first attempt. */
@@ -238,7 +312,10 @@ export function createAccountLimits({
   readEnv,
   logger,
   prefix = "",
+  windowsMs = {},
 }: AccountLimitsConfig): AccountLimitsFor {
+  const resetRequestWindowMs = windowsMs.resetRequest ?? RESET_REQUEST_WINDOW_MS;
+  const passwordResetWindowMs = windowsMs.passwordReset ?? PASSWORD_RESET_WINDOW_MS;
   const resolveClient = createLazyScriptClient({ readEnv, logger });
   return (headers) => {
     const address = digest(trustedAddress(headers, readEnv()) ?? UNKNOWN_ADDRESS);
@@ -292,6 +369,34 @@ export function createAccountLimits({
             BEFORE_REGISTRATION,
             [`${prefix}account:rate:registration-address:${address}`],
             [at.getTime(), REGISTRATIONS_PER_ADDRESS, REGISTRATION_WINDOW_MS],
+          ),
+        );
+      },
+      async beforeResetRequest(email) {
+        // Key names of their own: the fixed-window hashes the earlier names held would fail a
+        // sorted-set command until they expired.
+        refuseUnlessZero(
+          await run(
+            SLIDING_LOG,
+            [
+              `${prefix}account:rate:reset-request-email:${digest(normalizeEmail(email))}`,
+              `${prefix}account:rate:reset-request-address:${address}`,
+            ],
+            [
+              resetRequestWindowMs,
+              randomUUID(),
+              RESET_REQUESTS_PER_EMAIL,
+              RESET_REQUESTS_PER_ADDRESS,
+            ],
+          ),
+        );
+      },
+      async beforePasswordReset() {
+        refuseUnlessZero(
+          await run(
+            SLIDING_LOG,
+            [`${prefix}account:rate:password-reset-address:${address}`],
+            [passwordResetWindowMs, randomUUID(), PASSWORD_RESETS_PER_ADDRESS],
           ),
         );
       },

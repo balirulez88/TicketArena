@@ -53,5 +53,6 @@ The subject sets do not overlap. The server runs with `sync_interval: always`.
 ## Amendments
 
 - **2026-12-14, identity events (ticket 85):** `TICKETARENA` also captures `ta.user.>`, the
-  Identity service's events (`ta.user.verification_requested`). The subject sets still do not
+  Identity service's events (`ta.user.verification_requested`, and since ticket 88
+  `ta.user.password_reset_requested`). The subject sets still do not
   overlap; `ensureTopology()` updates an existing stream in place, keeping its messages.

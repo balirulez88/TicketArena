@@ -12,6 +12,7 @@ import {
 } from "@ticketarena/booking";
 import type { Logger } from "@ticketarena/contracts";
 import { createPrismaClient, type PrismaClient, type PrismaClientOptions } from "@ticketarena/db";
+import type { DatabaseClock } from "@ticketarena/identity";
 import { type QueueStore, type Random, RedisUnavailableError } from "@ticketarena/waiting-room";
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
@@ -99,6 +100,11 @@ export interface TRPCContext {
    * it; absent, resends are refused too (fail closed). `createContextServices` always provides it.
    */
   readonly confirmationResendLimit?: ResendLimit | undefined;
+  /**
+   * The clock a reset link's 30 minutes run on (the request's time, the background step's and the
+   * redemption's checks): Postgres's when absent (ADR 0033). Set only by a test that pins the time.
+   */
+  readonly databaseClock?: DatabaseClock | undefined;
   /** Counts one catalog query of this request's client; never rejects. Used by `catalogProcedure`. */
   readonly catalogLimit: () => Promise<RateLimitDecision>;
   /**
@@ -234,6 +240,7 @@ export type ContextServices = Pick<
   | "queueStore"
   | "catalogCache"
   | "confirmationResendLimit"
+  | "databaseClock"
 > & {
   /** The context binds it to the request's headers. */
   readonly catalogLimit: CatalogLimit;
@@ -248,6 +255,8 @@ export interface ContextServicesConfig {
   readonly queuePrefix?: string;
   /** Key prefix of the sign-in and registration limits; production uses none. */
   readonly rateLimitPrefix?: string;
+  /** Replaces Postgres's clock (`TRPCContext.databaseClock`); production uses none. */
+  readonly databaseClock?: DatabaseClock;
 }
 
 /** The services one process shares across requests, over one environment and one logger. */
@@ -256,8 +265,10 @@ export function createContextServices({
   logger,
   queuePrefix = "",
   rateLimitPrefix = "",
+  databaseClock,
 }: ContextServicesConfig): ContextServices {
   return {
+    databaseClock,
     logger,
     metrics: createLazyMetrics({ readEnv, logger }),
     metricsReader: createLazyMetricsReader({ readEnv, logger }),

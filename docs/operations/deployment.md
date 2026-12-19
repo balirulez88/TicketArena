@@ -288,3 +288,9 @@ From then on every push to `main` that passes CI deploys itself.
   window from the outbox. Recovery reaches back 14 days: the worker's retention job deletes
   published outbox rows and `processed_messages` older than that. A `FAILED` outbox row has its own
   [runbook](../messaging/failed-outbox-event.md).
+- **Taking the web app off the database.** There is no maintenance mode and Vercel has no
+  scale-to-zero. A point-in-time or logical restore of Postgres removes `DATABASE_URL` from the
+  Production environment and deploys the current production commit again, from a separate git
+  worktree, before the restore, and adds it back afterwards; the
+  commands and their limits are in the consumer recovery runbook's
+  [point-in-time restore procedure](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres).

@@ -167,7 +167,9 @@
     "rateLimited": "Too many attempts. Wait a little and try again later.",
     "failed": "Something went wrong. Please try again.",
     "noAccount": "No account yet?",
-    "haveAccount": "Already have an account?"
+    "haveAccount": "Already have an account?",
+    "forgotPassword": "Forgot your password?",
+    "security": "Password and sessions"
   },
   "EmailConfirmation": {
     "title": "Confirm your email address",
@@ -181,6 +183,31 @@
     "resend": "Send a new link",
     "resent": "We sent a new link to {email}.",
     "rateLimited": "You asked for a new link too recently. Please wait a little and try again."
+  },
+  "PasswordReset": {
+    "forgotTitle": "Forgot your password",
+    "forgotIntro": "Enter your account’s email address and we will send you a link to choose a new password.",
+    "send": "Send a link",
+    "requested": "If an account exists for this address, we sent it a link. The link works for 30 minutes.",
+    "resetTitle": "Choose a new password",
+    "newPassword": "New password",
+    "submit": "Set password",
+    "done": "Your password is changed, and every device is signed out. Sign in with the new password.",
+    "tokenInvalid": "This link is invalid or has expired.",
+    "requestNew": "Request a new link"
+  },
+  "AccountSecurity": {
+    "title": "Password and sessions",
+    "signInFirst": "Sign in to change your password or sign out of your devices.",
+    "changeTitle": "Change password",
+    "currentPassword": "Current password",
+    "newPassword": "New password",
+    "submit": "Change password",
+    "changed": "Your password is changed. Your other devices are signed out.",
+    "wrongPassword": "The current password is wrong.",
+    "devicesTitle": "Devices",
+    "devicesIntro": "Sign out of every device where you are signed in, this one included.",
+    "signOutEverywhere": "Sign out everywhere"
   },
   "MockMailbox": {
     "title": "Mock mailbox",

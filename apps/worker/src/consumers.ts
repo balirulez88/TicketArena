@@ -10,10 +10,13 @@ import {
   paymentRefundedPayloadSchema,
   paymentRefundRequestedPayloadSchema,
   paymentSucceededPayloadSchema,
+  receivedPasswordResetRequestPayloadSchema,
+  userPasswordResetRequestedPayloadSchema,
   userVerificationRequestedPayloadSchema,
 } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import type { ConsumerRunnerOptions, MessageSchema } from "@ticketarena/messaging";
+import { createPasswordResetRequestHandler } from "./identity/password-reset-request-handler.js";
 import {
   createMockNotificationProvider,
   createNotificationHandler,
@@ -41,6 +44,13 @@ const ENVELOPE_SCHEMAS = {
   "ta.payment.refund_requested": { 1: envelopeSchema(paymentRefundRequestedPayloadSchema) },
   "ta.payment.refunded": { 1: envelopeSchema(paymentRefundedPayloadSchema) },
   "ta.user.verification_requested": { 1: envelopeSchema(userVerificationRequestedPayloadSchema) },
+  "ta.user.password_reset_requested": {
+    1: envelopeSchema(userPasswordResetRequestedPayloadSchema),
+  },
+  // The consumer's view: a request recorded before its snapshot existed is decided, not dead-lettered.
+  "ta.user.password_reset_request_received": {
+    1: envelopeSchema(receivedPasswordResetRequestPayloadSchema),
+  },
 } satisfies Record<string, Readonly<Record<number, MessageSchema>>>;
 
 type ConsumedSubject = keyof typeof ENVELOPE_SCHEMAS;
@@ -67,8 +77,10 @@ export interface ServiceConsumerDeps {
 /**
  * The durable consumers of the payment saga: mock Payment (captures and refunds), the booking saga
  * (payment results and refunds), then mock Notification for confirmations, cancellations,
- * expiries, refunds initiated and completed (spec: Messaging), and email confirmation links
- * (identity's `user.verification_requested`).
+ * expiries, refunds initiated and completed (spec: Messaging), email confirmation links
+ * (identity's `user.verification_requested`) and password reset links
+ * (`user.password_reset_requested`); and Identity's own background step that issues the reset link
+ * a recorded request asks for (`user.password_reset_request_received`).
  */
 export function createServiceConsumers(
   deps: ServiceConsumerDeps,
@@ -161,6 +173,18 @@ export function createServiceConsumers(
       consumer: "notification-verification",
       ...subscribedTo("ta.user.verification_requested"),
       ...notificationSteps,
+    },
+    {
+      service: "notification",
+      consumer: "notification-password-reset",
+      ...subscribedTo("ta.user.password_reset_requested"),
+      ...notificationSteps,
+    },
+    {
+      service: "identity",
+      consumer: "identity-password-reset-request",
+      ...subscribedTo("ta.user.password_reset_request_received"),
+      handler: createPasswordResetRequestHandler(loggerOption),
     },
   ];
 }

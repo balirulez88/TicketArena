@@ -173,7 +173,8 @@ NATS figures as unavailable.
   consumers still deduplicate). `outbox-republish.test.ts` (including a lost stream), `outbox-republish-main.test.ts`.
 - **Retention** (`outbox-retention.ts`): `pruneRetention({ prisma, now })` deletes, in every service schema and
   in batches of 1,000, the outbox rows `PUBLISHED` more than `RETENTION_MS` (14 days) ago and the
-  `processed_messages` rows older than that. It never deletes a `PENDING` or `FAILED` row, a row with
+  `processed_messages` rows older than that, and Identity's `password_reset_request_decisions` decided more than
+  14 days ago (an `issued` request's reset token, never pruned, still stands for its decision on a replay). It never deletes a `PENDING` or `FAILED` row, a row with
   `outbox_event_history` (so the history's CASCADE never fires), or a booking `unknown_order`
   `payment.refund_requested` whose orphan refund obligation does not exist yet (the reconciler's cutover catch-up
   still reads it). The DELETE re-checks `status` and `publishedAt` on the row it locks, so a row a concurrent
@@ -221,20 +222,22 @@ Each slice that emits an event adds a row here. Every event travels in the envel
 `packages/contracts` (`id`, `type`, `version`, `occurredAt`, `correlationId`, `causationId`,
 optional `holdId`/`orderId`, `payload`); the full envelope is stored as the outbox row payload.
 
-| Event type                    | Producer                                                                         | Consumers                                         | Payload version |
-| ----------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------- | --------------- |
-| `seat.held`                   | `BookingService.holdSeats` (same TX)                                             | none yet                                          | 1               |
-| `hold.released`               | `BookingService.releaseHold` (same TX)                                           | none yet                                          | 1               |
-| `hold.expired`                | `BookingService.sweepExpired` (same TX)                                          | none yet                                          | 1               |
-| `order.placed`                | `BookingService.placeOrder` (same TX)                                            | `payment`                                         | 1               |
-| `payment.succeeded`           | mock Payment handler (same TX, `payment` outbox)                                 | `booking-saga`                                    | 1               |
-| `payment.failed`              | mock Payment handler (same TX, `payment` outbox)                                 | `booking-saga-failed`                             | 1               |
-| `order.confirmed`             | booking saga handler (same TX)                                                   | `notification`                                    | 1               |
-| `order.cancelled`             | booking saga handler (same TX)                                                   | `notification-cancelled`                          | 1               |
-| `order.expired`               | `BookingService.sweepExpired`; booking saga on a late capture (same TX)          | `notification-expired`                            | 1               |
-| `payment.refund_requested`    | booking saga handler; reconciler re-emit and `retryRefund` (same TX)             | `payment-refund`, `notification-refund-requested` | 1               |
-| `payment.refunded`            | mock Payment refund handler (same TX, `payment` outbox)                          | `booking-saga-refunded`, `notification-refunded`  | 1               |
-| `user.verification_requested` | `account.register` and `account.resendConfirmation` (same TX, `identity` outbox) | `notification-verification`                       | 1               |
+| Event type                             | Producer                                                                                               | Consumers                                         | Payload version |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------- | --------------- |
+| `seat.held`                            | `BookingService.holdSeats` (same TX)                                                                   | none yet                                          | 1               |
+| `hold.released`                        | `BookingService.releaseHold` (same TX)                                                                 | none yet                                          | 1               |
+| `hold.expired`                         | `BookingService.sweepExpired` (same TX)                                                                | none yet                                          | 1               |
+| `order.placed`                         | `BookingService.placeOrder` (same TX)                                                                  | `payment`                                         | 1               |
+| `payment.succeeded`                    | mock Payment handler (same TX, `payment` outbox)                                                       | `booking-saga`                                    | 1               |
+| `payment.failed`                       | mock Payment handler (same TX, `payment` outbox)                                                       | `booking-saga-failed`                             | 1               |
+| `order.confirmed`                      | booking saga handler (same TX)                                                                         | `notification`                                    | 1               |
+| `order.cancelled`                      | booking saga handler (same TX)                                                                         | `notification-cancelled`                          | 1               |
+| `order.expired`                        | `BookingService.sweepExpired`; booking saga on a late capture (same TX)                                | `notification-expired`                            | 1               |
+| `payment.refund_requested`             | booking saga handler; reconciler re-emit and `retryRefund` (same TX)                                   | `payment-refund`, `notification-refund-requested` | 1               |
+| `payment.refunded`                     | mock Payment refund handler (same TX, `payment` outbox)                                                | `booking-saga-refunded`, `notification-refunded`  | 1               |
+| `user.verification_requested`          | `account.register` and `account.resendConfirmation` (same TX, `identity` outbox)                       | `notification-verification`                       | 1               |
+| `user.password_reset_requested`        | `identity-password-reset-request` consumer for an address with an account (same TX, `identity` outbox) | `notification-password-reset`                     | 1               |
+| `user.password_reset_request_received` | `account.requestPasswordReset` for every address (one insert, `identity` outbox)                       | `identity-password-reset-request`                 | 1               |
 
 `seat.held` payload: `holdId`, `eventId`, `seatIds`, `holdExpiresAt`. Its `correlationId` is
 minted here and reused by every later event of the booking.
@@ -283,6 +286,60 @@ useless once used, replaced by a resend or 24 hours old). Its aggregate is `user
 one starts its own chain (a fresh `correlationId`, `causationId: null`, no `holdId` or `orderId`). It
 is published on `ta.user.verification_requested`.
 
+`user.password_reset_request_received` payload (`userPasswordResetRequestReceivedPayloadSchema`):
+`email` (the address as typed, trimmed and lower-cased, checked for its length and for being
+storable in `jsonb` only: at most 254
+characters after normalizing, so a malformed one within that bound is recorded like any other; a
+longer one is refused with `BAD_REQUEST` before anything is recorded, and `requestReset` checks the
+payload against the schema before writing it; one holding what `jsonb` cannot store, a NUL or a
+lone UTF-16 surrogate, is recorded empty, the address no account has, and the schema refuses such
+text; every such address thus shares the one per-email reset request limit bucket of the empty
+address, which throttles only addresses no account can have and so reveals nothing about which
+accounts exist), `locale` and `snapshot` (the request snapshot: Postgres's `pg_current_snapshot()`
+as text, `xmin:xmax:xip,…`, ids of at most 20 digits, read in the intake's own transaction, which
+takes no lock and waits for no account writer; the consumer orders the request against
+registrations and password writes by it, never by a time). Its `occurredAt`,
+read from Postgres's clock, not the web instance's, starts the link's 30 minutes (ADR 0033). The web app writes it for every reset request its limits let through, before
+and without any account lookup, so the request's answer and timing are the same for every address.
+Its aggregate is `password_reset_request` / its own id; it starts its own chain (a fresh
+`correlationId`, `causationId: null`). Published on `ta.user.password_reset_request_received` (the
+stream's `ta.user.>`).
+
+`user.password_reset_requested` payload (`userPasswordResetRequestedPayloadSchema`): `userId`,
+`email` and `link`, the site-relative reset link `/<locale>/reset-password?token=<token>` (useless
+once used, invalidated by another reset or a password change, or 30 minutes after the request). Aggregate `user` /
+`userId`; it carries the request's `correlationId` and the request's id as `causationId`; published
+on `ta.user.password_reset_requested`.
+
+## Identity
+
+`identity-password-reset-request` (`service: "identity"`,
+`apps/worker/src/identity/password-reset-request-handler.ts`) consumes
+`user.password_reset_request_received`: in the runner's transaction, with its identity
+`processed_messages` row, it runs `issueRequestedResetLink` from `packages/identity`, which decides
+each request once (ADR 0033). It first claims the request (`pg_advisory_xact_lock` on a key derived
+from its event id) and reads its row in `identity.password_reset_request_decisions`; when there is
+one, or when the request's reset token exists (its id is the request's; tokens outlive the
+decision row's 14-day retention, so a request `outbox:republish` replays later stays `issued`), it
+writes nothing more. Only then does it look the address up, take the user row lock and read
+Postgres's clock. It records `expired` first when the 30 minutes are over (a replay too, whatever the
+account has become since). Otherwise it inserts the reset token (expiring `occurredAt` + 30 minutes)
+and `user.password_reset_requested` with an `issued` decision only when the account's registration
+had committed when the request was recorded (`pg_visible_in_snapshot(users.createdXid, snapshot)`)
+and its password has not been reset or changed by a transaction that had not
+(`users.passwordChangedXid` null or visible in the snapshot); otherwise it records `no_account` or
+`password_changed`. The consumer's schema (`receivedPasswordResetRequestPayloadSchema`) also accepts
+a `version: 1` event without `snapshot`, recorded before the deploy that added it (an earlier
+preview version's `requestSeq` is ignored), and decides it `expired` with no link instead of
+dead-lettering it (ADR 0033); the producer's schema requires `snapshot`. One decision row per
+request (its primary key): a request delivered again under another message id (past the broker's
+duplicate window), even concurrently, waits on the claim, adds nothing and is never reconsidered,
+whatever changed meanwhile. A
+failure rolls the transaction back and the message is retried and dead-lettered by ADR 0011's rules;
+the request was answered long before. A dead-lettered request keeps its full envelope, the address
+included, for the DLQ's 30-day `max_age`.
+It logs the user id or the decision, never the address, the token or the link.
+
 ## Notification
 
 `notification` (`service: "notification"`, `apps/worker/src/notification/`) consumes `order.confirmed`
@@ -292,7 +349,8 @@ is published on `ta.user.verification_requested`.
 `refund-initiated`), `notification-refunded` on `payment.refunded` (template `refund-completed`)
 and `notification-verification` on identity's `user.verification_requested` (template
 `email-verification`, EMAIL only, to the payload's `email`; the provider gets the template, and the
-link is not stored in the record), because a durable consumer takes one filter subject. A refund event without a contact (only an
+link is not stored in the record) and `notification-password-reset` on `user.password_reset_requested`
+(template `password-reset`, the same way), because a durable consumer takes one filter subject. A refund event without a contact (only an
 `unknown_order` refund: the order and its buyer are gone) is logged and acked with no record. It
 runs in three steps, spread into the runner as `beforeTransaction` + `handler`:
 

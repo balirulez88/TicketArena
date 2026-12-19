@@ -1,9 +1,18 @@
 import type { Logger } from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
+import { normalizeEmail } from "@ticketarena/identity";
 import type { Locale } from "../../i18n/routing";
-import { issueConfirmation } from "./email-confirmation";
+import { AuthRequiredError, issueConfirmation } from "./email-confirmation";
 import { hashPassword, verifyPassword } from "./password";
-import { createSession, type IssuedSession, revokeSession } from "./user-sessions";
+import {
+  createSession,
+  type IssuedSession,
+  lockLiveSession,
+  lockUser,
+  revokeSession,
+  revokeUserSessions,
+  sessionOwner,
+} from "./user-sessions";
 
 /**
  * Registration with an address that already has an account. Saying so is the accepted account
@@ -39,11 +48,6 @@ export class SignInLapsedError extends Error {
     super("SIGN_IN_LAPSED: the sign-in finished after its deadline");
     this.name = "SignInLapsedError";
   }
-}
-
-/** The stored form of an address: trimmed and lower-cased, so one address is one account. */
-export function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
 }
 
 export interface Credentials {
@@ -89,6 +93,11 @@ export interface AccountService {
   ): Promise<SignedIn>;
   /** Revokes the presented session; a missing, unknown or ended one is a no-op. */
   signOut(presentedToken: string | undefined): Promise<void>;
+  /**
+   * Revokes every session of the user, the caller's own (`presentedToken`) included;
+   * `AuthRequiredError` and nothing changed when that session has ended meanwhile.
+   */
+  signOutEverywhere(userId: string, presentedToken: string | undefined): Promise<void>;
 }
 
 export interface AccountServiceConfig {
@@ -132,6 +141,13 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
       }
       const at = now();
       const session = await db().$transaction(async (tx) => {
+        // The password was checked outside the lock. A reset or a change that committed meanwhile
+        // replaced the hash and ended every session it saw; a session created now from the old
+        // password would outlive it. Under the user lock the hash is final until this commits.
+        if ((await lockUser(tx, user.id)) !== user.passwordHash) {
+          logger.info({ userId: user.id }, "sign-in refused: the password changed meanwhile");
+          throw new InvalidCredentialsError();
+        }
         await revokeSession(tx, presentedToken, at);
         const issued = await createSession(tx, user.id, at);
         // Checked last, inside the transaction: a rotation that commits did so before the
@@ -152,8 +168,32 @@ export function createAccountService({ db, now, logger }: AccountServiceConfig):
     },
 
     async signOut(presentedToken) {
-      await revokeSession(db(), presentedToken, now());
+      await db().$transaction(async (tx) => {
+        const owner = await sessionOwner(tx, presentedToken);
+        if (owner === undefined) {
+          return;
+        }
+        // Under its user's row lock like every other session writer, so a password change or a
+        // sign-out everywhere that checks this session under the lock is ordered against it.
+        await lockUser(tx, owner);
+        await revokeSession(tx, presentedToken, now());
+      });
       logger.info({}, "signed out");
+    },
+
+    async signOutEverywhere(userId, presentedToken) {
+      await db().$transaction(async (tx) => {
+        await lockUser(tx, userId);
+        // The user was resolved from the session before this waited for the lock: a sign-out, a
+        // reset or another sign-out everywhere that committed meanwhile ended it, and a request
+        // must not act from an ended session.
+        const at = await lockLiveSession(tx, userId, presentedToken, now);
+        if (at === undefined) {
+          throw new AuthRequiredError();
+        }
+        await revokeUserSessions(tx, userId, at);
+      });
+      logger.info({ userId }, "signed out everywhere");
     },
   };
 }

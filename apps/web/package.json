@@ -16,6 +16,7 @@
     "@ticketarena/booking": "workspace:*",
     "@ticketarena/contracts": "workspace:*",
     "@ticketarena/db": "workspace:*",
+    "@ticketarena/identity": "workspace:*",
     "@ticketarena/waiting-room": "workspace:*",
     "@trpc/client": "11.19.0",
     "@trpc/server": "11.19.0",

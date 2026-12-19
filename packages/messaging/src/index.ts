@@ -76,6 +76,8 @@ export {
 } from "./outbox-republish.js";
 export {
   DEFAULT_RETENTION_BATCH_SIZE,
+  type IdentityPrunedRows,
+  type PrunedRetention,
   type PrunedRows,
   type PruneRetentionOptions,
   pruneRetention,

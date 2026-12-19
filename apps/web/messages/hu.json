@@ -167,7 +167,9 @@
     "rateLimited": "Túl sok próbálkozás. Várj egy kicsit, és próbáld újra később.",
     "failed": "Valami hiba történt. Próbáld újra.",
     "noAccount": "Még nincs fiókod?",
-    "haveAccount": "Van már fiókod?"
+    "haveAccount": "Van már fiókod?",
+    "forgotPassword": "Elfelejtetted a jelszavad?",
+    "security": "Jelszó és munkamenetek"
   },
   "EmailConfirmation": {
     "title": "E-mail-cím megerősítése",
@@ -181,6 +183,31 @@
     "resend": "Új link küldése",
     "resent": "Új linket küldtünk ide: {email}.",
     "rateLimited": "Túl nemrég kértél új linket. Várj egy kicsit, és próbáld újra."
+  },
+  "PasswordReset": {
+    "forgotTitle": "Elfelejtett jelszó",
+    "forgotIntro": "Add meg a fiókod e-mail-címét, és küldünk egy linket, amellyel új jelszót választhatsz.",
+    "send": "Link küldése",
+    "requested": "Ha ehhez a címhez tartozik fiók, küldtünk rá egy linket. A link 30 percig érvényes.",
+    "resetTitle": "Új jelszó megadása",
+    "newPassword": "Új jelszó",
+    "submit": "Jelszó beállítása",
+    "done": "A jelszavad megváltozott, és minden eszközödön kijelentkeztettünk. Jelentkezz be az új jelszóval.",
+    "tokenInvalid": "Ez a link érvénytelen vagy lejárt.",
+    "requestNew": "Új link kérése"
+  },
+  "AccountSecurity": {
+    "title": "Jelszó és munkamenetek",
+    "signInFirst": "Jelentkezz be, hogy módosíthasd a jelszavad, vagy kijelentkezz az eszközeidről.",
+    "changeTitle": "Jelszó módosítása",
+    "currentPassword": "Jelenlegi jelszó",
+    "newPassword": "Új jelszó",
+    "submit": "Jelszó módosítása",
+    "changed": "A jelszavad megváltozott. A többi eszközödön kijelentkeztettünk.",
+    "wrongPassword": "A jelenlegi jelszó hibás.",
+    "devicesTitle": "Eszközök",
+    "devicesIntro": "Kijelentkezés minden eszközről, ahol be vagy jelentkezve, ezt is beleértve.",
+    "signOutEverywhere": "Kijelentkezés mindenhol"
   },
   "MockMailbox": {
     "title": "Teszt postafiók",

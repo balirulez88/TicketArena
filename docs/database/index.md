@@ -499,30 +499,183 @@ The mock Payment service ([ADR 0009](../adr/0009-per-service-schemas.md)) owns t
 
 The mock Notification service owns its tables the same way (ADR 0009); no foreign keys to `public`.
 
-| Table                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `notification.outbox_events`      | Notification's own outbox, same shape as `public.outbox_events`; the relay drains it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `notification.processed_messages` | Notification consumer dedupe                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `notification.notifications`      | One row per (`sourceEventId` = `order.confirmed`, `order.cancelled`, `order.expired`, `payment.refund_requested`, `payment.refunded` or `user.verification_requested` event id, `channel` `EMAIL\|SMS`): `recipient`, `template` (`order-confirmation`, `order-cancellation`, `order-expiry`, `refund-initiated`, `refund-completed`, `email-verification`; email only, the link itself is not stored), `status` `PENDING\|SENT`, `dedupeKey` (`refund:<paymentId>:<template>` for a refund step, `event:<id>` otherwise; NULL only on a row a pre-migration worker wrote); unique `(sourceEventId, channel)` and `(dedupeKey, channel)` |
+| Table                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `notification.outbox_events`      | Notification's own outbox, same shape as `public.outbox_events`; the relay drains it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `notification.processed_messages` | Notification consumer dedupe                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `notification.notifications`      | One row per (`sourceEventId` = `order.confirmed`, `order.cancelled`, `order.expired`, `payment.refund_requested`, `payment.refunded`, `user.verification_requested` or `user.password_reset_requested` event id, `channel` `EMAIL\|SMS`): `recipient`, `template` (`order-confirmation`, `order-cancellation`, `order-expiry`, `refund-initiated`, `refund-completed`, `email-verification`, `password-reset`; email only, the link itself is not stored), `status` `PENDING\|SENT`, `dedupeKey` (`refund:<paymentId>:<template>` for a refund step, `event:<id>` otherwise; NULL only on a row a pre-migration worker wrote); unique `(sourceEventId, channel)` and `(dedupeKey, channel)` |
 
 ### `identity` schema
 
-The Identity service ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md)) owns its
-tables the same way (ADR 0009): only the web app's identity module (`apps/web/src/server/identity/`)
-reads them, and no other schema has a foreign key to them. Migration
+The Identity service ([ADR 0032](../adr/0032-own-database-sessions-and-argon2id.md), amended by
+[ADR 0033](../adr/0033-identity-reset-intake-runs-in-the-worker.md)) owns its
+tables the same way (ADR 0009): only Identity's own code reads them, the web app's identity module
+(`apps/web/src/server/identity/`) and the reset link step the worker runs from `packages/identity`
+(consumer `identity-password-reset-request`), and no other schema has a foreign key to them. Migration
 `20261213000000_identity_users_and_sessions`; `20261213203400_identity_outbox_and_email_verification`
 adds the email confirmation tokens and the service's own outbox, outbox history and
 `processed_messages`, the same shape as every other service's, so the shared relay, retention,
-requeue and re-publish code binds to them unchanged (identity consumes nothing yet).
+requeue and re-publish code binds to them unchanged;
+`20261217130000_identity_password_reset_tokens` adds the password reset tokens;
+`20261218090000_identity_password_reset_request_outcomes` added `users.passwordChangedAt` and the
+link-less reset request outcomes; `20261218190000_identity_account_event_seq_and_reset_decisions`
+creates the sequence `identity.account_event_seq`, adds `users.createdSeq` (its `nextval` default set
+apart from ADD COLUMN, existing users numbered from the sequence in `createdAt` order, then NOT NULL)
+and `users.passwordChangedSeq` (existing password changes numbered after them, with `nextval`, so no
+`setval` is needed), drops `passwordChangedAt`, renames the outcomes table to
+`password_reset_request_decisions` with `issued` added to its CHECK, and records an `issued`
+decision for every existing reset token, over a link-less outcome of the same request. `prisma
+migrate deploy` sends a migration statement by statement, so this one runs in its own explicit
+`BEGIN; … COMMIT;`: a failure leaves none of it applied (recover with `prisma migrate resolve
+--rolled-back`), and its ACCESS EXCLUSIVE lock on `identity.users` lasts from the first ALTER TABLE
+through both full-table backfill UPDATEs and the NOT NULL scan until COMMIT, so run it when
+registrations are quiet. `20261218200000_identity_reset_request_snapshot`, a migration of its own so
+preview databases that applied the previous one move forward without a reset, replaces the sequence
+by Postgres's transaction visibility: it adds `users.createdXid` (`xid8`, the frozen transaction id 2
+for every existing user, given as the ADD COLUMN default so the table is not rewritten, then the
+default `pg_current_xact_id()`) and `users.passwordChangedXid` (`xid8`, 2 where a password was
+already changed, else null), and drops `createdSeq`, `passwordChangedSeq` and
+`identity.account_event_seq`, in its own `BEGIN; … COMMIT;` too; the cutover is in ADR 0033.
 
-| Table                                | Purpose                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `identity.users`                     | An account: `email` stored normalized (trimmed, lower-cased; unique `users_email_key`, so one address in any case or spacing is one account), `passwordHash` (argon2id, PHC string), `emailVerifiedAt` (null until confirmed), `createdAt`                                                                           |
-| `identity.user_sessions`             | One sign-in on one browser: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the `ta_auth` token, unique `user_sessions_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 days after sign-in, never extended), `revokedAt`; index on `userId`                              |
-| `identity.email_verification_tokens` | One confirmation link: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `email_verification_tokens_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (24 hours later), `usedAt` (redeemed), `invalidatedAt` (replaced by a resend); index on `userId` |
-| `identity.outbox_events`             | Identity's own outbox (`user.verification_requested`), same shape, CHECK and indexes as `public.outbox_events`; the relay drains it and the admin live feed reads it                                                                                                                                                 |
-| `identity.outbox_event_history`      | Its append-only history, same shape as `public.outbox_event_history`                                                                                                                                                                                                                                                 |
-| `identity.processed_messages`        | Identity consumer dedupe (`processedAt` is `timestamptz`); empty until identity consumes an event                                                                                                                                                                                                                    |
+**Operational note: the xids are local to one database history.** `users.createdXid`,
+`users.passwordChangedXid` and the request snapshot of a pending `user.password_reset_request_received`
+event are transaction ids of one Postgres cluster's history, while the stream that carries the event
+survives a restore of Postgres. The consumer therefore compares a request with its account only when
+the request's intake row (the outbox row the intake wrote in the snapshot's transaction, by the event
+id and type) is in this database; otherwise it records `expired`, no link. A row is pruned only 14
+days after it was published, long past the request's 30 minutes (ADR 0033).
+
+- **Point-in-time restore** (and a Neon branch): requests from the discarded history, recorded after
+  the restore point, have no intake row in the restored database, so the worker decides them
+  `expired`, recorded and link-less, on its own. A request recorded before the restore point but
+  decided after it is different: its intake row is back, its decision, token, mail and
+  `processed_messages` receipt are gone, and the broker, stored apart, has already acked it, so a
+  normal worker start never delivers it again. The restore also brings back each reset token's
+  `usedAt` and `invalidatedAt` and each session's `revokedAt`, so a link redeemed or revoked, or a
+  session ended, after the restore point would work again. A Neon restore in place changes the
+  database under the running apps at once, so follow
+  [consumer recovery](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres)
+  from a recovery checkout of ticket 88's commit or later. Before stopping anything, check that it
+  has the runbooks and the reset consumers and that the restore point's schema has the
+  `20261218200000_identity_reset_request_snapshot` migration (`_prisma_migrations`), that the
+  `TICKETARENA` stream exists, and that the web app's logs (all of the project's deployments)
+  reach back to the restore point and hold no web-logger (`"name":"web"`) line with exactly
+  `"msg":"password write committing"`, `"msg":"password reset"` or `"msg":"password changed"`
+  since it; if not, stop with production untouched
+  ([ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md); with
+  Vercel's short runtime-log retention, an older restore point always stops here). Then, **before** the restore or the branch switch, freeze deploys (`gh workflow disable Deploy`,
+  so no push migrates the restored database or starts the worker) and take both apps off the
+  database: the worker with `fly scale count 0 --app ticketarena-worker`, the web app by removing
+  its `DATABASE_URL` from Vercel's Production environment
+  (`vercel env rm DATABASE_URL production --yes`, the token from the exported `VERCEL_TOKEN`) and
+  deploying the current production deployment's commit again, from a separate worktree, with the
+  deploy workflow's install steps and commands (Vercel has no scale-to-zero and the repository no maintenance mode; the
+  runbook states the limits of this, which is not verified on a deployment yet, including
+  earlier deployments and Skew Protection, and gives a safe variant that restores into a branch
+  and rotates the role's password there, since Neon keeps it in the Postgres catalog). On a
+  branch, no app points at it until the steps below have run on it. Immediately before the
+  restore or the switch, wait 5 minutes for Vercel's log view to catch up, check the log tail
+  since the pre-check and the stream again, and stop (bringing the apps back) when either fails;
+  every exit path ends by removing the old web app's worktree and its pulled `.vercel/` env file. Then
+  invalidate every still usable reset link (not used, not invalidated, not expired on Postgres's
+  clock) and revoke every live session (not revoked, not expired) with
+  [`packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`](../../packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql)
+  and
+  [`packages/db/prisma/runbooks/restore-revoke-sessions.sql`](../../packages/db/prisma/runbooks/restore-revoke-sessions.sql),
+  run as `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`
+  and `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql`,
+  and go on only when both psql runs exited 0 and both checks return 0:
+
+  ```sql
+  SELECT count(*) AS usable_reset_tokens FROM "identity"."password_reset_tokens" WHERE "usedAt" IS NULL AND "invalidatedAt" IS NULL AND "expiresAt" > now();
+  SELECT count(*) AS live_user_sessions FROM "identity"."user_sessions" WHERE "revokedAt" IS NULL AND "expiresAt" > now();
+  ```
+
+  The web refuses an invalidated link (`TOKEN_INVALID`, "Request a new link"), so a replayed mail
+  of a restored link is dead and the user requests a new one; a revoked session is a guest, so
+  every user signs in again. A password changed or reset after the restore point is back to the
+  previous one, the restored database cannot name those users, and the runbook has no safe way to
+  bring the newer one back, which is why the log checks run before the restore. Then always
+  re-publish the window: `outbox:republish --service identity` (its `--from` clamped to no
+  earlier than 14 days minus 5 minutes ago) from 10 minutes
+  before the earliest `PUBLISHED` undecided intake row or `PUBLISHED` reset mail event with no
+  `SENT` notification record inside the 14-day window, in UTC, and go on only when no reset row of
+  the window is still `PUBLISHED` (nothing proves the stream complete, so `first_ts` is a hint
+  only; a `FAILED` row goes back through `outbox:requeue`; a `--from` refused as past the 14-day
+  boundary is the only stop after the restore: back out to the pre-restore state, after an
+  in-place restore Neon's automatic backup branch, with the two restore runbooks and their checks
+  run on it first, point the apps back and unfreeze deploys, ticket 94), then
+  `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`
+  and the same for `notification-password-reset` (a link issued before the restore point and mailed
+  after it), then start the worker first (`fly scale count 1 --app ticketarena-worker`), so the
+  replays settle and can be confirmed before users write again, and the web app last
+  (`vercel env add DATABASE_URL production`, then the deploy commands), and unfreeze deploys last
+  (`gh workflow enable Deploy`). The script
+  ignores the broker's ack point, scans the whole retained stream and starts at the first request
+  without a receipt here. A replayed request already decided is
+  skipped (receipt, decision or `issued` token); one with its intake row and no decision is decided
+  normally, expiry first; one without its intake row is `expired` (ADR 0033).
+
+  **Known limits (ticket 94).** [Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns, and the runbook stops where one of
+  them matters: a restore point older than ticket 88's schema or than the retained web logs;
+  proving stream coverage by event
+  id (until then the window is always re-published); the bootstrap order for a missing
+  `TICKETARENA` stream; `outbox:republish` applying the 14-day boundary itself in the same run; a
+  recovery for every durable that writes to the restored database (until then, a restore that
+  lost payment, refund or booking-saga receipts also needs the runbook's plain per-consumer replay
+  of those durables); an `expired` decision for undecided intake rows older than the window;
+  skipping reset mails older than their 30-minute TTL during a replay; and bringing back the
+  password hashes changed after the restore point.
+- **Logical restore into a new cluster** (`pg_dump`/`pg_restore`, a provider move): the intake rows
+  are copied but the transaction ids are not meaningful there. In this order (no intake, no
+  account writes, no redemption, no session while the runbooks run):
+  1. **Stop both apps** before the dump is taken and restored, as in step 1 of the
+     point-in-time procedure: deploys frozen (`gh workflow disable Deploy`),
+     `fly scale count 0 --app ticketarena-worker`, and the web app's `DATABASE_URL` removed from
+     Vercel and deployed again.
+  2. **Run the logical-restore runbook**
+     [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
+     exactly as
+     `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql`
+     (no `-1`: the file has its own `BEGIN`/`COMMIT`; without `ON_ERROR_STOP` psql reads on after a
+     failed statement, the `COMMIT` only rolls back, and psql still exits 0). Go on only when psql
+     exited 0 and this query returns 0 for both counts; that result proves the database is in
+     the state the runbook commits, which is safe to restart on:
+
+     ```sql
+     SELECT (SELECT count(*) FROM "identity"."users" WHERE "createdXid" <> '2'::xid8 OR "passwordChangedXid" <> '2'::xid8) AS unfrozen_accounts, (SELECT count(*) FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_request_received' AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_request_decisions" d WHERE d."requestId" = e."id") AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_tokens" t WHERE t."id" = e."id")) AS undecided_requests;
+     ```
+
+  3. **Run the reset-token and the session runbooks** with the commands and checks above (each
+     check returning 0): a dump older than the last redemptions and sign-outs brings back
+     `usedAt`, `invalidatedAt` and `revokedAt` as a point-in-time restore does.
+  4. **Start the worker, then the web app**, pointed at the new cluster (`fly secrets` with the
+     direct URL, `vercel env add DATABASE_URL production` with the pooled one and the deploy
+     commands, and `DATABASE_URL_UNPOOLED` in GitHub), then `gh workflow enable Deploy`.
+
+  In one transaction the runbook takes
+  `LOCK TABLE "identity"."users", "identity"."outbox_events" IN EXCLUSIVE MODE` (a guard against a
+  writer left running: an intake still open would get no decision, and an account write committing
+  after its snapshot would look committed at request time once the xids are reset), sets the account
+  write xids to the frozen xid 2 and records an `expired` decision for every intake event not yet
+  decided and not issued (a token with its id stands for an issued decision). A second run changes
+  nothing, and a run through psql with these flags where a statement fails exits non-zero and
+  changes nothing (`packages/db/src/logical-restore-runbook.test.ts`).
+
+  The requests are decided rather than discarded, so every later delivery or re-publish of one finds
+  its decision: recovery may replay but never skip an unprocessed message
+  ([ADR 0011](../adr/0011-delivery-retry-dlq-recovery.md)).
+
+| Table                                       | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identity.users`                            | An account: `email` stored normalized (trimmed, lower-cased; unique `users_email_key`, so one address in any case or spacing is one account), `passwordHash` (argon2id, PHC string), `emailVerifiedAt` (null until confirmed), `createdAt`, `createdXid` (`xid8`, the registration's transaction id: default `pg_current_xact_id()`, so the database stamps every insert, whatever code runs it; 2, visible in every snapshot, for users from before it; not null; Prisma `Unsupported`, read in SQL only), `passwordChangedXid` (`xid8`, the last reset's or password change's transaction id, set under the user lock in the transaction that writes the hash; null while the password is the one chosen at registration) |
+| `identity.user_sessions`                    | One sign-in on one browser: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the `ta_auth` token, unique `user_sessions_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (30 days after sign-in, never extended), `revokedAt`; index on `userId`                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `identity.email_verification_tokens`        | One confirmation link: `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `email_verification_tokens_tokenHash_key`; the token itself is never stored), `createdAt`, `expiresAt` (24 hours later), `usedAt` (redeemed), `invalidatedAt` (replaced by a resend); index on `userId`                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `identity.password_reset_tokens`            | One password reset link: `id` (the id of the `user.password_reset_request_received` event that asked for it; its `issued` decision is written in the same transaction), `userId` → `users.id` (cascade), `tokenHash` (hex SHA-256 of the link's token, unique `password_reset_tokens_tokenHash_key`; the token itself is never stored), `createdAt` (when the worker issued it), `expiresAt` (30 minutes after the request was made, the event's `occurredAt`, on Postgres's clock), `usedAt` (redeemed), `invalidatedAt` (ended by another reset or a password change); index on `userId`                                                                                                                                  |
+| `identity.password_reset_request_decisions` | The one final decision of a reset request: `requestId` (PK, the `user.password_reset_request_received` event id), `outcome` (`issued`, `no_account`, `password_changed` or `expired`; CHECK `password_reset_request_decisions_outcome_check`), `decidedAt`; index `password_reset_request_decisions_decidedAt_idx`. No address. Deleted by the retention job 14 days after `decidedAt`; an `issued` request's token (same id, never pruned) then stands for its decision                                                                                                                                                                                                                                                    |
+| `identity.outbox_events`                    | Identity's own outbox (`user.verification_requested`, `user.password_reset_request_received`, `user.password_reset_requested`), same shape, CHECK and indexes as `public.outbox_events`; the relay drains it and the admin live feed reads it                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `identity.outbox_event_history`             | Its append-only history, same shape as `public.outbox_event_history`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `identity.processed_messages`               | Identity consumer dedupe (`processedAt` is `timestamptz`): the `identity-password-reset-request` consumer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 A session authenticates only while `revokedAt` is null and `expiresAt` lies ahead. Registration
 inserts with `ON CONFLICT DO NOTHING` (`createMany` with `skipDuplicates`), so of two concurrent
@@ -537,6 +690,40 @@ re-checks the condition against the committed row and updates nothing, so exactl
 Registration and a resend invalidate the user's earlier unused tokens, insert the new one and write
 `user.verification_requested` to `identity.outbox_events` in one transaction; a resend first locks
 the user row (`FOR UPDATE`), which orders it against a concurrent confirmation.
+
+A reset token is redeemable under the same condition, by the same kind of conditional `UPDATE`, but
+only after its transaction has locked the user row (`FOR UPDATE`). Before any of that, and before
+the new password is hashed, a read without a lock looks for a usable token by its hash and refuses
+when there is none; it only filters, the conditional `UPDATE` decides. The same transaction
+invalidates every other unused reset token of the user, replaces `passwordHash` and revokes every
+session of the user. A password change (which revokes every session but the current one and
+invalidates every unused reset token) and a sign-out everywhere (which revokes every session) take
+the same user row lock first, and so does a sign-in's session transaction, which also re-reads
+`passwordHash` under it and inserts no session when it is no longer the hash the password was
+checked against. Every password transaction of one user therefore runs one at a time: of concurrent
+redemptions of one or of several of the user's links exactly one wins, and an earlier or leaked link
+can never set the password after another reset or a change. A reset request itself, in one short
+transaction that takes no lock and so waits for no account writer, reads the request snapshot
+(`pg_current_snapshot()`), reads Postgres's clock (`clock_timestamp()`, its `occurredAt`), and
+inserts `user.password_reset_request_received` into `identity.outbox_events`; the worker's consumer
+then decides it in one transaction with its `processed_messages` row: it takes
+`pg_advisory_xact_lock` on a key derived from the request's event id, reads the request's
+`password_reset_request_decisions` row and stops there when it exists, then counts the request's
+reset token (its id is the request's) as an `issued` decision, then decides `expired`, with no link,
+a request whose own intake row (the outbox row with the event's id and type) is not in
+`identity.outbox_events` (it comes from a history this database does not have; see the operational
+note above), then looks the address up, locks the user row, reads Postgres's clock
+(`clock_timestamp()`, never an app instance's; ADR 0033) and writes exactly one decision row:
+`expired` first when the 30 minutes are over, else a token (expiring `occurredAt` + 30 minutes) and
+`user.password_reset_requested` with an `issued` decision only if
+`pg_visible_in_snapshot(createdXid, snapshot)` and `passwordChangedXid` is null or visible in the
+snapshot too (both had committed when the request was recorded); otherwise `no_account` or
+`password_changed`. The claim makes concurrent deliveries of one request wait for each other, and
+the primary key admits one decision per request. Earlier links stay usable. An unknown address is
+kept only in that event: in its row, which the retention job deletes 14 days after it was published,
+in the stream for its 7-day `max_age`, and, when the request exhausts its retries or fails the
+consumer's schema gate, in the DLQ, which keeps the full envelope (the address included) for its
+30-day `max_age`.
 
 ### `outbox_events`
 
@@ -589,7 +776,9 @@ Transient failures (a broker outage, a full stream) are not recorded here; they 
 
 The worker's retention job (`pruneRetention`, hourly; ADR 0011 retention invariant) deletes, in each
 service schema, `outbox_events` rows `PUBLISHED` more than 14 days ago (by `publishedAt`) and
-`processed_messages` rows whose `processedAt` is more than 14 days old, in batches of 1,000. It never
+`processed_messages` rows whose `processedAt` is more than 14 days old, in batches of 1,000, and
+`identity.password_reset_request_decisions` rows decided more than 14 days ago (an `issued`
+request's token, which is not pruned, still stands for its decision when a re-publish replays it). It never
 deletes a `PENDING` or `FAILED` row, nor a row with any `outbox_event_history` entry, so the
 history's `ON DELETE CASCADE` never removes an audit trail; and it keeps a booking `unknown_order`
 `payment.refund_requested` row until its `orphan_refund_obligations` row exists (the reconciler's

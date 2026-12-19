@@ -588,8 +588,20 @@ model User {
   /// Null until the user confirms the address.
   emailVerifiedAt         DateTime?                @db.Timestamptz(3)
   createdAt               DateTime                 @db.Timestamptz(3)
+  /// The registration's transaction id (the account write xid), set by the database itself
+  /// (`pg_current_xact_id()`), so every insert, whatever code runs it, records it. A reset request
+  /// issues a link only when it is visible in the request snapshot, that is when the registration had
+  /// committed before the request was recorded (ADR 0033). Users from before it hold the frozen id 2,
+  /// visible in every snapshot. Read and compared only in SQL (`pg_visible_in_snapshot`).
+  createdXid              Unsupported("xid8")      @default(dbgenerated("pg_current_xact_id()"))
+  /// The last password write's transaction id (a reset or a password change, under the user lock, in
+  /// the transaction that writes the hash); null while the password is still the one chosen at
+  /// registration. A reset request issues no link unless it is null or visible in the request
+  /// snapshot (ADR 0033).
+  passwordChangedXid      Unsupported("xid8")?
   sessions                UserSession[]
   emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
 
   @@map("users")
   @@schema("identity")
@@ -630,6 +642,50 @@ model EmailVerificationToken {
 
   @@index([userId])
   @@map("email_verification_tokens")
+  @@schema("identity")
+}
+
+/// A password reset link. Only the SHA-256 of its random token is stored. Usable once, until
+/// `expiresAt` (30 minutes after its request, on Postgres's clock), and only while neither `usedAt` (redeemed) nor
+/// `invalidatedAt` (another reset or a password change ended it) is set; redemption is one
+/// conditional UPDATE on exactly those columns under the user's row lock, so of concurrent
+/// redemptions of any of the user's links one wins. `id` is the id of the
+/// `user.password_reset_request_received` event that asked for the link; the request's
+/// `password_reset_request_decisions` row (`issued`) is written in the same transaction.
+model PasswordResetToken {
+  id            String    @id @db.Uuid
+  userId        String    @db.Uuid
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Hex SHA-256 of the link's token.
+  tokenHash     String    @unique
+  createdAt     DateTime  @db.Timestamptz(3)
+  expiresAt     DateTime  @db.Timestamptz(3)
+  usedAt        DateTime? @db.Timestamptz(3)
+  invalidatedAt DateTime? @db.Timestamptz(3)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+  @@schema("identity")
+}
+
+/// The one final decision of a password reset request, keyed by the id of its
+/// `user.password_reset_request_received` event: `issued` (its link's token and mail were written in
+/// the same transaction), `no_account` (no account had the address before the request),
+/// `password_changed` (the password was reset or changed after the request) or `expired` (processed
+/// 30 minutes or more after the request). The consumer takes the request's advisory lock, reads this
+/// row and decides only when there is none, so concurrent deliveries of one request, under any
+/// message ids, wait for each other and the primary key admits one decision. Deleted 14 days after
+/// `decidedAt` by the retention job, long past the request's 30-minute window. An `issued` request's
+/// token (same id) is kept as long as its user, and counts as its decision once the row is gone, so a
+/// replay (`outbox:republish`) stays issued; any other replay is decided `expired`, with no link.
+model PasswordResetRequestDecision {
+  requestId String   @id @db.Uuid
+  /// `issued`, `no_account`, `password_changed` or `expired` (CHECK in the migration).
+  outcome   String
+  decidedAt DateTime @db.Timestamptz(3)
+
+  @@index([decidedAt])
+  @@map("password_reset_request_decisions")
   @@schema("identity")
 }
 
@@ -690,8 +746,8 @@ model IdentityOutboxEventHistory {
   @@schema("identity")
 }
 
-/// The Identity service's consumer checkpoint (ADR 0007, ADR 0009). Identity consumes nothing yet;
-/// the table keeps its schema the same shape as every other service's for the shared relay code.
+/// The Identity service's consumer checkpoint (ADR 0007, ADR 0009), written by the worker's
+/// `identity-password-reset-request` consumer; the same shape as every other service's.
 model IdentityProcessedMessage {
   consumer    String
   messageId   String

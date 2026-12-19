@@ -1,4 +1,8 @@
-import { envelopeSchema, userVerificationRequestedPayloadSchema } from "@ticketarena/contracts";
+import {
+  envelopeSchema,
+  userPasswordResetRequestedPayloadSchema,
+  userVerificationRequestedPayloadSchema,
+} from "@ticketarena/contracts";
 import type { PrismaClient } from "@ticketarena/db";
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -8,7 +12,7 @@ import { signHex, verifyHex } from "./identity/hmac";
 
 /**
  * The mock mailbox (ticket 87): a development view of the emails the mock Notification service
- * recorded, with the confirmation links Identity put in their events. Like the live feed, it is a
+ * recorded, with the confirmation and password reset links Identity put in their events. Like the live feed, it is a
  * read-only operator view across services. It hands out working links, so it is off unless
  * enabled, never on Vercel (`parseMockMailboxEnv`), and served only to a holder of its secret. It
  * is deliberately not behind the admin login, whose global 1-per-10 s limit would throttle E2E.
@@ -20,7 +24,8 @@ export const MOCK_MAILBOX_PATH = "/mock-mailbox";
 
 /** The newest emails shown; a development mailbox never needs paging. */
 const MAILBOX_LIMIT = 100;
-const CONFIRMATION_TEMPLATE = "email-verification";
+/** The templates of identity mails, whose events carry a link. */
+const LINKED_TEMPLATES: ReadonlySet<string> = new Set(["email-verification", "password-reset"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** One recorded email as the mailbox shows it; `link` is `null` for a mail that carries none. */
@@ -73,11 +78,14 @@ async function cookieMatches(secret: string, value: string | undefined): Promise
   return cookie.success && verifyHex(secret, COOKIE_MESSAGE, cookie.data);
 }
 
-const verificationEnvelope = envelopeSchema(userVerificationRequestedPayloadSchema);
+const linkedEnvelope = z.union([
+  envelopeSchema(userVerificationRequestedPayloadSchema),
+  envelopeSchema(userPasswordResetRequestedPayloadSchema),
+]);
 
 /**
  * The newest recorded emails. The Notification service records who and which template, not the
- * body; a confirmation's link is in the identity outbox event the record came from
+ * body; a confirmation's or reset's link is in the identity outbox event the record came from
  * (`sourceEventId` is that event's id). An event already removed by retention leaves `link` null.
  */
 async function recordedEmails(db: PrismaClient): Promise<MockEmail[]> {
@@ -86,18 +94,18 @@ async function recordedEmails(db: PrismaClient): Promise<MockEmail[]> {
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     take: MAILBOX_LIMIT,
   });
-  const confirmationEvents = records
-    .filter((record) => record.template === CONFIRMATION_TEMPLATE)
+  const linkedEvents = records
+    .filter((record) => LINKED_TEMPLATES.has(record.template))
     .map((record) => record.sourceEventId)
     // The outbox id column is a uuid: anything else could only fail the whole query.
     .filter((id) => UUID.test(id));
   const events =
-    confirmationEvents.length === 0
+    linkedEvents.length === 0
       ? []
-      : await db.identityOutboxEvent.findMany({ where: { id: { in: confirmationEvents } } });
+      : await db.identityOutboxEvent.findMany({ where: { id: { in: linkedEvents } } });
   const links = new Map<string, string>();
   for (const event of events) {
-    const envelope = verificationEnvelope.safeParse(event.payload);
+    const envelope = linkedEnvelope.safeParse(event.payload);
     if (envelope.success) {
       links.set(event.id, envelope.data.payload.link);
     }

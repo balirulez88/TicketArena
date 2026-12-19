@@ -1,5 +1,8 @@
 import type { PrismaClient, TransactionClient } from "@ticketarena/db";
-import { toHex } from "./hmac";
+import { hashSessionToken, newSessionToken } from "@ticketarena/identity";
+
+// Shared with the worker, which issues reset links (packages/identity).
+export { hashSessionToken, lockUser, newSessionToken } from "@ticketarena/identity";
 
 /** The authentication cookie: a user session's token. `ta_session` stays the device identity. */
 export const AUTH_COOKIE = "ta_auth";
@@ -9,20 +12,6 @@ export const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 // 32 random bytes in base64url: 43 characters, 256 bits.
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/;
-
-/** A fresh, unguessable session token for the `ta_auth` cookie. */
-export function newSessionToken(): string {
-  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-}
-
-/**
- * The only form of a token the database holds: a leaked `user_sessions` table authenticates
- * nothing. A plain SHA-256 is enough because the token is random (no dictionary to try).
- */
-export async function hashSessionToken(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return toHex(new Uint8Array(digest));
-}
 
 export interface LiveUserSession {
   readonly id: string;
@@ -69,6 +58,74 @@ export async function revokeSession(
   }
   await tx.userSession.updateMany({
     where: { tokenHash: await hashSessionToken(token), revokedAt: null },
+    data: { revokedAt: now },
+  });
+}
+
+/** The id of the user a token's session belongs to, live or not; `undefined` for any other token. */
+export async function sessionOwner(
+  tx: TransactionClient,
+  token: string | undefined,
+): Promise<string | undefined> {
+  if (token === undefined || !TOKEN_SHAPE.test(token)) {
+    return undefined;
+  }
+  const session = await tx.userSession.findUnique({
+    where: { tokenHash: await hashSessionToken(token) },
+    select: { userId: true },
+  });
+  return session?.userId;
+}
+
+/**
+ * Locks the session a token names (`FOR UPDATE`), then reads the clock and returns that time when
+ * the session is a live session of the user at it; `undefined` otherwise. Call it under the user's
+ * row lock, after `lockUser`: the session row lock makes any transaction that ends this session (a
+ * sign-out, a sign-in that rotates it, a reset or a sign-out everywhere) either commit before the
+ * answer, which then sees it ended, or wait until the caller commits. The caller may therefore act
+ * from this session until it commits, and uses the returned time for everything it writes.
+ */
+export async function lockLiveSession(
+  tx: TransactionClient,
+  userId: string,
+  token: string | undefined,
+  now: () => Date,
+): Promise<Date | undefined> {
+  if (token === undefined || !TOKEN_SHAPE.test(token)) {
+    return undefined;
+  }
+  const tokenHash = await hashSessionToken(token);
+  await tx.$queryRaw`
+    SELECT 1 FROM "identity"."user_sessions" WHERE "tokenHash" = ${tokenHash} FOR UPDATE`;
+  // Both read after the lock is held: the row's latest committed state, and the time, since the
+  // wait for the lock may outlast the session, which must then count as ended.
+  const at = now();
+  const live = await tx.userSession.count({
+    where: { userId, tokenHash, revokedAt: null, expiresAt: { gt: at } },
+  });
+  return live === 1 ? at : undefined;
+}
+
+/**
+ * Ends every live session of the user, except the one `keep` names. Run inside the caller's
+ * transaction, under the user's row lock, so a password change, a reset and a sign-out everywhere
+ * of one user are ordered; a caller that keeps its own session has checked it with
+ * `lockLiveSession` first.
+ */
+export async function revokeUserSessions(
+  tx: TransactionClient,
+  userId: string,
+  now: Date,
+  { keep }: { readonly keep?: string | undefined } = {},
+): Promise<void> {
+  const keepHash =
+    keep === undefined || !TOKEN_SHAPE.test(keep) ? undefined : await hashSessionToken(keep);
+  await tx.userSession.updateMany({
+    where: {
+      userId,
+      revokedAt: null,
+      ...(keepHash === undefined ? {} : { tokenHash: { not: keepHash } }),
+    },
     data: { revokedAt: now },
   });
 }

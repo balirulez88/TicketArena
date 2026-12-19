@@ -89,17 +89,51 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
   snapshot does not list as committed is not counted. Users that existed before the snapshot (its
   migration) carry the frozen transaction id 2, below every snapshot's `xmin` and so visible in
   every snapshot; a password already changed then carries it as `passwordChangedXid`.
-- **Transaction ids are local to one Postgres cluster.** `createdXid`, `passwordChangedXid` and the
-  request snapshot in a pending intake event mean something only in the cluster that assigned them.
-  A Neon branch and a point-in-time restore are physical copies of the cluster and keep them, so
-  nothing needs doing. A logical restore into a new cluster (`pg_dump`/`pg_restore`, a move to
-  another provider) starts its own transaction ids, against which the copied ids are arbitrary: an
-  account could stay invisible to every later request, or a pending request could see a writer that
-  had not committed. Before the worker resumes there, first set `createdXid` and
-  `passwordChangedXid` to the frozen transaction id 2 wherever they are set, so every existing
-  account and password write is visible in every new snapshot, then decide every pending
-  `user.password_reset_request_received` event `expired` (a decision row, no link) or discard it;
-  the user simply asks again.
+- **Transaction ids are local to one database history.** `createdXid`, `passwordChangedXid` and the
+  request snapshot in a pending intake event mean something only in the history of the cluster that
+  assigned them, while the stream that carries the event is stored apart from Postgres and survives
+  a restore of it.
+  - _Only a request whose intake row is in this database is compared with its account._ The intake
+    writes the event's outbox row in the transaction that takes the snapshot, so that row (by the
+    event id and its event type) found in the database proves the snapshot's transaction is part of
+    its history; a missing row means another history, or a row pruned 14 days after it was published
+    (below). After the claim, the decision and the token (which keep their precedence: a decided
+    request stays decided, an issued one stays issued), the consumer looks the row up; when it is
+    missing, the request is decided `expired`, a recorded decision with no link, and the user simply
+    asks again. The row's existence is enough: event ids are random UUIDs (`randomUUID`), so no
+    other write of any history takes the same id, and the relay publishes the row's own payload, so
+    the row and the event carry the same snapshot. A row is pruned only 14 days after it was
+    published (ADR 0011's retention invariant), long past the request's 30 minutes, so a pruned row
+    only decides `expired` a request that was expired anyway.
+  - _Point-in-time restore_ (Neon's included): a physical copy up to the restore point, which then
+    starts a new history. Transaction ids after the restore point are given again to other writes,
+    and the stream may still hold requests recorded after it; their intake rows are not in the
+    restored database, so the worker decides them `expired` on its own. Nothing needs doing. A Neon
+    branch is the same: requests recorded on the parent after the branch point have no row in the
+    branch.
+  - _Logical restore into a new cluster_ (`pg_dump`/`pg_restore`, a move to another provider): it
+    copies the intake rows but starts its own transaction ids, against which the copied ones are
+    arbitrary: an account could stay invisible to every later request, or a pending request could
+    see a writer that had not committed. Keep both the web app and the worker stopped there (no
+    intake, no account writes) until the transaction of the runbook
+    [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
+    has committed, then run it (`psql -f`). An intake left running is the hazard: its transaction,
+    still open while the runbook reads the outbox, records no decision for its request, and a
+    registration or password change committing after its snapshot would, after the reset to the
+    frozen id 2, look committed when the request was made, so the request could get a link it must
+    not. The runbook therefore starts with
+    `LOCK TABLE "identity"."users", "identity"."outbox_events" IN EXCLUSIVE MODE`, which waits for
+    every open writer of both tables and admits no new one until it commits, as a guard; it does not
+    replace stopping the apps. Its test runs it twice on seeded data
+    (`packages/db/src/logical-restore-runbook.test.ts`); a second run changes nothing.
+
+    The frozen transaction id 2 makes every existing account and password write visible in every new
+    snapshot; every request not yet decided (and not issued: a token with its id stands for its
+    decision) gets its recorded `expired` decision, so a delivery of it from the stream or a
+    re-publish finds the decision and decides nothing again. The requests are decided, not
+    discarded: under [ADR 0011](0011-delivery-retry-dlq-recovery.md)'s recovery rule a replay may
+    repeat a message but never skip an unprocessed one, and a decision row is what makes every
+    later delivery of the request a no-op.
 - **The 30 minutes run on Postgres's clock.** The request's `occurredAt` (read at intake), the
   consumer's processing time (read after its locks) and the redemption's two `expiresAt` checks all
   come from the database server's `clock_timestamp()` (`postgresClock` in `packages/identity`). A
@@ -127,8 +161,8 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
   decision, before it decides anything. Tokens are never pruned (only deleted with their user), so
   they outlive the decision row whatever the republish window: an issued request stays issued, with
   no second link. Any other request replayed past its 30 minutes is decided `expired`, with no link,
-  as it would have no link anyway: after the claim, the decision and the token, the consumer checks
-  the expiry (on Postgres's clock, read after the user lock) before the account, so such a replay
+  as it would have no link anyway: after the claim, the decision, the token and the intake row,
+  the consumer checks the expiry (on Postgres's clock, read after the user lock) before the account, so such a replay
   is `expired` whatever the account has become since, never `no_account` or `password_changed`.
 - **Before the sequence and the snapshot.** Migration `20261218190000` numbered existing users and
   their password changes in `identity.account_event_seq` and records an `issued` decision for every

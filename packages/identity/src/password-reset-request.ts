@@ -64,7 +64,9 @@ export type ResetRequestOutcome =
  *   request, never later, however late it is processed. Checked before the account, so a request
  *   processed late (a replay included) is `expired` whatever the account looks like now. A request
  *   recorded before the request snapshot existed is decided `expired` too, as nothing tells what had
- *   committed when it was made;
+ *   committed when it was made, and so is one whose intake outbox row is not in this database (a
+ *   request from a history a point-in-time restore discarded), whose snapshot's transaction ids
+ *   this history may have given to other writes;
  * - `no_account`: no account had the address when the request was recorded (none now, or one whose
  *   registration had not committed then), so registering the address later never earns that request
  *   a link;
@@ -116,6 +118,20 @@ export async function issueRequestedResetLink(
   });
   if (issuedToken !== null) {
     return { kind: "already_decided", decision: "issued" };
+  }
+  // The snapshot's transaction ids mean something only in the database history that assigned them.
+  // A point-in-time restore starts a new history in which an id past the restore point may belong
+  // to another write, while the stream, stored apart, still holds requests from the discarded one.
+  // The intake wrote this outbox row in the snapshot's own transaction, so a row found here proves
+  // that transaction is part of this history. A missing row means a discarded history, or a row
+  // pruned 14 days after it was published, long past the request's 30 minutes: either way the
+  // request issues no link and is recorded `expired` (the user asks again).
+  const intake = await tx.identityOutboxEvent.findFirst({
+    where: { id: request.id, eventType: PASSWORD_RESET_REQUEST_RECEIVED },
+    select: { id: true },
+  });
+  if (intake === null) {
+    return decideWithoutLink(tx, request.id, "expired", await clock(tx));
   }
   const { snapshot } = request.payload;
   if (snapshot === undefined) {

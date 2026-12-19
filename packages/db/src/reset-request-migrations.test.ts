@@ -37,6 +37,7 @@ const seeded = setupEmptyTestDatabase();
 const failing = setupEmptyTestDatabase();
 const concurrent = setupEmptyTestDatabase();
 const failingSnapshot = setupEmptyTestDatabase();
+const snapshotSeeded = setupEmptyTestDatabase();
 
 const ids = {
   /** Registered second, changed its password last. */
@@ -149,6 +150,22 @@ async function outcome(client: pg.Client, requestId: string, kind: string) {
   );
 }
 
+/**
+ * The rows the sequence migration must cope with, written before it: three users (two of them
+ * with a changed password), a link with no outcome row, a link whose request also got a link-less
+ * outcome (as a preview database where an earlier version of the change ran: that version read it
+ * as issued), and a request decided without a link.
+ */
+async function preSequenceRows(client: pg.Client): Promise<void> {
+  await user(client, ids.second, "2027-01-02T00:00:00.000Z", "2027-01-05T00:00:00.000Z");
+  await user(client, ids.first, "2027-01-01T00:00:00.000Z", null);
+  await user(client, ids.third, "2027-01-03T00:00:00.000Z", "2027-01-04T00:00:00.000Z");
+  await token(client, ids.token, ids.first);
+  await token(client, ids.tokenWithOutcome, ids.first);
+  await outcome(client, ids.tokenWithOutcome, "no_account");
+  await outcome(client, ids.linkless, "expired");
+}
+
 /** Waits until a session of the database waits for a lock on the table. */
 async function waitForTableLockWaiter(client: pg.Client, table: string): Promise<void> {
   for (let tries = 0; tries < 400; tries += 1) {
@@ -172,15 +189,7 @@ describe("the account event sequence migration on a database with users", () => 
   beforeAll(async () => {
     client = await connected(seeded.url);
     await deploy(migrationsDir(through(LAST_BEFORE_SEQUENCE)), seeded.url);
-    await user(client, ids.second, "2027-01-02T00:00:00.000Z", "2027-01-05T00:00:00.000Z");
-    await user(client, ids.first, "2027-01-01T00:00:00.000Z", null);
-    await user(client, ids.third, "2027-01-03T00:00:00.000Z", "2027-01-04T00:00:00.000Z");
-    await token(client, ids.token, ids.first);
-    // A preview database where an earlier version of the change ran: one request has both a
-    // link-less outcome and the link a later delivery issued, which that version read as issued.
-    await token(client, ids.tokenWithOutcome, ids.first);
-    await outcome(client, ids.tokenWithOutcome, "no_account");
-    await outcome(client, ids.linkless, "expired");
+    await preSequenceRows(client);
     await deploy(migrationsDir(through(SEQUENCE_MIGRATION)), seeded.url);
   }, DEPLOY_TIMEOUT_MS);
 
@@ -365,22 +374,29 @@ describe("a registration arriving while prisma migrate deploy runs the account e
 describe("the request snapshot migration on a database where the account event sequence ran", () => {
   let client: pg.Client;
   const later = "10000000-0000-4000-8000-000000000004";
+  const latest = "10000000-0000-4000-8000-000000000005";
 
   beforeAll(async () => {
-    client = await connected(seeded.url);
-    // The seeded database above stands at the sequence migration, as a preview database may: one
-    // more registration and password change under it, then the snapshot migration.
-    await client.query(
-      `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
-       VALUES ($1, $2, 'h', now())`,
-      [later, `${later}@example.com`],
-    );
+    // Its own database, brought to where a preview database may stand: the sequence migration
+    // applied over the rows it copes with, then two more registrations and a password change under
+    // it, then the snapshot migration.
+    client = await connected(snapshotSeeded.url);
+    await deploy(migrationsDir(through(LAST_BEFORE_SEQUENCE)), snapshotSeeded.url);
+    await preSequenceRows(client);
+    await deploy(migrationsDir(through(SEQUENCE_MIGRATION)), snapshotSeeded.url);
+    for (const id of [later, latest]) {
+      await client.query(
+        `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
+         VALUES ($1, $2, 'h', now())`,
+        [id, `${id}@example.com`],
+      );
+    }
     await client.query(
       `UPDATE identity.users SET "passwordChangedSeq" = nextval('identity.account_event_seq')
        WHERE id = $1`,
       [ids.first],
     );
-    await deploy(migrationsDir(through(SNAPSHOT_MIGRATION)), seeded.url);
+    await deploy(migrationsDir(through(SNAPSHOT_MIGRATION)), snapshotSeeded.url);
   }, DEPLOY_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -415,13 +431,7 @@ describe("the request snapshot migration on a database where the account event s
       { id: ids.first, createdXid: "2", passwordChangedXid: "2", visible: true },
       { id: ids.third, createdXid: "2", passwordChangedXid: "2", visible: true },
       { id: later, createdXid: "2", passwordChangedXid: null, visible: true },
-      // Registered by the sequence migration's own test above.
-      {
-        id: "10000000-0000-4000-8000-000000000005",
-        createdXid: "2",
-        passwordChangedXid: null,
-        visible: true,
-      },
+      { id: latest, createdXid: "2", passwordChangedXid: null, visible: true },
     ]);
   });
 

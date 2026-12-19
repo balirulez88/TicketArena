@@ -537,13 +537,32 @@ default `pg_current_xact_id()`) and `users.passwordChangedXid` (`xid8`, 2 where 
 already changed, else null), and drops `createdSeq`, `passwordChangedSeq` and
 `identity.account_event_seq`, in its own `BEGIN; … COMMIT;` too; the cutover is in ADR 0033.
 
-**Operational note: the xids are cluster-local.** `users.createdXid`, `users.passwordChangedXid`
-and the request snapshot of a pending `user.password_reset_request_received` event are transaction
-ids of one Postgres cluster. Neon branches and point-in-time restores are physical copies and keep
-them valid. After a logical restore into a new cluster (`pg_dump`/`pg_restore`, a provider move),
-and before the worker resumes: first set `createdXid` and `passwordChangedXid` to the frozen xid 2
-where they are set (`passwordChangedXid` stays null where null), then decide every pending intake
-event `expired` (its `password_reset_request_decisions` row, no link) or discard it (ADR 0033).
+**Operational note: the xids are local to one database history.** `users.createdXid`,
+`users.passwordChangedXid` and the request snapshot of a pending `user.password_reset_request_received`
+event are transaction ids of one Postgres cluster's history, while the stream that carries the event
+survives a restore of Postgres. The consumer therefore compares a request with its account only when
+the request's intake row (the outbox row the intake wrote in the snapshot's transaction, by the event
+id and type) is in this database; otherwise it records `expired`, no link. A row is pruned only 14
+days after it was published, long past the request's 30 minutes (ADR 0033).
+
+- **Point-in-time restore** (and a Neon branch): requests from the discarded history, recorded after
+  the restore point, have no intake row in the restored database, so the worker decides them
+  `expired`, recorded and link-less, on its own. Nothing needs doing.
+- **Logical restore into a new cluster** (`pg_dump`/`pg_restore`, a provider move): the intake rows
+  are copied but the transaction ids are not meaningful there. Keep both the web app and the worker
+  stopped (no intake, no account writes) until the runbook's transaction has committed, then run
+  [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
+  (`psql -f`). In one transaction it takes
+  `LOCK TABLE "identity"."users", "identity"."outbox_events" IN EXCLUSIVE MODE` (a guard against a
+  writer left running: an intake still open would get no decision, and an account write committing
+  after its snapshot would look committed at request time once the xids are reset), sets the account
+  write xids to the frozen xid 2 and records an `expired` decision for every intake event not yet
+  decided and not issued (a token with its id stands for an issued decision). A second run changes
+  nothing (`packages/db/src/logical-restore-runbook.test.ts`).
+
+  The requests are decided rather than discarded, so every later delivery or re-publish of one finds
+  its decision: recovery may replay but never skip an unprocessed message
+  ([ADR 0011](../adr/0011-delivery-retry-dlq-recovery.md)).
 
 | Table                                       | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -573,32 +592,36 @@ the user row (`FOR UPDATE`), which orders it against a concurrent confirmation.
 A reset token is redeemable under the same condition, by the same kind of conditional `UPDATE`, but
 only after its transaction has locked the user row (`FOR UPDATE`). Before any of that, and before
 the new password is hashed, a read without a lock looks for a usable token by its hash and refuses
-when there is none; it only filters, the conditional `UPDATE` decides. The same transaction invalidates every other unused reset token of the user,
-replaces `passwordHash` and revokes every session of the user. A password change (which revokes
-every session but the current one and invalidates every unused reset token) and a sign-out
-everywhere (which revokes every session) take the same user row lock first, and so does a sign-in's
-session transaction, which also re-reads `passwordHash` under it and inserts no session when it is no
-longer the hash the password was checked against. Every password
-transaction of one user therefore runs one at a time: of concurrent redemptions of one or of
-several of the user's links exactly one wins, and an earlier or leaked link can never set the
-password after another reset or a change. A reset request itself, in one short transaction that
-takes no lock and so waits for no account writer, reads the request snapshot
+when there is none; it only filters, the conditional `UPDATE` decides. The same transaction
+invalidates every other unused reset token of the user, replaces `passwordHash` and revokes every
+session of the user. A password change (which revokes every session but the current one and
+invalidates every unused reset token) and a sign-out everywhere (which revokes every session) take
+the same user row lock first, and so does a sign-in's session transaction, which also re-reads
+`passwordHash` under it and inserts no session when it is no longer the hash the password was
+checked against. Every password transaction of one user therefore runs one at a time: of concurrent
+redemptions of one or of several of the user's links exactly one wins, and an earlier or leaked link
+can never set the password after another reset or a change. A reset request itself, in one short
+transaction that takes no lock and so waits for no account writer, reads the request snapshot
 (`pg_current_snapshot()`), reads Postgres's clock (`clock_timestamp()`, its `occurredAt`), and
 inserts `user.password_reset_request_received` into `identity.outbox_events`; the worker's consumer
-then decides it in one transaction with its
-`processed_messages` row: it takes `pg_advisory_xact_lock` on a key derived from the request's event
-id, reads the request's `password_reset_request_decisions` row and stops there when it exists, then
-counts the request's reset token (its id is the request's) as an `issued` decision, then looks the
-address up, locks the user row, reads Postgres's clock (`clock_timestamp()`, never an app
-instance's; ADR 0033) and writes exactly one decision row: `expired` first when the 30 minutes are
-over, else a token (expiring `occurredAt` + 30 minutes) and `user.password_reset_requested` with an
-`issued` decision only if `pg_visible_in_snapshot(createdXid, snapshot)` and `passwordChangedXid` is
-null or visible in the snapshot too (both had committed when the request was recorded); otherwise
-`no_account` or `password_changed`. The claim makes concurrent
-deliveries of one request wait for each other, and the primary key admits one decision per request. Earlier links stay usable. An unknown address is kept only in that event: in its row, which the retention job
-deletes 14 days after it was published, in the stream for its 7-day `max_age`, and, when the request
-exhausts its retries or fails the consumer's schema gate, in the DLQ, which keeps the full envelope
-(the address included) for its 30-day `max_age`.
+then decides it in one transaction with its `processed_messages` row: it takes
+`pg_advisory_xact_lock` on a key derived from the request's event id, reads the request's
+`password_reset_request_decisions` row and stops there when it exists, then counts the request's
+reset token (its id is the request's) as an `issued` decision, then decides `expired`, with no link,
+a request whose own intake row (the outbox row with the event's id and type) is not in
+`identity.outbox_events` (it comes from a history this database does not have; see the operational
+note above), then looks the address up, locks the user row, reads Postgres's clock
+(`clock_timestamp()`, never an app instance's; ADR 0033) and writes exactly one decision row:
+`expired` first when the 30 minutes are over, else a token (expiring `occurredAt` + 30 minutes) and
+`user.password_reset_requested` with an `issued` decision only if
+`pg_visible_in_snapshot(createdXid, snapshot)` and `passwordChangedXid` is null or visible in the
+snapshot too (both had committed when the request was recorded); otherwise `no_account` or
+`password_changed`. The claim makes concurrent deliveries of one request wait for each other, and
+the primary key admits one decision per request. Earlier links stay usable. An unknown address is
+kept only in that event: in its row, which the retention job deletes 14 days after it was published,
+in the stream for its 7-day `max_age`, and, when the request exhausts its retries or fails the
+consumer's schema gate, in the DLQ, which keeps the full envelope (the address included) for its
+30-day `max_age`.
 
 ### `outbox_events`
 

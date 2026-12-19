@@ -57,23 +57,44 @@ const logger: Logger = {
 
 /**
  * A request as the web app records it: the normalized address and the page's language, made at
- * `occurredAt`, with the request snapshot taken now.
+ * `occurredAt`, with the request snapshot taken now, in the transaction that writes the request's
+ * intake outbox row.
  */
 async function requestReceived(email: string, locale = "en", occurredAt = ISSUED_AT) {
   const id = randomUUID();
-  return {
-    id,
-    type: "user.password_reset_request_received",
-    version: 1,
-    occurredAt: occurredAt.toISOString(),
-    correlationId: randomUUID(),
-    causationId: null,
-    payload: {
-      email,
-      locale,
-      snapshot: await currentRequestSnapshot(prisma),
-    },
-  };
+  return prisma.$transaction(async (tx) => {
+    const envelope = {
+      id,
+      type: "user.password_reset_request_received",
+      version: 1,
+      occurredAt: occurredAt.toISOString(),
+      correlationId: randomUUID(),
+      causationId: null,
+      payload: {
+        email,
+        locale,
+        snapshot: await currentRequestSnapshot(tx),
+      },
+    };
+    await tx.identityOutboxEvent.create({
+      data: {
+        id,
+        aggregateType: "password_reset_request",
+        aggregateId: id,
+        eventType: envelope.type,
+        payload: envelope,
+      },
+    });
+    return envelope;
+  });
+}
+
+/**
+ * The request's intake outbox row is gone, as after a point-in-time restore to before the intake
+ * committed: the event, still in the stream, comes from a history this database no longer has.
+ */
+async function intakeDiscarded(request: { readonly id: string }) {
+  await prisma.identityOutboxEvent.delete({ where: { id: request.id } });
 }
 
 /** A password reset or change of the user, as the web app writes it, committed now. */
@@ -499,6 +520,99 @@ describe("identity password reset request consumer", () => {
     expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
     expect(await resetMails(userId)).toHaveLength(0);
     expect(await decisionOf(request.id)).toMatchObject({ outcome: "no_account", decidedAt: at(1) });
+  });
+});
+
+// A point-in-time restore starts a new history of the database while the stream, stored apart,
+// still holds requests recorded after the restore point. Their snapshots name transaction ids this
+// history may have given to other writes, so only a request whose intake outbox row (written in the
+// snapshot's transaction) is in this database is compared with its account (ADR 0033).
+describe("a request from a database history this database does not have", () => {
+  it("is decided expired, recorded, with no token and no mail, even though its snapshot sees the account", async () => {
+    // Registered long before the request: its snapshot sees the registration, so only the missing
+    // intake row keeps it from issuing a link.
+    const { userId, email } = await knownUser(at(-60 * 24));
+    const request = await requestReceived(email);
+    await intakeDiscarded(request);
+    const consumer = await requestRunner(at(1));
+    try {
+      await deliver(consumer, request);
+    } finally {
+      await consumer.runner.stop();
+    }
+
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "expired", decidedAt: at(1) });
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
+    expect(await resetMails(userId)).toHaveLength(0);
+  });
+
+  it("an outbox row with the request's id but another event type is not its intake row", async () => {
+    const { userId, email } = await knownUser(at(-60 * 24));
+    const request = await requestReceived(email);
+    await prisma.identityOutboxEvent.update({
+      where: { id: request.id },
+      data: { eventType: "user.verification_requested" },
+    });
+    const consumer = await requestRunner(at(1));
+    try {
+      await deliver(consumer, request);
+    } finally {
+      await consumer.runner.stop();
+    }
+
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "expired", decidedAt: at(1) });
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(0);
+  });
+
+  it("a request whose intake row is in this database issues its link as before", async () => {
+    const { userId, email } = await knownUser(at(-60 * 24));
+    const request = await requestReceived(email);
+    const consumer = await requestRunner(at(1));
+    try {
+      await deliver(consumer, request);
+    } finally {
+      await consumer.runner.stop();
+    }
+
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "issued", decidedAt: at(1) });
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
+    expect(await resetMails(userId)).toHaveLength(1);
+  });
+
+  it("an existing decision keeps precedence when the intake row is missing", async () => {
+    const email = `decided-${randomUUID()}@example.com`;
+    const request = await requestReceived(email);
+    const consumer = await requestRunner(at(1));
+    try {
+      await deliver(consumer, request);
+      await intakeDiscarded(request);
+      await deliver(consumer, request, `${request.id}:again`);
+    } finally {
+      await consumer.runner.stop();
+    }
+
+    expect(await decisionOf(request.id)).toMatchObject({ outcome: "no_account", decidedAt: at(1) });
+    expect(consumer.messages).toContain("password reset request already decided");
+  });
+
+  it("an issued token keeps precedence when the intake row and the decision are gone", async () => {
+    const { userId, email } = await knownUser(at(-60 * 24));
+    const request = await requestReceived(email);
+    const consumer = await requestRunner(at(1));
+    try {
+      await deliver(consumer, request);
+    } finally {
+      await consumer.runner.stop();
+    }
+    await intakeDiscarded(request);
+    await prisma.passwordResetRequestDecision.delete({ where: { requestId: request.id } });
+    const replay = createPasswordResetRequestHandler({ databaseClock: async () => at(2), logger });
+    await prisma.$transaction((tx) => replay(tx, { data: JSON.stringify(request) }));
+
+    expect(await decisionOf(request.id)).toBeNull();
+    expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(1);
+    expect(await resetMails(userId)).toHaveLength(1);
+    expect(logLines.at(-1)).toContain('"decision":"issued"');
   });
 });
 

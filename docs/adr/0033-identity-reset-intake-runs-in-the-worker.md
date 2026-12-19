@@ -127,15 +127,35 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     branch switch: the worker with `fly scale count 0 --app ticketarena-worker`, and the web app,
     which redeems links and accepts sessions, by removing its `DATABASE_URL` from Vercel's
     Production environment (`vercel env rm DATABASE_URL production --yes`) and deploying again,
-    from the commit of the current production deployment, with the deploy workflow's install
-    steps and commands (the token comes from the exported `VERCEL_TOKEN`, not the command line).
+    from the commit of the current production deployment, checked out in a separate worktree,
+    with the deploy workflow's install steps and commands (the token comes from the exported
+    `VERCEL_TOKEN`, not the command line). Every other step runs from a recovery checkout of this
+    ticket's commit or later, and before stopping anything the runbook checks that it has the
+    runbooks and the reset consumers and that the restore point's schema has the
+    `20261218200000_identity_reset_request_snapshot` migration (`_prisma_migrations`), that the
+    `TICKETARENA` stream exists (`nats stream info TICKETARENA --json`), and that the web app's
+    logs, across all of the project's deployments, reach back to the restore point and hold no
+    line of the web logger (`"name":"web"`) with exactly `"msg":"password write committing"`
+    (logged inside the transaction just before a reset or change commits), `"msg":"password reset"`
+    or `"msg":"password changed"` (logged once it committed); when any check fails it stops,
+    with production untouched, and points to
+    [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md). Vercel's
+    runtime-log retention is short, so a restore point older than the retained logs always stops
+    there. Right after the apps come off the database and immediately before the restore or the
+    switch, after waiting 5 minutes for Vercel's log view to catch up, it checks the log tail since
+    the pre-check and the stream again, and stops (undoing the shutdown) when either fails. A
+    missing log line still cannot rule out a password write in every failure mode (a dropped line,
+    or one held back by the log ingestion delay); that residual risk is ticket 94's. Every exit
+    path from then on (success, the re-check's undo, the back-out) ends by removing the old web
+    app's worktree and its pulled production environment file (`.vercel/`).
     Vercel has no scale-to-zero and the repository no maintenance mode; this mechanism is not
     verified on a deployment yet, earlier deployments keep their variables at their own URLs
     unless Deployment Protection covers them, and Skew Protection can route old browsers to the
-    previous deployment. Where those cannot be ruled out, the runbook's safe variant restores into
-    a branch, rotates the role's password there (Neon keeps it in the Postgres catalog, so an
-    in-place restore can bring back an old one), checks the old one is refused, and only then
-    switches the apps. On a branch, nothing points at it until the runbooks and replays below
+    previous deployment. Where those cannot be ruled out, the runbook's safe variant first rotates
+    the role's password on the branch production runs on, so no earlier deployment writes there,
+    re-checks the logs up to that rotation, restores into a new branch, rotates the password there
+    too (Neon keeps it in the Postgres catalog, so a restore can bring back an old one), checks the
+    old one is refused, and only then switches the apps. On a branch, nothing points at it until the runbooks and replays below
     have run on it. Then, on the restored database, invalidate every still usable reset link (not
     used, not invalidated, not expired on Postgres's clock) and revoke every live session (not
     revoked, not expired), with the runbooks
@@ -163,18 +183,26 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     one is revoked, and the second run changes nothing (`the reset-token runbook after a restore`,
     `the session runbook after a restore`, `packages/db/src/logical-restore-runbook.test.ts`). The
     password hash a reset or change replaced after the restore point comes back too: the restored
-    database has no trace of that write, so before the apps start the runbook compares
-    `identity.users."passwordHash"` by id with the pre-restore branch, if one exists, and writes
-    each newer hash back; without one it finds nothing (a known limit below).
-    Then check that the stream's first retained message
-    (`nats stream info TICKETARENA --json`, `state.first_ts`) is older, by at least 10 minutes, than
-    the earliest `PUBLISHED` row published in the last 14 days that is an undecided intake row or a
-    reset mail event with no `SENT` notification record, and when it is not, re-publish the
-    identity outbox from that time (UTC) with `outbox:republish --service identity` (an older row
-    belongs to a request that expired long ago and needs no link; a `FAILED` row goes back through
-    `outbox:requeue`). That timestamp comparison cannot prove the stream's end is intact (a restored
-    older JetStream volume keeps its start and loses its newest messages), so until ticket 94
-    lands, re-publish the whole window you cannot verify, within the 14 days; then
+    database has no trace of that write and the runbook has no safe way to bring the newer one
+    back, which is why the log checks above run before anything destructive. Then always
+    re-publish the identity
+    outbox with `outbox:republish --service identity` (its `--from` clamped to no earlier than 14
+    days minus 5 minutes ago, so a row in the window's first minutes is never refused) from 10
+    minutes before the earliest
+    `PUBLISHED` row published in the last 14 days that is an undecided intake row or a reset mail
+    event with no `SENT` notification record (UTC), and go on only when no reset row of that window
+    is still `PUBLISHED`: nothing here proves the stream complete (a restored older JetStream
+    volume keeps its start and loses its newest messages), so the stream's `first_ts` is a hint
+    only and never skips the re-publish. An older row belongs to a request that expired long ago
+    and needs no link; a `FAILED` row goes back through `outbox:requeue`; when the script refuses
+    the `--from` as past the 14-day boundary, the runbook stops and points to ticket 94 rather than
+    retry with the start the error names. That is the only stop after the restore (its facts
+    exist only on the restored database), so the runbook backs out there: to the previous branch
+    after a switch, or after an in-place restore to the pre-restore state (Neon's automatic backup
+    branch is the expected route; a second restore to just before this one is an unverified
+    fallback; neither is verified on this project), on which it first runs the two restore
+    runbooks with their checks (harmless on a true pre-restore state), then points the apps back
+    and unfreezes deploys. Then
     `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`
     and
     `pnpm --filter @ticketarena/worker consumer:recover --consumer notification-password-reset --ignore-ack-floor`
@@ -204,15 +232,17 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     checkpoint scan, proved by AT-33 in `packages/messaging/src/consumer-recovery.test.ts`
     (`AT-33: processed {1, 2, 3, 5} and the consumer deleted, resumes at 4; 5 is redelivered and deduped`).
 
-    **Known limits (ticket 94).** [Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns: proving stream coverage by event
-    id (the `first_ts` comparison cannot prove the stream's end is intact, so until ticket 94
-    lands, re-publish the whole window you cannot verify, within the 14 days); the bootstrap order
-    for a missing `TICKETARENA` stream; `outbox:republish` applying the 14-day boundary itself in
-    the same run; a recovery for every durable that writes to the restored database (until then,
-    a restore that lost payment, refund or booking-saga receipts also needs the runbook's plain
-    per-consumer replay of those durables); an `expired` decision for undecided intake rows older
-    than the window; skipping reset mails older than their 30-minute TTL during a replay; and
-    automating the write-back of the password hashes changed after the restore point.
+    **Known limits (ticket 94).** [Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns, and the runbook stops where one of
+    them matters: a restore point older than this ticket's schema or than the retained web logs;
+    proving stream coverage by
+    event id (until then the window is always re-published); the bootstrap order for a missing
+    `TICKETARENA` stream; `outbox:republish` applying the 14-day boundary itself in the same run;
+    a recovery for every durable that writes to the restored database (until then, a restore that
+    lost payment, refund or booking-saga receipts also needs the runbook's plain per-consumer
+    replay of those durables); an `expired` decision for undecided intake rows older than the
+    window; skipping reset mails older than their 30-minute TTL during a replay; and bringing back
+    the password hashes changed after the restore point (a safe transfer from the pre-restore
+    branch, or a forced reset).
   - _Logical restore into a new cluster_ (`pg_dump`/`pg_restore`, a move to another provider): it
     copies the intake rows but starts its own transaction ids, against which the copied ones are
     arbitrary: an account could stay invisible to every later request, or a pending request could

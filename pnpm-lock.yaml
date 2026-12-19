@@ -432,6 +432,9 @@ importers:
       '@types/pg':
         specifier: 8.23.1
         version: 8.23.1
+      pg-connection-string:
+        specifier: 2.14.1
+        version: 2.14.1
       prisma:
         specifier: 7.10.1
         version: 7.10.1(@types/node@26.6.5)(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@6.0.3)

@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
+import { parse } from "pg-connection-string";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 // The logical-restore runbook of ADR 0033, run exactly as the docs link it, on a migrated database
@@ -49,102 +51,97 @@ interface PsqlInvocation {
  */
 const UNFOLLOWED_PARAMETERS = ["hostaddr", "service", "passfile"] as const;
 
-interface QueryParameter {
-  readonly name: string;
-  readonly value: string;
-  /** As written in the URL, so a kept parameter reaches psql byte for byte. */
-  readonly raw: string;
-}
-
 /**
- * A URI's query as libpq reads it: percent-decoding only. URLSearchParams decodes it as a form body,
- * where `+` is a space, which would turn a password `a+b` into `a b`.
+ * Parameters the helper writes into the URL's authority and path from pg's reading, so psql cannot
+ * read them differently. libpq lets a query `dbname`, `host`, `port`, `user` or `password` override
+ * the authority and path, and decodes a raw `+` differently from pg; pg ignores `dbname` and reads
+ * the database from the path, where the test fixture writes the database it created.
  */
-function queryParameters(search: string): QueryParameter[] {
+const REWRITTEN_PARAMETERS = new Set(["dbname", "host", "port", "user", "password"]);
+
+/** The query parameters other than the rewritten ones, as written, so they reach psql byte for byte. */
+function keptQuery(search: string): string {
   return search
     .replace(/^\?/, "")
     .split("&")
-    .filter((raw) => raw !== "")
-    .map((raw) => {
-      const equals = raw.indexOf("=");
-      return {
-        name: percentDecoded(equals < 0 ? raw : raw.slice(0, equals)),
-        value: equals < 0 ? "" : percentDecoded(raw.slice(equals + 1)),
-        raw,
-      };
-    });
-}
-
-/** decodeURIComponent's bare "URI malformed" names nothing; this names the setting to fix. */
-function percentDecoded(text: string): string {
-  try {
-    return decodeURIComponent(text);
-  } catch (error) {
-    if (error instanceof URIError) {
-      throw new Error(
-        "TEST_DATABASE_URL has a malformed percent-escape (a % not followed by two hex digits)",
-      );
-    }
-    throw error;
-  }
-}
-
-function keptQuery(query: readonly QueryParameter[], dropped: readonly string[]): string {
-  return query
-    .filter((parameter) => !dropped.includes(parameter.name))
-    .map((parameter) => parameter.raw)
+    .filter((raw) => {
+      // The name is decoded as pg-connection-string decodes it (`new URL(...).searchParams`, the
+      // same form-urlencoded parser), so a parameter pg rewrites is recognised however it is spelt.
+      const name = new URLSearchParams(raw).keys().next().value;
+      return raw !== "" && (name === undefined || !REWRITTEN_PARAMETERS.has(name));
+    })
     .join("&");
 }
 
+function psqlUrl(user: string, host: string, port: string, database: string, query: string) {
+  const authority = `${encodeURIComponent(user)}@${host.includes(":") ? `[${host}]` : encodeURIComponent(host)}:${port}`;
+  return `postgresql://${authority}/${encodeURIComponent(database)}${query === "" ? "" : `?${query}`}`;
+}
+
+/** What the fixture's `pg` connection uses, read with `pg`'s own parser. */
+interface PgTarget {
+  readonly host: string;
+  readonly port: string;
+  readonly user: string;
+  readonly database: string;
+  readonly password: string;
+}
+
 /**
- * The psql that reaches the same server the test database was created on. A PostgreSQL URI's
- * `host`, `port` and `password` query parameters override its authority, as `pg` and libpq read
- * it, so the choice and the password use those effective values. Only the compose endpoint is
- * rewritten to the container's own address; any other configured endpoint needs a local psql, and
- * without one the test fails rather than run psql against a different server. The probe runs only
- * for such an endpoint, so the compose path never spawns a local psql. With no password in the
- * URL the inherited environment is passed unchanged, so a PGPASSWORD or .pgpass set up outside
- * still authenticates. A URL whose server this choice cannot know (a host list, `hostaddr`,
- * `service`, `passfile`) is refused rather than guessed.
+ * The URL as `pg` reads it (pg-connection-string, the copy `pg` loads). A URL whose server the
+ * runbook tests cannot know (a host list, `hostaddr`, `service`, `passfile`) is refused rather
+ * than guessed.
+ */
+function pgTarget(url: string): PgTarget {
+  const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)/.exec(url)?.[1] ?? "";
+  // A host list is not a URL to pg's parser, so it is named before the parser rejects it blindly.
+  const listed = authority.slice(authority.lastIndexOf("@") + 1).includes(",");
+  const config = listed ? undefined : parse(url);
+  const host = config?.host ?? "";
+  if (config === undefined || host.includes(",")) {
+    throw new Error(
+      "TEST_DATABASE_URL names more than one host; the runbook tests need exactly one",
+    );
+  }
+  const unfollowed = UNFOLLOWED_PARAMETERS.find((name) => config[name] !== undefined);
+  if (unfollowed !== undefined) {
+    throw new Error(
+      `TEST_DATABASE_URL sets "${unfollowed}", which the runbook tests cannot follow to pick the server ` +
+        "or the password; give them as host, port and password instead",
+    );
+  }
+  if (!config.database) {
+    throw new Error("TEST_DATABASE_URL names no database in its path");
+  }
+  return {
+    host,
+    port: config.port || "5432",
+    user: config.user ?? "",
+    database: config.database,
+    password: config.password ?? "",
+  };
+}
+
+/**
+ * The psql that reaches the same server, database, user and password the test fixture's `pg`
+ * connection uses: psql gets `pg`'s effective values in a URL with no query override left to read
+ * differently, so libpq and pg cannot diverge on a `+`, an empty query password or a `dbname`.
+ * Only the compose endpoint is rewritten to the container's own address; any other configured
+ * endpoint needs a local psql, and without one the test fails rather than run psql against a
+ * different server. The probe runs only for such an endpoint, so the compose path never spawns a
+ * local psql. With no password the inherited environment is passed unchanged, as `pg` then falls
+ * back to it too.
  */
 function psqlInvocation(
   url: string,
   localPsqlAvailable: () => boolean,
   inherited: Env = process.env,
 ): PsqlInvocation {
-  const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)/.exec(url)?.[1] ?? "";
-  if (authority.slice(authority.lastIndexOf("@") + 1).includes(",")) {
-    throw new Error(
-      "TEST_DATABASE_URL names more than one host; the runbook tests need exactly one",
-    );
-  }
-  const target = new URL(url);
-  const query = queryParameters(target.search);
-  for (const name of UNFOLLOWED_PARAMETERS) {
-    if (query.some((parameter) => parameter.name === name)) {
-      throw new Error(
-        `TEST_DATABASE_URL sets "${name}", which the runbook tests cannot follow to pick the server ` +
-          "or the password; give them as host, port and password instead",
-      );
-    }
-  }
-  const lastValue = (name: string) => query.findLast((parameter) => parameter.name === name)?.value;
-  const queryHost = lastValue("host");
-  if (queryHost?.includes(",")) {
-    throw new Error(
-      "TEST_DATABASE_URL names more than one host; the runbook tests need exactly one",
-    );
-  }
-  const password = lastValue("password") ?? percentDecoded(target.password);
+  const { host, port, user, database, password } = pgTarget(url);
   const env = password === "" ? { ...inherited } : { ...inherited, PGPASSWORD: password };
-  const host = queryHost ?? target.hostname;
-  const port = lastValue("port") ?? (target.port || "5432");
+  const query = keptQuery(new URL(url).search);
   const psqlArgs = [...PSQL_FLAGS, "-f", "-"];
-  target.password = "";
   if (COMPOSE_HOSTS.has(host) && port === COMPOSE_POSTGRES_PORT) {
-    target.hostname = "localhost";
-    target.port = "5432";
-    target.search = keptQuery(query, ["password", "host", "port"]);
     return {
       command: "docker",
       args: [
@@ -157,20 +154,23 @@ function psqlInvocation(
         "PGPASSWORD",
         "postgres",
         "psql",
-        target.toString(),
+        psqlUrl(user, "localhost", "5432", database, query),
         ...psqlArgs,
       ],
       env,
     };
   }
-  target.search = keptQuery(query, ["password"]);
   if (!localPsqlAvailable()) {
     throw new Error(
       `TEST_DATABASE_URL (${host}:${port}) is not the docker-compose endpoint ` +
         `(localhost:${COMPOSE_POSTGRES_PORT}) and there is no psql on PATH to run the runbook against it`,
     );
   }
-  return { command: "psql", args: [target.toString(), ...psqlArgs], env };
+  return {
+    command: "psql",
+    args: [psqlUrl(user, host, port, database, query), ...psqlArgs],
+    env,
+  };
 }
 
 function localPsqlAvailable(): boolean {
@@ -341,7 +341,7 @@ describe("the psql the runbook tests run", () => {
     );
     expect(awayFromCompose.command).toBe("psql");
     expect(awayFromCompose.args[0]).toBe(
-      "postgresql://ticketarena@localhost:55432/runbook_db?host=db.example.test&port=6543",
+      "postgresql://ticketarena@db.example.test:6543/runbook_db",
     );
 
     expect(() =>
@@ -398,40 +398,58 @@ describe("the psql the runbook tests run", () => {
     }
   });
 
-  it("percent-decodes the query as libpq does: a plus stays a plus, and kept parameters pass unchanged", () => {
-    const invocation = psqlInvocation(
-      "postgresql://ticketarena@db.example.test:6543/runbook_db?options=-c%20search_path%3Dx&password=a+b%20c%2B",
+  it("passes the password pg uses: a raw plus is a space, and an empty query password falls back", () => {
+    const plus = psqlInvocation(
+      "postgresql://ticketarena:userinfo-test-pw@db.example.test:6543/runbook_db?options=-c%20search_path%3Dx&password=a+b%20c%2B",
       () => true,
       {},
     );
-    expect(invocation.env).toEqual({ PGPASSWORD: "a+b c+" });
-    expect(invocation.args[0]).toBe(
+    expect(plus.env).toEqual({ PGPASSWORD: "a b c+" });
+    expect(plus.args[0]).toBe(
       "postgresql://ticketarena@db.example.test:6543/runbook_db?options=-c%20search_path%3Dx",
     );
+    for (const url of [
+      "postgresql://ticketarena:userinfo-test-pw@localhost:55432/runbook_db?password=",
+      "postgresql://ticketarena:userinfo-test-pw@db.example.test:6543/runbook_db?password=",
+    ]) {
+      const empty = psqlInvocation(url, () => true, { PGPASSWORD: "inherited-test-pw" });
+      expect(empty.env).toEqual({ PGPASSWORD: "userinfo-test-pw" });
+      expect(empty.args.join(" ")).not.toContain("password");
+    }
+    // A malformed escape is not an error to pg: it reads the characters as written.
+    expect(
+      psqlInvocation("postgresql://ticketarena:%zz@db.example.test:6543/runbook_db", () => true, {})
+        .env,
+    ).toEqual({ PGPASSWORD: "%zz" });
 
-    const plusHost = psqlInvocation(
-      "postgresql://ticketarena@localhost:55432/runbook_db?host=db+1.example.test",
-      () => true,
-    );
-    expect(plusHost.command).toBe("psql");
     expect(() =>
       psqlInvocation(
         "postgresql://ticketarena@localhost:55432/runbook_db?host=db+1.example.test",
         () => false,
       ),
-    ).toThrow(/\(db\+1\.example\.test:55432\) is not the docker-compose endpoint/);
+    ).toThrow(/\(db 1\.example\.test:55432\) is not the docker-compose endpoint/);
   });
 
-  it("refuses a URL with a malformed percent-escape, naming TEST_DATABASE_URL", () => {
+  it("targets the database in the URL path, never a dbname query parameter", () => {
     for (const url of [
-      "postgresql://ticketarena@localhost:55432/runbook_db?password=%zz",
-      "postgresql://ticketarena@localhost:55432/runbook_db?%zz=x",
-      "postgresql://ticketarena:%zz@localhost:55432/runbook_db",
+      "postgresql://ticketarena@localhost:55432/runbook_db?dbname=other",
+      "postgresql://ticketarena@db.example.test:6543/runbook_db?dbname=other&sslmode=disable",
     ]) {
-      expect(() => psqlInvocation(url, () => true)).toThrow(
-        /TEST_DATABASE_URL has a malformed percent-escape/,
-      );
+      const invocation = psqlInvocation(url, () => true);
+      const target = invocation.args.find((arg) => arg.startsWith("postgresql://"));
+      expect(target).toBeDefined();
+      expect(new URL(`${target}`).pathname).toBe("/runbook_db");
+      expect(invocation.args.join(" ")).not.toContain("dbname");
+      expect(invocation.args.join(" ")).not.toContain("other");
     }
+  });
+
+  it("parses the URL with the same pg-connection-string pg itself loads", () => {
+    const fromHere = createRequire(__filename).resolve("pg-connection-string");
+    const fromPg = createRequire(createRequire(__filename).resolve("pg")).resolve(
+      "pg-connection-string",
+    );
+    expect(realpathSync(fromHere)).toBe(realpathSync(fromPg));
   });
 
   it("fails, naming the reason, when another endpoint is configured and no psql is on PATH", () => {
@@ -510,6 +528,18 @@ describe("the logical-restore runbook run with the documented psql command", () 
       await db.end();
     }
   });
+
+  it("reaches the fixture's generated database even when the URL also says dbname=postgres", () => {
+    const generated = new URL(healthy.url).pathname.slice(1);
+    const conflicting = new URL(healthy.url);
+    conflicting.searchParams.append("dbname", "postgres");
+
+    const run = psqlRunbook(conflicting.toString(), "SELECT current_database();");
+
+    expect(run.error).toBeUndefined();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain(generated);
+  });
 });
 
 // The point-in-time restore procedure of the consumer-recovery runbook (ADR 0033): its commands
@@ -543,6 +573,41 @@ const COVERAGE_QUERY =
   `(SELECT min(e."publishedAt") AT TIME ZONE 'UTC' FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_requested' AND e."status" = 'PUBLISHED' AND e."publishedAt" >= (now() AT TIME ZONE 'UTC') - interval '14 days' ` +
   `AND NOT EXISTS (SELECT 1 FROM "notification"."notifications" n WHERE n."dedupeKey" = 'event:' || e."id" AND n."status" = 'SENT')) AS earliest_unmailed_published;`;
 
+/** Where the procedure cannot go on safely, it stops and hands over to ticket 94. */
+const TICKET_94 = "../../issues/94-point-in-time-restore-recovery-for-every-consumer.md";
+/** The migration that gives reset requests their snapshot: the restore point must have it. */
+const SNAPSHOT_MIGRATION = "20261218200000_identity_reset_request_snapshot";
+const MIGRATION_CHECK = `SELECT finished_at FROM "_prisma_migrations" WHERE migration_name = '${SNAPSHOT_MIGRATION}' AND finished_at IS NOT NULL AND rolled_back_at IS NULL;`;
+/** The recovery checkout must hold the runbooks and the reset consumers the steps run. */
+const SOURCE_CHECK =
+  "test -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql && test -f packages/db/prisma/runbooks/restore-revoke-sessions.sql && " +
+  `grep -q 'consumer: "identity-password-reset-request"' apps/worker/src/consumers.ts && grep -q 'consumer: "notification-password-reset"' apps/worker/src/consumers.ts && echo ok`;
+const PRODUCTION_WORKTREE = "git worktree add ../ticketarena-production-web <commit>";
+/** The pulled `.vercel/` (with the production env file) is untracked, so it goes before the worktree. */
+const PRODUCTION_WORKTREE_REMOVAL =
+  "rm -rf ../ticketarena-production-web/.vercel && git worktree remove ../ticketarena-production-web";
+/** Stated once in step 1; the re-check's undo, step 4's back-out and step 7 each end with it. */
+const CLEANUP_RULE = "Every exit path ends with the cleanup";
+const CLEANUP_REFUSED = "git -C ../ticketarena-production-web status";
+/** Checked before anything stops: a missing stream has no bootstrap here. */
+const STREAM_CHECK = "nats stream info TICKETARENA --json";
+/**
+ * The web logger's exact lines for a password write, as they appear in a JSON log line: matched
+ * with their quotes, so "password reset request recorded" or "sign-in refused: the password
+ * changed meanwhile" never match. The intent line is logged inside the transaction, before the
+ * commit, so a function killed after the commit still leaves one.
+ */
+const WEB_LOGGER_NAME = "web";
+const PASSWORD_WRITE_MESSAGES = [
+  "password write committing",
+  "password reset",
+  "password changed",
+] as const;
+/** Step 4 goes on only when no reset row of the window is still PUBLISHED. */
+const REPUBLISH_CHECK =
+  `SELECT count(*) AS unmoved_rows FROM "identity"."outbox_events" WHERE "status" = 'PUBLISHED' AND "eventType" IN ('user.password_reset_request_received', 'user.password_reset_requested') ` +
+  `AND "publishedAt" >= '<the same --from>'::timestamptz AT TIME ZONE 'UTC';`;
+
 function restoreProcedure(): string {
   const text = readFileSync(resolve(repoRoot, RECOVERY_DOC), "utf8");
   const start = text.indexOf("### After a point-in-time restore of Postgres");
@@ -573,7 +638,7 @@ describe("the point-in-time restore procedure", () => {
     // Deploys are frozen and both apps come off the database before the restore and its runbooks,
     // and come back after them, deploys last; the web app's redeploy is the deploy workflow's own
     // install steps and three commands, with the token left to the environment.
-    const runbooks = procedure.indexOf("restore-invalidate-reset-tokens.sql");
+    const runbooks = procedure.indexOf(TOKEN_COMMAND);
     for (const stop of [FREEZE_DEPLOYS, WEB_STOP, "fly scale count 0 --app ticketarena-worker"]) {
       expect(procedure.indexOf(stop)).toBeGreaterThanOrEqual(0);
       expect(procedure.indexOf(stop)).toBeLessThan(runbooks);
@@ -614,6 +679,135 @@ describe("the point-in-time restore procedure", () => {
         "outbox:requeue": expect.any(String),
       },
     });
+  });
+
+  it("stops and points to ticket 94 wherever it cannot go on safely", () => {
+    const procedure = restoreProcedure();
+    const step = (n: number) => procedure.indexOf(`\n${n}. **`);
+    const stops = (from: number, to: number) => {
+      const text = procedure.slice(from, to);
+      expect(text).toMatch(/stop\s+here/);
+      expect(text).toContain(TICKET_94);
+    };
+
+    // Before anything stops, every stop whose facts are known in advance: the recovery source, the
+    // restore point's schema, the stream, and the web app's logs since the restore point.
+    const preCheck = procedure.slice(0, step(1));
+    for (const check of [SOURCE_CHECK, MIGRATION_CHECK, STREAM_CHECK]) {
+      expect(preCheck.indexOf(check)).toBeGreaterThan(0);
+    }
+    expect(preCheck).toContain(`"name":"${WEB_LOGGER_NAME}"`);
+    for (const message of PASSWORD_WRITE_MESSAGES) {
+      expect(preCheck).toContain(`"msg":"${message}"`);
+    }
+    expect(preCheck).toContain("runtime-log retention");
+    // The columns are prisma's own, read the same way by reset-request-migrations.test.ts.
+    expect(existsSync(resolve(repoRoot, "packages/db/prisma/migrations", SNAPSHOT_MIGRATION))).toBe(
+      true,
+    );
+    expect(procedure.indexOf(FREEZE_DEPLOYS)).toBeGreaterThan(step(1));
+    stops(procedure.indexOf(MIGRATION_CHECK), step(1));
+    // The old web deploys from its own worktree; the recovery checkout never changes.
+    expect(procedure).toContain(PRODUCTION_WORKTREE);
+    expect(procedure).not.toContain("git checkout");
+
+    // The logs are checked again from the pre-check up to the moment just before the restore,
+    // across every deployment of the project, and the stream once more.
+    const step1 = procedure.slice(step(1), step(2));
+    const recheck = step1.indexOf("Re-check, immediately before the restore");
+    expect(recheck).toBeGreaterThan(0);
+    expect(step1.indexOf("all of the project's deployments", recheck)).toBeGreaterThan(recheck);
+    expect(step1.indexOf(STREAM_CHECK, recheck)).toBeGreaterThan(recheck);
+    expect(step1.indexOf("Only then restore")).toBeGreaterThan(recheck);
+    stops(step(1) + recheck, step(2));
+    // Vercel's log view lags: the re-check waits before it reads the logs.
+    expect(step1.slice(recheck)).toMatch(/wait 5 minutes/);
+    // The pulled production env file goes on every exit path, by one rule stated once in step 1.
+    const cleanup = step1.indexOf(CLEANUP_RULE);
+    expect(cleanup).toBeGreaterThan(step1.indexOf(PRODUCTION_WORKTREE));
+    expect(cleanup).toBeLessThan(recheck);
+    expect(step1.indexOf(PRODUCTION_WORKTREE_REMOVAL)).toBeGreaterThan(cleanup);
+    expect(step1.indexOf(CLEANUP_REFUSED)).toBeGreaterThan(cleanup);
+    expect(procedure.split(PRODUCTION_WORKTREE_REMOVAL)).toHaveLength(2);
+    expect(step1.slice(recheck)).toMatch(/end\s+with\s+the\s+cleanup/);
+    const step7 = procedure.slice(step(7), procedure.indexOf("The worker goes first", step(7)));
+    expect(step7).toMatch(/end\s+with\s+step\s+1's\s+cleanup/);
+    // After the restore nothing stops on a fact that was known before it: no write-back of a
+    // password, and no stream check, in steps 2 and 3.
+    for (const after of [procedure.slice(step(2), step(3)), procedure.slice(step(3), step(4))]) {
+      expect(after).not.toMatch(/stop\s+here/);
+    }
+    for (const removed of ["\\copy", "PRE_RESTORE_URL", "pre-restore-hashes", "revived password"]) {
+      expect(procedure).not.toContain(removed);
+    }
+    const step3 = procedure.slice(step(3), step(4));
+    // first_ts is a hint only; the window is always re-published, then verified.
+    expect(step3).toContain("never skips step 4");
+    expect(step3).not.toContain("covers both when");
+    // A row in the 14-day window's first minutes never yields a --from the script refuses.
+    expect(step3).toMatch(/now\s+minus\s+14\s+days\s+plus\s+5\s+minutes/);
+    const step4 = procedure.slice(step(4), step(5));
+    expect(step4).toContain(REPUBLISH_CHECK);
+    // A --from past the 14-day boundary stops; no retry with the start the error names.
+    stops(step(4), step(5));
+    expect(step4).not.toContain("pass that");
+    expect(step4).toContain("Do not run it again with the start the error names");
+    // The one stop after the restore backs out to the state before it: in place, to Neon's backup
+    // branch, with the restore runbooks run on it before any app points at it; and the back-out
+    // ends with the cleanup before the paragraph that goes on.
+    expect(step4).toContain("Back out");
+    expect(step4).toContain("pre-restore");
+    const backOut = step4.slice(
+      step4.indexOf("Back out"),
+      step4.indexOf("That ends the back-out."),
+    );
+    expect(backOut).toContain("Neon's automatic backup branch");
+    for (const runbook of ["restore-invalidate-reset-tokens.sql", "restore-revoke-sessions.sql"]) {
+      expect(backOut.indexOf(runbook)).toBeGreaterThan(0);
+      expect(backOut.indexOf(runbook)).toBeLessThan(backOut.indexOf("Then point the apps back"));
+    }
+    expect(backOut).toMatch(/end\s+with\s+step\s+1's\s+cleanup/);
+    expect(step4.indexOf("Otherwise, go on only when the script exited 0")).toBeGreaterThan(
+      step4.indexOf("That ends the back-out."),
+    );
+    expect(step4.indexOf(REPUBLISH_CHECK)).toBeGreaterThan(
+      step4.indexOf("Otherwise, go on only when the script exited 0"),
+    );
+  });
+
+  it("stops on the exact lines the web app logs for a password write", () => {
+    const logger = readFileSync(resolve(repoRoot, "apps/web/src/server/logger.ts"), "utf8");
+    expect(logger).toContain(`name: "${WEB_LOGGER_NAME}"`);
+    const service = readFileSync(
+      resolve(repoRoot, "apps/web/src/server/identity/password-reset.ts"),
+      "utf8",
+    );
+    for (const message of PASSWORD_WRITE_MESSAGES) {
+      expect(service).toMatch(
+        new RegExp(`logger\\.info\\(\\{ userId(: [\\w.]+)? \\}, "${message}"\\)`),
+      );
+    }
+  });
+
+  const schemaCheck = setupTestDatabase();
+
+  it("runs its re-publish check on the migrated schema: 0 only once no row of the window is PUBLISHED", async () => {
+    const db = new pg.Client({ connectionString: schemaCheck.url });
+    await db.connect();
+    try {
+      const from = new Date(Date.now() - 3_600_000);
+      await db.query(
+        `INSERT INTO identity.outbox_events (id, "aggregateType", "aggregateId", "eventType", payload, status, "publishedAt")
+         VALUES ('51000000-0000-4000-8000-000000000001', 'password_reset_request', 'r', 'user.password_reset_requested', '{}', 'PUBLISHED', $1::timestamptz AT TIME ZONE 'UTC')`,
+        [new Date(from.getTime() + 60_000).toISOString()],
+      );
+      const check = REPUBLISH_CHECK.replace("<the same --from>", from.toISOString());
+      expect((await db.query(check)).rows).toEqual([{ unmoved_rows: "1" }]);
+      await db.query(`UPDATE identity.outbox_events SET status = 'PENDING', "publishedAt" = NULL`);
+      expect((await db.query(check)).rows).toEqual([{ unmoved_rows: "0" }]);
+    } finally {
+      await db.end();
+    }
   });
 
   const restored = setupTestDatabase();

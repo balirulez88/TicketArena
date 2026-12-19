@@ -25,6 +25,7 @@
     "@ticketarena/test-infra": "workspace:*",
     "@types/node": "26.6.5",
     "@types/pg": "8.23.1",
+    "pg-connection-string": "2.14.1",
     "prisma": "7.10.1",
     "tsx": "^4.23.15",
     "typescript": "6.0.3",

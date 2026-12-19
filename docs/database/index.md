@@ -555,17 +555,28 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   session ended, after the restore point would work again. A Neon restore in place changes the
   database under the running apps at once, so follow
   [consumer recovery](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres)
-  and, **before** the restore or the branch switch, freeze deploys (`gh workflow disable Deploy`,
+  from a recovery checkout of ticket 88's commit or later. Before stopping anything, check that it
+  has the runbooks and the reset consumers and that the restore point's schema has the
+  `20261218200000_identity_reset_request_snapshot` migration (`_prisma_migrations`), that the
+  `TICKETARENA` stream exists, and that the web app's logs (all of the project's deployments)
+  reach back to the restore point and hold no web-logger (`"name":"web"`) line with exactly
+  `"msg":"password write committing"`, `"msg":"password reset"` or `"msg":"password changed"`
+  since it; if not, stop with production untouched
+  ([ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md); with
+  Vercel's short runtime-log retention, an older restore point always stops here). Then, **before** the restore or the branch switch, freeze deploys (`gh workflow disable Deploy`,
   so no push migrates the restored database or starts the worker) and take both apps off the
   database: the worker with `fly scale count 0 --app ticketarena-worker`, the web app by removing
   its `DATABASE_URL` from Vercel's Production environment
   (`vercel env rm DATABASE_URL production --yes`, the token from the exported `VERCEL_TOKEN`) and
-  deploying the current production deployment's commit again with the deploy workflow's install
-  steps and commands (Vercel has no scale-to-zero and the repository no maintenance mode; the
+  deploying the current production deployment's commit again, from a separate worktree, with the
+  deploy workflow's install steps and commands (Vercel has no scale-to-zero and the repository no maintenance mode; the
   runbook states the limits of this, which is not verified on a deployment yet, including
   earlier deployments and Skew Protection, and gives a safe variant that restores into a branch
   and rotates the role's password there, since Neon keeps it in the Postgres catalog). On a
-  branch, no app points at it until the steps below have run on it. Then
+  branch, no app points at it until the steps below have run on it. Immediately before the
+  restore or the switch, wait 5 minutes for Vercel's log view to catch up, check the log tail
+  since the pre-check and the stream again, and stop (bringing the apps back) when either fails;
+  every exit path ends by removing the old web app's worktree and its pulled `.vercel/` env file. Then
   invalidate every still usable reset link (not used, not invalidated, not expired on Postgres's
   clock) and revoke every live session (not revoked, not expired) with
   [`packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`](../../packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql)
@@ -583,14 +594,17 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   The web refuses an invalidated link (`TOKEN_INVALID`, "Request a new link"), so a replayed mail
   of a restored link is dead and the user requests a new one; a revoked session is a guest, so
   every user signs in again. A password changed or reset after the restore point is back to the
-  previous one, and the restored database cannot name those users: before the apps start, compare
-  `identity.users."passwordHash"` by id with the pre-restore branch, if one exists, and write each
-  newer hash back (the runbook gives the commands; without such a branch this finds nothing). Then check that the stream still covers the earliest `PUBLISHED` undecided intake row and the earliest
-  `PUBLISHED` reset mail event with no `SENT` notification record, both inside the 14-day window
-  (else `outbox:republish --service identity` from the earlier one, minus 10 minutes, in UTC; a
-  `FAILED` row goes back through `outbox:requeue`; the `first_ts` comparison cannot prove the
-  stream's end is intact, so until ticket 94 lands, re-publish the whole window you cannot verify,
-  within the 14 days), then
+  previous one, the restored database cannot name those users, and the runbook has no safe way to
+  bring the newer one back, which is why the log checks run before the restore. Then always
+  re-publish the window: `outbox:republish --service identity` (its `--from` clamped to no
+  earlier than 14 days minus 5 minutes ago) from 10 minutes
+  before the earliest `PUBLISHED` undecided intake row or `PUBLISHED` reset mail event with no
+  `SENT` notification record inside the 14-day window, in UTC, and go on only when no reset row of
+  the window is still `PUBLISHED` (nothing proves the stream complete, so `first_ts` is a hint
+  only; a `FAILED` row goes back through `outbox:requeue`; a `--from` refused as past the 14-day
+  boundary is the only stop after the restore: back out to the pre-restore state, after an
+  in-place restore Neon's automatic backup branch, with the two restore runbooks and their checks
+  run on it first, point the apps back and unfreeze deploys, ticket 94), then
   `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`
   and the same for `notification-password-reset` (a link issued before the restore point and mailed
   after it), then start the worker first (`fly scale count 1 --app ticketarena-worker`), so the
@@ -602,15 +616,16 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   skipped (receipt, decision or `issued` token); one with its intake row and no decision is decided
   normally, expiry first; one without its intake row is `expired` (ADR 0033).
 
-  **Known limits (ticket 94).** [Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns: proving stream coverage by event
-  id (the `first_ts` comparison cannot prove the stream's end is intact, so until ticket 94
-  lands, re-publish the whole window you cannot verify, within the 14 days); the bootstrap order
-  for a missing `TICKETARENA` stream; `outbox:republish` applying the 14-day boundary itself in
-  the same run; a recovery for every durable that writes to the restored database (until then, a
-  restore that lost payment, refund or booking-saga receipts also needs the runbook's plain
-  per-consumer replay of those durables); an `expired` decision for undecided intake rows older
-  than the window; skipping reset mails older than their 30-minute TTL during a replay; and
-  automating the write-back of the password hashes changed after the restore point.
+  **Known limits (ticket 94).** [Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns, and the runbook stops where one of
+  them matters: a restore point older than ticket 88's schema or than the retained web logs;
+  proving stream coverage by event
+  id (until then the window is always re-published); the bootstrap order for a missing
+  `TICKETARENA` stream; `outbox:republish` applying the 14-day boundary itself in the same run; a
+  recovery for every durable that writes to the restored database (until then, a restore that
+  lost payment, refund or booking-saga receipts also needs the runbook's plain per-consumer replay
+  of those durables); an `expired` decision for undecided intake rows older than the window;
+  skipping reset mails older than their 30-minute TTL during a replay; and bringing back the
+  password hashes changed after the restore point.
 - **Logical restore into a new cluster** (`pg_dump`/`pg_restore`, a provider move): the intake rows
   are copied but the transaction ids are not meaningful there. In this order (no intake, no
   account writes, no redemption, no session while the runbooks run):

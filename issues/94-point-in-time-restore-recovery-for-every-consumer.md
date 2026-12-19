@@ -25,12 +25,39 @@ stream still holds every needed event. This ticket turns the procedure into tool
 - A restore brings back the password hash a reset or change replaced after the restore point, so
   those users have their previous password again. The restored database records no time of a
   password write and no trace of a change after the restore point, so it cannot name them. Ticket
-  88's runbook has a manual step for this (compare `identity.users."passwordHash"` by id with the
-  pre-restore branch and write each newer hash back); automate this, finding the users from the
-  discarded history where it is still available and writing back their hash or forcing each of
-  them to reset.
+  88's runbook checks the web app's logs for a password write since the restore point (the exact
+  `password write committing`, `password reset` and `password changed` lines) before stopping
+  anything, and again just before the restore, and stops when one may have happened. A missing
+  line cannot rule out a write in every failure mode (a log line Vercel dropped or never
+  received, or one its log view did not show yet because of its ingestion delay, which the
+  runbook's 5-minute wait before the re-check narrows but cannot close), so that check leaves a residual risk this recovery must close.
+  Build the recovery: find the users from the discarded history where it is still available (the
+  pre-restore branch: the one production ran on before a branch switch, or Neon's `_old_` backup
+  branch after an in-place restore), and write back their newer hash or force each of them to
+  reset. A transfer of hashes from the pre-restore branch must:
+  - use separate credentials for the source and the target, so a mix-up cannot write to the source
+    or read the target as the source;
+  - freeze the source branch against writes before the export (a write after it would be lost);
+  - import only after a verified export (the export exited 0 and holds every user row of the
+    source), never from a partial or stale file;
+  - write the export to a fresh temporary file only the operator can read, and delete it on every
+    exit path.
+- A restore whose restore point predates ticket 88's schema (no
+  `20261218200000_identity_reset_request_snapshot` migration): ticket 88's runbook checks this
+  (and that its recovery checkout has the runbooks and reset consumers) before stopping anything,
+  and stops; define the recovery across that boundary.
 
-Context: PR #48 review threads on ADR 0033 and consumer-recovery.md (ticket 88, rounds 9-11).
+**Why it is urgent:** Vercel keeps the web app's runtime logs only for a short time. Ticket 88's
+runbook needs them to reach back to the restore point, so for any restore point older than the
+retained logs it stops before anything is stopped: production stays as it is, and there is no way
+to restore it until this ticket lands. Prioritise it accordingly.
+
+Context: PR #48 review threads on ADR 0033 and consumer-recovery.md (ticket 88, rounds 9-12). Where
+ticket 88's runbook cannot go on safely (a restore point before its schema, a missing stream, a
+window past the 14-day boundary, a password that may have changed after the restore point, web logs
+that do not reach back to the restore point) it stops and points here: before anything is stopped
+or restored wherever those facts are known in advance, and after the restore only on a refused
+republish window, where it backs out to the pre-restore state.
 
 **Blocked by:** 88
 
@@ -43,7 +70,9 @@ Context: PR #48 review threads on ADR 0033 and consumer-recovery.md (ticket 88, 
 - [ ] An undecided password-reset intake row older than the republish window is decided `expired` by the documented tool, with no link
 - [ ] A replayed `user.password_reset_requested` event older than 30 minutes sends no mail
 - [ ] After a simulated restore that loses a password change, the documented tool names that user from the discarded history, and the user must reset before signing in with the restored password
+- [ ] A restore to a point that predates the `20261218200000_identity_reset_request_snapshot` migration follows the documented recovery and ends with every reset request decided once, no link issued for an account the request could not see, and every reset link and session from before the restore unusable
+- [ ] A hash transfer from the pre-restore branch uses separate source and target credentials, refuses to export from a source not frozen against writes, imports nothing when the export failed or is incomplete, and leaves no export file behind on success or failure
 
 **Documentation deliverable (reviewed, not test-verified):** `docs/messaging/consumer-recovery.md`
 has one point-in-time-restore section covering every consumer, ADR 0033's restore notes point to
-it, and the manual coverage comparison added in ticket 88 is replaced by the check.
+it, and ticket 88's always-republish rule is replaced with the event-id coverage check.

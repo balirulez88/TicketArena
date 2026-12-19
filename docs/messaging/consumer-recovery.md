@@ -97,15 +97,84 @@ the worker runs on it (the names are in `apps/worker/src/consumers.ts`: `payment
 `payment-refund`, `booking-saga`, `booking-saga-failed`, `booking-saga-refunded`, the
 `notification*` consumers and `identity-password-reset-request`). Scoping that full multi-consumer
 procedure (which consumers, in which order, and what a replayed effect means outside the database)
-is a separate follow-up. The case documented here in detail is the password reset chain
+is [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) (see "Known limits (ticket 94)" below). The case documented here in detail is the password reset chain
 ([ADR 0033](../adr/0033-identity-reset-intake-runs-in-the-worker.md)): Identity's reset consumer,
 where the restore leaves a request recorded before the restore point and decided after it
 undecided, and the reset mail consumer behind it, where the restore leaves a link issued before the
-restore point and mailed after it unmailed. Before the worker runs on the restored database, from
-the repository root with the variables of section 2 (Recreate the consumer):
+restore point and mailed after it unmailed. The restore also brings back each reset link's
+`usedAt` and `invalidatedAt` and each user session's `revokedAt` as of the restore point, so a
+link redeemed or revoked after it, or a session ended after it (a sign-out, a sign-out everywhere,
+the revocations of a password reset or change), would work again while not yet expired. A Neon
+restore in place changes the database under the running apps at once, so deploys are frozen and
+both apps come off the database **before** the restore, and neither runs on the restored database
+until step 7. Where earlier deployments or Vercel's Skew Protection cannot be ruled out, use the
+[safe variant](#safe-variant-a-branch-with-a-new-password) instead of an in-place restore. From
+the repository root with the variables of section 2 (Recreate the consumer), set as described in
+[Secrets on the command line](#secrets-on-the-command-line):
 
-1. **Stop the worker:** `fly scale count 0 --app ticketarena-worker`.
-2. **Check that the stream still covers every undecided request and every unmailed link.** The
+1. **Before the restore or the branch switch, freeze deploys and take both apps off the
+   database.**
+   - Deploys: `gh workflow disable Deploy` (the `name:` of `.github/workflows/deploy.yml`). While
+     it is enabled, a push to `main` would run `prisma migrate deploy` on the restored database
+     before the runbooks below, and `flyctl deploy` could start the worker. Then wait until no
+     Deploy run is in progress (`gh run list --workflow Deploy --limit 5`).
+   - The worker: `fly scale count 0 --app ticketarena-worker`.
+   - The web app (it redeems reset links and accepts sessions): Vercel has no scale-to-zero and
+     the repository no maintenance mode, so remove its database setting and deploy it again
+     ([why, and the limits](#taking-the-web-app-off-the-database)). Deploy the commit the
+     **current production deployment** was built from, not the tip of `main`, which may hold a
+     commit that never deployed (its CI failed, or its migrations are not applied). Find it in
+     Vercel → Project → Deployments: open the deployment marked Production (Current) and copy
+     its commit; if it shows none, take the commit of the Deploy run (GitHub → Actions → Deploy)
+     whose job "Deploy the web app to Vercel" made it. Check that commit out
+     (`git checkout <commit>`) and, at the repository root, with `VERCEL_TOKEN`, `VERCEL_ORG_ID`
+     and `VERCEL_PROJECT_ID` exported (the values of the GitHub secrets of the same names), run
+     the deploy workflow's own install steps and commands (`.github/workflows/deploy.yml`, job
+     `web`):
+
+     ```bash
+     pnpm install --frozen-lockfile
+     npm install --global vercel@66.6.0
+     vercel env rm DATABASE_URL production --yes
+     vercel pull --yes --environment=production
+     vercel build --prod
+     vercel deploy --prebuilt --prod
+     ```
+
+     The workflow passes the token as `--token="$VERCEL_TOKEN"`; the pinned CLI reads the
+     exported `VERCEL_TOKEN` itself, so here it stays out of the shell history and `ps`. Wait
+     until the deploy has finished: a request that reads the database (signing in, for example)
+     must now fail, with an error naming `DATABASE_URL` in Vercel → Project → Logs.
+
+   Only then restore in place, or create the branch. On a branch, run steps 2 to 6 with
+   `DATABASE_URL` set to the **branch's** direct URL, and point no app at the branch before step 7.
+2. **Invalidate every reset link and revoke every session still usable on the restored
+   database**, before anything can redeem, mail or present one:
+   `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`,
+   then
+   `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql`.
+   Each runs in its own transaction (`BEGIN`/`COMMIT` in the file). The first sets `invalidatedAt`
+   on every token that is not used, not invalidated and not expired on Postgres's clock; the
+   second sets `revokedAt` on every session that is not revoked and not expired, so it ends
+   every live session, like `revokeUserSessions` (the database cannot tell a link or a session
+   ended after the restore point from one nobody touched). A used, invalidated, revoked or expired row is left as
+   it is, so a second run changes nothing. Go on only when both psql runs exited 0 (with
+   `ON_ERROR_STOP` a failed statement exits non-zero and commits nothing) and both checks return 0:
+
+   ```sql
+   SELECT count(*) AS usable_reset_tokens FROM "identity"."password_reset_tokens" WHERE "usedAt" IS NULL AND "invalidatedAt" IS NULL AND "expiresAt" > now();
+   SELECT count(*) AS live_user_sessions FROM "identity"."user_sessions" WHERE "revokedAt" IS NULL AND "expiresAt" > now();
+   ```
+
+   An invalidated link is refused at redemption like a used one: the web answers `TOKEN_INVALID`,
+   shows "This link is invalid or has expired." and offers "Request a new link"
+   (`/forgot-password`). A user with a pending reset requests a new link. A revoked session is a
+   guest (`a revoked ta_auth is a guest`, `apps/web/src/server/routers/account.test.ts`): every
+   user signs in again. **The old password comes back too**: a user who changed or reset the
+   password after the restore point has the previous password again, and the restored database
+   has no trace of the change. Undo it from the pre-restore state, where one exists, before step
+   7 ([the revived password hashes](#between-steps-6-and-7-the-revived-password-hashes)).
+3. **Check that the stream still covers every undecided request and every unmailed link.** The
    replays below read only what the stream retains. After a restore to a point older than the
    stream's first message, or after the stream was recreated, an event the relay published (its
    identity outbox row is `PUBLISHED`) may no longer be in the stream, and no replay would deliver
@@ -123,18 +192,21 @@ the repository root with the variables of section 2 (Recreate the consumer):
    `timestamptz`, so the result is an instant, not a wall time. Run `SET TIME ZONE 'UTC';` first
    and psql prints it in UTC (`2026-12-19 10:00:00+00`); `--from` takes an ISO time with an offset,
    so write it with `T` and `Z` (`2026-12-19T09:50:00Z` with the margin below). The 14-day bound is the republish tool's own replay window; an older row is
-   covered by "Beyond the 14 days" in step 3. Take the earlier of the two values, and the stream's
+   covered by "Beyond the 14 days" in step 4. Take the earlier of the two values, and the stream's
    first retained message: `nats stream info TICKETARENA --json`, fields `state.first_seq` and
    `state.first_ts`. The stream covers both when both values are null, or when `first_ts` is
    earlier than the earlier value by at least 10 minutes (the relay sets `publishedAt` on the
-   worker's clock, after the broker stored the message). A `PENDING` row needs no check: the relay
+   worker's clock, after the broker stored the message). This comparison cannot prove that the
+   stream's end is intact: a restored older JetStream volume keeps its start but loses its newest
+   messages. Until ticket 94 lands, re-publish in step 4 the whole window you cannot verify (within the
+   14 days). A `PENDING` row needs no check: the relay
    publishes it when the worker starts. A `FAILED` row of either event type
    (`SELECT "id", "eventType" FROM "identity"."outbox_events" WHERE "status" = 'FAILED' AND "eventType" IN ('user.password_reset_request_received', 'user.password_reset_requested');`)
-   is never re-published by step 3: send each one back through the
+   is never re-published by step 4: send each one back through the
    [FAILED-outbox runbook](failed-outbox-event.md#4-requeue), once its cause is fixed:
    `pnpm --filter @ticketarena/worker outbox:requeue --service identity --id <outbox id> --operator <your name> --reason "<what you fixed>"`.
-   Otherwise there is a gap: go to step 3, else skip it.
-3. **Close a gap from the outbox** ([section 3](#3-beyond-the-stream-re-publish-from-the-outbox)):
+   Otherwise there is a gap: go to step 4, else skip it.
+4. **Close a gap from the outbox** ([section 3](#3-beyond-the-stream-re-publish-from-the-outbox)):
    `pnpm --filter @ticketarena/worker outbox:republish --service identity --from <the earlier value minus 10 minutes> --to <now> --operator <your name> --reason "point-in-time restore: stream gap"`.
    Both event types are rows of the identity outbox (Identity's background step writes the mail
    event in the decision's transaction), so `--service identity` re-publishes both. A wider window
@@ -154,41 +226,199 @@ the repository root with the variables of section 2 (Recreate the consumer):
    has `outbox_event_history`, kept for its audit); a later delivery of it (a DLQ copy is kept 30
    days) is decided `expired`. A request whose intake row was already pruned leaves nothing to
    decide. No tool records an `expired` decision for such a row after a point-in-time restore (the
-   logical-restore runbook also freezes the account xids, which is wrong here; do not use it); a
-   tool for a clean undecided count is a follow-up.
-4. **Replay the reset consumer:**
+   logical-restore runbook also freezes the account xids, which is wrong here; do not use it);
+   recording one is [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md).
+5. **Replay the reset consumer:**
    `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`.
    Rule 2 scans the whole retained stream and starts at the first request with no row in the
    restored `processed_messages`, which is at or before every request the restore lost. The script
    takes no start time; the scan reaches further back than the 30 minutes (plus a margin) before
    the restore point that would be enough, since an older request is decided `expired` anyway.
-5. **Replay the reset mail consumer:**
+6. **Replay the reset mail consumer:**
    `pnpm --filter @ticketarena/worker consumer:recover --consumer notification-password-reset --ignore-ack-floor`.
    A request decided `issued` before the restore point and mailed after it has its decision, its
    token and its `user.password_reset_requested` outbox row back, but no notification record and
-   no Notification receipt; step 4 skips the request by its decision and writes no new mail event,
+   no Notification receipt; step 5 skips the request by its decision and writes no new mail event,
    and the broker keeps Notification's ack. The scan starts at the first mail event with no row in
    the restored `notification` `processed_messages`. Notification is idempotent on that receipt and
    on its record per event and channel (`event:<event id>`, a `SENT` record is never sent again),
    so a mail the restored database had recorded is not sent again, and one it had not is sent
-   once. A mail sent after the restore point is sent a second time, with the same link: its token
-   is the restored one. The stream also holds mail events whose issuing decision the restore lost
-   (decided after the restore point); they are delivered too, and their link is refused at
-   redemption (its token is gone, `TOKEN_INVALID`), while step 4 decides their request again and
-   mails a new link if it is still inside its 30 minutes. No password can be changed with the dead
-   link. Steps 4 and 5 may run in either order. **Expect repeat mails:** Notification does not
-   check a link's expiry, so this replay (and a step 3 re-publish) mails again every reset link of
+   once. **A replayed mail carries a dead link.** A mail of a link issued before the restore point
+   carries its restored token, which step 2 invalidated: the web refuses it (`TOKEN_INVALID`,
+   "This link is invalid or has expired.", with "Request a new link"), and the user requests a new
+   one. The stream also holds mail events whose issuing decision the restore lost (decided after
+   the restore point); they are delivered too, and their link is refused the same way (its token
+   is gone), while step 5 decides their request again and mails a new link, issued after step 2
+   and so usable, if it is still inside its 30 minutes. No password can be changed with a dead
+   link. Steps 5 and 6 may run in either order. **Expect repeat mails:** Notification does not
+   check a link's expiry, so this replay (and a step 4 re-publish) mails again every reset link of
    the retained window it has no receipt for, including links that expired long ago and dead links
    of decisions the restore lost. None of them can change a password, but users may be confused or
    alarmed; decide whether to tell the affected users (the addresses are the `recipient` of the
-   `password-reset` records sent after the worker starts). Follow-up: skip a reset mail older than
-   its token TTL (30 minutes) during a replay.
-6. **Start the worker:** `fly scale count 1 --app ticketarena-worker`.
+   `password-reset` records sent after the worker starts). Skipping a reset mail older than its
+   token TTL (30 minutes) during a replay is [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md).
+
+#### Between steps 6 and 7: the revived password hashes
+
+The restore brought back, for every user
+who changed or reset the password after the restore point, the previous `passwordHash`. Where the
+pre-restore state still exists, write the newer hash back before any app starts. After a branch
+switch it is the branch production ran on before the switch. After an in-place restore it is
+the backup branch Neon keeps of the branch's state before the restore, if a pre-restore branch
+exists (look in the Neon console's branch list; Neon names it after the restored branch with
+`_old_` and a timestamp). Point `PRE_RESTORE_URL` at its direct URL (password-free, as below), then
+export every user's id and hash from it and write each differing hash back on the restored
+database, in one transaction:
+
+```bash
+psql "$PRE_RESTORE_URL" -X -v ON_ERROR_STOP=1 -c '\copy (SELECT "id", "passwordHash" FROM "identity"."users") TO pre-restore-hashes.csv WITH (FORMAT csv)'
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 <<'SQL'
+CREATE TEMP TABLE pre_restore_hashes ("id" uuid PRIMARY KEY, "passwordHash" text NOT NULL);
+\copy pre_restore_hashes FROM 'pre-restore-hashes.csv' WITH (FORMAT csv)
+BEGIN;
+UPDATE "identity"."users" u SET "passwordHash" = p."passwordHash", "passwordChangedXid" = pg_current_xact_id() FROM pre_restore_hashes p WHERE p."id" = u."id" AND u."passwordHash" <> p."passwordHash";
+COMMIT;
+SELECT count(*) AS differing_hashes FROM pre_restore_hashes p JOIN "identity"."users" u ON u."id" = p."id" WHERE u."passwordHash" <> p."passwordHash";
+SQL
+rm pre-restore-hashes.csv
+```
+
+Go on only when psql exited 0 and `differing_hashes` is 0. The update records its transaction as
+each user's last password write (`passwordChangedXid`), as a reset or a change does, so a reset
+request recorded before it issues no link. The file holds every password hash: keep it on the
+operator's machine only and delete it as shown. A user who registered after the restore point is
+not in the restored database and has no hash to write back. Writing the hash back is the cheap
+route; the alternative, forcing each of those users to reset, has no tool yet. Without a
+pre-restore branch (it was deleted, or the restore went through another tool) this step finds
+nothing, and every user who changed the password after the restore point keeps the previous one:
+tell users to reset if they changed their password recently. Automating this step is
+[ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md).
+
+7. **Start the worker first, then the web app, then unfreeze deploys.** After a branch switch,
+   first point both at the branch: `fly secrets import --app ticketarena-worker --stage` reads
+   `DATABASE_URL=<the branch's direct URL>` from standard input (type it, then Enter and
+   Ctrl-D), then `fly secrets deploy --app ticketarena-worker`; and `gh secret set
+   DATABASE_URL_UNPOOLED` prompts for the same URL, so the next deploy migrates the branch. Then:
+   - the worker: `fly scale count 1 --app ticketarena-worker`. Wait for `worker listening` in
+     `fly logs --app ticketarena-worker`, and for the replayed consumers to catch up
+     ([Confirm](#confirm));
+   - the web app, from the same checkout and variables as step 1:
+
+     ```bash
+     vercel env add DATABASE_URL production
+     vercel pull --yes --environment=production
+     vercel build --prod
+     vercel deploy --prebuilt --prod
+     ```
+
+     `vercel env add` asks for the value: the **pooled** URL (the branch's after a switch). Check
+     that signing in works again;
+   - deploys: `gh workflow enable Deploy`. A push to `main` while it was disabled started no
+     deploy; if `main` moved meanwhile, run it by hand (`gh workflow run Deploy --ref main`).
+
+   The worker goes first because the web app is the only way users change the database: with it
+   still off, the relay publishes step 4's rows and the replays settle every lost request and mail
+   on a database nobody else writes, and you confirm the recovery before users sign in, request
+   links and book again. The web app needs nothing from the worker to start, and requests it
+   records meanwhile wait in the outbox, so starting it last costs only the minutes of the
+   replays.
 
 Each replayed request meets the restored database: one already decided is skipped by its
 `processed_messages` row, or by its decision or its token (`issued`) where the row is gone; one
 whose intake row is there and that has no decision is decided normally, expiry first; one whose
 intake row is missing (recorded in the discarded history) is decided `expired`.
+
+**The other consumers.** The steps above recover the password reset chain only. Until ticket 94
+lands, a restore that lost the receipts of other consumers needs
+[section 2](#2-recreate-the-consumer)'s replay for each of their durables too, run with the
+worker stopped, next to steps 5 and 6: a lost payment or refund receipt needs `payment` and
+`payment-refund`, a lost booking-saga receipt needs `booking-saga`, `booking-saga-failed` and
+`booking-saga-refunded`, and the mails they cause need `notification`, `notification-cancelled`,
+`notification-expired`, `notification-refund-requested`, `notification-refunded` and
+`notification-verification` (the names in `apps/worker/src/consumers.ts`), each as
+`consumer:recover --consumer <name> --ignore-ack-floor`. Each deduplicates on its own restored
+`processed_messages`; what a replayed effect means outside the database (a payment provider
+call, a mail sent twice) is not analysed here and is ticket 94's.
+
+#### Taking the web app off the database
+
+The repository has no maintenance mode or kill switch for the web app, and Vercel has no
+scale-to-zero: a deployment's functions run whenever a request arrives. What keeps them off
+Postgres is their setting: without `DATABASE_URL`, every request that needs the database fails
+at `parseServerEnv`'s database slice with an error naming `DATABASE_URL`, and opens no
+connection; pages that need no database still answer. A Vercel environment variable reaches only
+deployments made after the change, so step 1 deploys again with the deploy workflow's own
+commands (the project's git deployments are off). Limits, stated plainly:
+
+- **Not verified on a deployment yet**, like the other first-deploy checks in
+  [Deployment and operations](../operations/deployment.md).
+- Until the new deployment is live (the minutes of its build) the previous one still serves:
+  restore only after it is.
+- Earlier deployments keep the variables they were deployed with and stay reachable at their own
+  deployment URLs unless the project's Deployment Protection covers them; check that in Vercel →
+  Settings → Deployment Protection.
+- **Skew Protection.** If it is on, requests from browsers that loaded the previous deployment
+  can still be routed to that deployment, which still has `DATABASE_URL`. Check that it is off
+  (Vercel → Project Settings → Advanced).
+- Where earlier deployments or Skew Protection cannot be ruled out, removing the setting is not
+  enough: cut the credential itself with the
+  [safe variant](#safe-variant-a-branch-with-a-new-password).
+
+#### Safe variant: a branch with a new password
+
+On Neon a role's password lives in the Postgres catalog, so an in-place restore can bring back the
+password the role had at the restore point, and a deployment that still holds an old
+`DATABASE_URL` would work again. When earlier deployments (Deployment Protection) or Skew
+Protection cannot be ruled out:
+
+1. Do step 1 as written, but restore **into a new branch** from the restore point instead of in
+   place.
+2. Reset the role's password on that branch (Neon console: the branch → Roles → Reset password),
+   and build the branch's direct and pooled URLs with the new password.
+3. Check that the old password is refused: with `PGPASSWORD` set to the old password,
+   `psql "<the branch's direct URL, password-free>" -X -c 'SELECT 1'` must fail with a password
+   authentication error.
+4. Run steps 2 to 6 there, then the
+   [revived password hashes](#between-steps-6-and-7-the-revived-password-hashes) step with the
+   branch production ran on as the pre-restore state.
+5. Only then switch the apps to the branch, in step 7. The old deployments' URL still reaches the
+   previous branch: once its hashes are exported, reset its password too, so nothing keeps
+   serving from it.
+
+#### Secrets on the command line
+
+A value typed as an argument lands in the shell history, and an argument is visible to every
+local user in `ps` while the command runs. Keep secrets out of both:
+
+- Read a secret without echo and export it: `read -rs VERCEL_TOKEN && export VERCEL_TOKEN`
+  (the same for `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, `PGPASSWORD` and `NATS_TOKEN`). The pinned
+  Vercel CLI (`vercel@66.6.0`) reads `VERCEL_TOKEN` from the environment, so the commands above
+  pass no `--token`.
+- Give psql and the worker scripts a password-free URL in `DATABASE_URL`
+  (`postgresql://<role>@<host>/<database>?sslmode=require`) and the password in `PGPASSWORD`:
+  psql (libpq) and the scripts' `pg` driver both read it.
+- `fly secrets import --stage` and `gh secret set <name>` read the value from standard input, and
+  `vercel env add` prompts for it, so no URL goes on the command line.
+
+#### Known limits (ticket 94)
+
+[Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns these:
+
+- the stream-coverage check in step 3 compares timestamps (`first_ts`); it cannot prove, by event
+  id, that the stream still holds every `PUBLISHED` event of the window;
+- a missing `TICKETARENA` stream (total broker loss) has no bootstrap order here (create the
+  stream and the durables, check them, then run the replays);
+- `outbox:republish` refuses a `--from` past the 14-day boundary instead of applying the boundary
+  itself in the same run and reporting the rows it left out;
+- only the two reset consumers are replayed in detail here; the other durables get the plain
+  per-consumer replay above, with their effects outside the database not analysed;
+- an undecided intake row older than the 14-day window gets no recorded `expired` decision;
+- a replay mails again a reset link older than its 30-minute token TTL;
+- a password changed or reset after the restore point comes back as the previous one. The
+  restored database records no time of a password write (`passwordChangedXid` is a transaction
+  id, and a change after the restore point left no trace in it), so it cannot even list those
+  users; the [manual step](#between-steps-6-and-7-the-revived-password-hashes) compares the hashes
+  with the pre-restore branch, and finds nothing without one. Automating this is ticket 94's.
 
 ## 3. Beyond the stream: re-publish from the outbox
 

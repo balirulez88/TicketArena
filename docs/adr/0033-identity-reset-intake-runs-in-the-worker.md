@@ -114,12 +114,26 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     request whose intake committed before the restore point and whose decision committed after it
     has its intake row back and its decision, token, mail and `processed_messages` receipt gone,
     while JetStream, stored apart, keeps its ack. A normal worker start never delivers it again, so
-    it stays undecided. After a point-in-time restore or a switch to a branch, therefore, replay
-    the reset consumer from the restored database's processed state, before the worker runs on it,
-    with the [consumer-recovery runbook](../messaging/consumer-recovery.md):
-    `fly scale count 0 --app ticketarena-worker`, then
-    `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`,
-    then `fly scale count 1`. `--ignore-ack-floor` drops the broker's ack point; the script scans
+    it stays undecided. Likewise a request issued before the restore point and mailed after it has
+    its decision and token back but no mail record and no Notification receipt, and nothing would
+    mail it again. After a point-in-time restore or a switch to a branch, therefore, before the
+    worker runs on the restored database, follow the
+    [consumer-recovery runbook](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres):
+    `fly scale count 0 --app ticketarena-worker`; check that the stream's first retained message
+    (`nats stream info TICKETARENA --json`, `state.first_ts`) is older, by at least 10 minutes, than
+    the earliest `PUBLISHED` row published in the last 14 days that is an undecided intake row or a
+    reset mail event with no `SENT` notification record, and when it is not, re-publish the
+    identity outbox from that time (UTC) with `outbox:republish --service identity` (an older row
+    belongs to a request that expired long ago and needs no link; a `FAILED` row goes back through
+    `outbox:requeue`); then
+    `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`
+    and
+    `pnpm --filter @ticketarena/worker consumer:recover --consumer notification-password-reset --ignore-ack-floor`
+    (Notification's receipt and its per-event mail record keep a mail already recorded from being
+    sent again); then `fly scale count 1 --app ticketarena-worker`. A mail event whose issuing
+    decision the restore lost is delivered too, but its link is refused at redemption, as its token
+    is gone; Notification does not check expiry, so expect repeat mails of expired and dead links.
+    `--ignore-ack-floor` drops the broker's ack point; the script scans
     the retained stream from its first message (ADR 0011's checkpoint scan, the whole 7-day
     retention, not a time) and starts at the first request with no receipt in the restored
     database. That start is at or before every request the restore lost, so no lost one is skipped;

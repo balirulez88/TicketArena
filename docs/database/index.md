@@ -550,12 +550,17 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   `expired`, recorded and link-less, on its own. A request recorded before the restore point but
   decided after it is different: its intake row is back, its decision, token, mail and
   `processed_messages` receipt are gone, and the broker, stored apart, has already acked it, so a
-  normal worker start never delivers it again. With the worker stopped, replay the reset consumer
-  from the restored database's processed state
-  ([consumer recovery](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres)):
-  `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`,
-  then start the worker. The script ignores the broker's ack point, scans the whole retained stream
-  and starts at the first request without a receipt here. A replayed request already decided is
+  normal worker start never delivers it again. With the worker stopped, follow
+  [consumer recovery](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres):
+  check that the stream still covers the earliest `PUBLISHED` undecided intake row and the earliest
+  `PUBLISHED` reset mail event with no `SENT` notification record, both inside the 14-day window
+  (else `outbox:republish --service identity` from the earlier one, minus 10 minutes, in UTC; a
+  `FAILED` row goes back through `outbox:requeue`), then
+  `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`
+  and the same for `notification-password-reset` (a link issued before the restore point and mailed
+  after it), then start the worker (`fly scale count 1 --app ticketarena-worker`). The script
+  ignores the broker's ack point, scans the whole retained stream and starts at the first request
+  without a receipt here. A replayed request already decided is
   skipped (receipt, decision or `issued` token); one with its intake row and no decision is decided
   normally, expiry first; one without its intake row is `expired` (ADR 0033).
 - **Logical restore into a new cluster** (`pg_dump`/`pg_restore`, a provider move): the intake rows

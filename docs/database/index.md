@@ -547,18 +547,40 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
 
 - **Point-in-time restore** (and a Neon branch): requests from the discarded history, recorded after
   the restore point, have no intake row in the restored database, so the worker decides them
-  `expired`, recorded and link-less, on its own. Nothing needs doing.
+  `expired`, recorded and link-less, on its own. A request recorded before the restore point but
+  decided after it is different: its intake row is back, its decision, token, mail and
+  `processed_messages` receipt are gone, and the broker, stored apart, has already acked it, so a
+  normal worker start never delivers it again. With the worker stopped, replay the reset consumer
+  from the restored database's processed state
+  ([consumer recovery](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres)):
+  `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`,
+  then start the worker. The script ignores the broker's ack point, scans the whole retained stream
+  and starts at the first request without a receipt here. A replayed request already decided is
+  skipped (receipt, decision or `issued` token); one with its intake row and no decision is decided
+  normally, expiry first; one without its intake row is `expired` (ADR 0033).
 - **Logical restore into a new cluster** (`pg_dump`/`pg_restore`, a provider move): the intake rows
   are copied but the transaction ids are not meaningful there. Keep both the web app and the worker
   stopped (no intake, no account writes) until the runbook's transaction has committed, then run
   [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
-  (`psql -f`). In one transaction it takes
+  exactly as
+  `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql`
+  (no `-1`: the file has its own `BEGIN`/`COMMIT`; without `ON_ERROR_STOP` psql reads on after a
+  failed statement, the `COMMIT` only rolls back, and psql still exits 0). Restart the web app and
+  the worker only when psql exited 0 and this query returns 0 for both counts; that result proves
+  the database is in the state the runbook commits, which is safe to restart on:
+
+  ```sql
+  SELECT (SELECT count(*) FROM "identity"."users" WHERE "createdXid" <> '2'::xid8 OR "passwordChangedXid" <> '2'::xid8) AS unfrozen_accounts, (SELECT count(*) FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_request_received' AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_request_decisions" d WHERE d."requestId" = e."id") AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_tokens" t WHERE t."id" = e."id")) AS undecided_requests;
+  ```
+
+  In one transaction the runbook takes
   `LOCK TABLE "identity"."users", "identity"."outbox_events" IN EXCLUSIVE MODE` (a guard against a
   writer left running: an intake still open would get no decision, and an account write committing
   after its snapshot would look committed at request time once the xids are reset), sets the account
   write xids to the frozen xid 2 and records an `expired` decision for every intake event not yet
   decided and not issued (a token with its id stands for an issued decision). A second run changes
-  nothing (`packages/db/src/logical-restore-runbook.test.ts`).
+  nothing, and a run through psql with these flags where a statement fails exits non-zero and
+  changes nothing (`packages/db/src/logical-restore-runbook.test.ts`).
 
   The requests are decided rather than discarded, so every later delivery or re-publish of one finds
   its decision: recovery may replay but never skip an unprocessed message

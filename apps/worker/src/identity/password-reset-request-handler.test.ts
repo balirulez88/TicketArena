@@ -614,6 +614,45 @@ describe("a request from a database history this database does not have", () => 
     expect(await resetMails(userId)).toHaveLength(1);
     expect(logLines.at(-1)).toContain('"decision":"issued"');
   });
+
+  // A point-in-time restore to after the intake but before the decision: the intake row is back,
+  // and the decision, the token, the mail and the receipt, all written by the decision's
+  // transaction, are gone, while the broker had acked the request. The documented recovery replays
+  // the consumer from the stream (consumer:recover --ignore-ack-floor); the replay decides the
+  // request again, once, as a first delivery, expiry first.
+  it.each([
+    ["inside its 30 minutes issues one link again", at(5), "issued", 1],
+    ["30 minutes or more after it is decided expired", at(40), "expired", 0],
+  ] as const)(
+    "a request replayed after a restore lost its decision and receipt %s, decided once",
+    async (_, replayedAt, outcome, links) => {
+      const { userId, email } = await knownUser(at(-60 * 24));
+      const request = await requestReceived(email);
+      const consumer = await requestRunner(at(1));
+      try {
+        await deliver(consumer, request);
+      } finally {
+        await consumer.runner.stop();
+      }
+      await prisma.passwordResetRequestDecision.delete({ where: { requestId: request.id } });
+      await prisma.passwordResetToken.deleteMany({ where: { userId } });
+      await prisma.identityOutboxEvent.deleteMany({
+        where: { eventType: "user.password_reset_requested", aggregateId: userId },
+      });
+      await prisma.identityProcessedMessage.deleteMany({ where: { messageId: request.id } });
+
+      const replay = createPasswordResetRequestHandler({
+        databaseClock: async () => replayedAt,
+        logger,
+      });
+      await prisma.$transaction((tx) => replay(tx, { data: JSON.stringify(request) }));
+      await prisma.$transaction((tx) => replay(tx, { data: JSON.stringify(request) }));
+
+      expect(await decisionOf(request.id)).toMatchObject({ outcome, decidedAt: replayedAt });
+      expect(await prisma.passwordResetToken.count({ where: { userId } })).toBe(links);
+      expect(await resetMails(userId)).toHaveLength(links);
+    },
+  );
 });
 
 describe("concurrent deliveries of one request", () => {

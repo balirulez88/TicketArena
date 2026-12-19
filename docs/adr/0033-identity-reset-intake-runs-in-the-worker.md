@@ -108,16 +108,53 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
   - _Point-in-time restore_ (Neon's included): a physical copy up to the restore point, which then
     starts a new history. Transaction ids after the restore point are given again to other writes,
     and the stream may still hold requests recorded after it; their intake rows are not in the
-    restored database, so the worker decides them `expired` on its own. Nothing needs doing. A Neon
-    branch is the same: requests recorded on the parent after the branch point have no row in the
-    branch.
+    restored database, so the worker decides them `expired` on its own. A Neon branch is the same:
+    requests recorded on the parent after the branch point have no row in the branch. That covers
+    the requests the stream still has to deliver, but not those the broker had already acked: a
+    request whose intake committed before the restore point and whose decision committed after it
+    has its intake row back and its decision, token, mail and `processed_messages` receipt gone,
+    while JetStream, stored apart, keeps its ack. A normal worker start never delivers it again, so
+    it stays undecided. After a point-in-time restore or a switch to a branch, therefore, replay
+    the reset consumer from the restored database's processed state, before the worker runs on it,
+    with the [consumer-recovery runbook](../messaging/consumer-recovery.md):
+    `fly scale count 0 --app ticketarena-worker`, then
+    `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`,
+    then `fly scale count 1`. `--ignore-ack-floor` drops the broker's ack point; the script scans
+    the retained stream from its first message (ADR 0011's checkpoint scan, the whole 7-day
+    retention, not a time) and starts at the first request with no receipt in the restored
+    database. That start is at or before every request the restore lost, so no lost one is skipped;
+    the tool takes no start time, and none is needed, since the scan covers more than the 30
+    minutes plus a margin before the restore point that would suffice (an older request is decided
+    `expired` anyway). Each replayed request then meets the restored database: one already decided
+    is skipped by its receipt, or by its decision or its token (`issued`) when the receipt is gone;
+    one whose intake row is there and that is undecided is decided normally, expiry first (30
+    minutes or more after the request, `expired`; otherwise its outcome, a new link if it issues
+    one, since the lost link's token is gone too); one whose intake row is missing is `expired`.
+    The handler test proves the middle case
+    (`a request replayed after a restore lost its decision and receipt …`,
+    `apps/worker/src/identity/password-reset-request-handler.test.ts`); the replay's start, at the
+    first message with no receipt, and its skip of the later messages that have one are ADR 0011's
+    checkpoint scan, proved by AT-33 in `packages/messaging/src/consumer-recovery.test.ts`
+    (`AT-33: processed {1, 2, 3, 5} and the consumer deleted, resumes at 4; 5 is redelivered and deduped`).
   - _Logical restore into a new cluster_ (`pg_dump`/`pg_restore`, a move to another provider): it
     copies the intake rows but starts its own transaction ids, against which the copied ones are
     arbitrary: an account could stay invisible to every later request, or a pending request could
     see a writer that had not committed. Keep both the web app and the worker stopped there (no
     intake, no account writes) until the transaction of the runbook
     [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
-    has committed, then run it (`psql -f`). An intake left running is the hazard: its transaction,
+    has committed, then run it with psql set to stop at the first error, exactly as
+    `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql`
+    (no `-1`: the file has its own `BEGIN`/`COMMIT`). psql's default reads on after a failed
+    statement, so the lock, the xid rewrite or the decisions could fail, the `COMMIT` only roll
+    back, and psql still exit 0. Restart the web app and the worker only when psql exited 0 and the
+    verification query returns 0 for both counts; that result proves the database is in
+    the state the runbook commits, which is safe to restart on:
+
+    ```sql
+    SELECT (SELECT count(*) FROM "identity"."users" WHERE "createdXid" <> '2'::xid8 OR "passwordChangedXid" <> '2'::xid8) AS unfrozen_accounts, (SELECT count(*) FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_request_received' AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_request_decisions" d WHERE d."requestId" = e."id") AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_tokens" t WHERE t."id" = e."id")) AS undecided_requests;
+    ```
+
+    An intake left running is the hazard: its transaction,
     still open while the runbook reads the outbox, records no decision for its request, and a
     registration or password change committing after its snapshot would, after the reset to the
     frozen id 2, look committed when the request was made, so the request could get a link it must
@@ -125,7 +162,9 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     `LOCK TABLE "identity"."users", "identity"."outbox_events" IN EXCLUSIVE MODE`, which waits for
     every open writer of both tables and admits no new one until it commits, as a guard; it does not
     replace stopping the apps. Its test runs it twice on seeded data
-    (`packages/db/src/logical-restore-runbook.test.ts`); a second run changes nothing.
+    (`packages/db/src/logical-restore-runbook.test.ts`); a second run changes nothing, and run
+    through psql with these flags on a database where a statement fails, psql exits non-zero and
+    nothing changes.
 
     The frozen transaction id 2 makes every existing account and password write visible in every new
     snapshot; every request not yet decided (and not issued: a token with its id stands for its

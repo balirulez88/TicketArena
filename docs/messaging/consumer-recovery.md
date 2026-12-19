@@ -85,6 +85,36 @@ deployed:
 This is the "operator's replay" that ADR 0022's table and the
 [FAILED outbox runbook](failed-outbox-event.md) refer to.
 
+### After a point-in-time restore of Postgres
+
+A point-in-time restore (or a switch to a Neon branch) rolls `processed_messages` and the consumers'
+effects back to the restore point, while JetStream, stored apart, keeps every ack. A message
+processed after the restore point is then acked but unprocessed in the restored database, and a
+normal worker start never delivers it again. This holds for every consumer whose
+`processed_messages` and effects live in the restored database: each one needs the same
+`consumer:recover --consumer <name> --ignore-ack-floor` replay, with the worker stopped, before
+the worker runs on it (the names are in `apps/worker/src/consumers.ts`: `payment`,
+`payment-refund`, `booking-saga`, `booking-saga-failed`, `booking-saga-refunded`, the
+`notification*` consumers and `identity-password-reset-request`). Scoping that full multi-consumer
+procedure (which consumers, in which order, and what a replayed effect means outside the database)
+is a separate follow-up. The case documented here in detail is Identity's reset consumer, where the
+restore leaves a request recorded before the restore point and decided after it undecided
+([ADR 0033](../adr/0033-identity-reset-intake-runs-in-the-worker.md)). Before the worker runs on the
+restored database:
+
+1. Stop the worker (`fly scale count 0 --app ticketarena-worker`).
+2. `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`.
+   Rule 2 scans the whole retained stream and starts at the first request with no row in the
+   restored `processed_messages`, which is at or before every request the restore lost. The script
+   takes no start time; the scan reaches further back than the 30 minutes (plus a margin) before
+   the restore point that would be enough, since an older request is decided `expired` anyway.
+3. Start the worker (`fly scale count 1`).
+
+Each replayed request meets the restored database: one already decided is skipped by its
+`processed_messages` row, or by its decision or its token (`issued`) where the row is gone; one
+whose intake row is there and that has no decision is decided normally, expiry first; one whose
+intake row is missing (recorded in the discarded history) is decided `expired`.
+
 ## 3. Beyond the stream: re-publish from the outbox
 
 Use the outbox when the messages are no longer in the stream: the NATS volume was lost (single-node

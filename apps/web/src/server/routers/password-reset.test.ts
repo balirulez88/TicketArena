@@ -1,7 +1,4 @@
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
-import { join } from "node:path";
 import {
   envelopeSchema,
   type Logger,
@@ -50,13 +47,8 @@ const booking = lazyBooking(() => ({ DATABASE_URL: database.url, DATABASE_DRIVER
 const db = () => booking.db();
 
 let logLines: string[] = [];
-/** Runs inside the logger's `info`, synchronously, where a test needs to act at a log line. */
-let onInfo: (message: string | undefined) => void = () => undefined;
 const logger: Logger = {
-  info: (fields, message) => {
-    logLines.push(JSON.stringify({ fields, message }));
-    onInfo(message);
-  },
+  info: (fields, message) => logLines.push(JSON.stringify({ fields, message })),
   warn: (fields, message) => logLines.push(JSON.stringify({ fields, message })),
   error: (fields, message) => logLines.push(JSON.stringify({ fields, message })),
   child: () => logger,
@@ -77,7 +69,6 @@ beforeEach(() => {
   vi.stubEnv("SESSION_SECRET", SESSION_SECRET);
   rateLimitPrefix = `${upstash.prefix}${randomUUID()}:`;
   logLines = [];
-  onInfo = () => undefined;
 });
 
 afterEach(() => {
@@ -1499,80 +1490,7 @@ describe("a password change that outlives its sign-in reservation", () => {
   });
 });
 
-/** `pg`, resolved where the test infrastructure depends on it (the web app does not). */
-const PG_MODULE = createRequire(
-  join(import.meta.dirname, "../../../../../packages/test-infra/package.json"),
-).resolve("pg");
-const READ_PASSWORD_HASH = `
-const pg = require(process.env.READ_PG_MODULE);
-const client = new pg.Client({ connectionString: process.env.READ_DATABASE_URL });
-client.connect()
-  .then(() => client.query('SELECT "passwordHash" FROM "identity"."users" WHERE "id" = $1', [process.env.READ_USER_ID]))
-  .then((result) => process.stdout.write(result.rows[0].passwordHash))
-  .finally(() => client.end());
-`;
-
-/**
- * The user's password hash as another connection sees it now. Synchronous on purpose: it blocks
- * the event loop while a separate process reads it, so a transaction that is about to commit when
- * this runs cannot commit before the read, and only a committed write shows here.
- */
-function passwordHashSeenElsewhere(userId: string): string {
-  const read = spawnSync(process.execPath, ["-e", READ_PASSWORD_HASH], {
-    env: {
-      ...process.env,
-      READ_PG_MODULE: PG_MODULE,
-      READ_DATABASE_URL: database.url,
-      READ_USER_ID: userId,
-    },
-    encoding: "utf8",
-  });
-  return read.status === 0 ? read.stdout : `read failed: ${read.stderr}`;
-}
-
 describe("logs", () => {
-  test("a reset and a change each log the user's password write as committing before they log it done, with the user id only", async () => {
-    const newBrowser = server();
-    const { browser, email, userId } = await registered(newBrowser);
-    logLines = [];
-    // The intent line must be logged before the commit (a function killed right after the commit
-    // still leaves it, docs/messaging/consumer-recovery.md): read at that line from another
-    // connection, the password is still the old one.
-    const seenAtIntent: string[] = [];
-    onInfo = (message) => {
-      if (message === "password write committing") {
-        seenAtIntent.push(passwordHashSeenElsewhere(userId));
-      }
-    };
-    const hashBeforeChange = (await db().user.findUniqueOrThrow({ where: { id: userId } }))
-      .passwordHash;
-    await browser.client.account.changePassword.mutate({
-      currentPassword: PASSWORD,
-      newPassword: NEW_PASSWORD,
-    });
-    await requestedReset(newBrowser, email);
-    const hashBeforeReset = (await db().user.findUniqueOrThrow({ where: { id: userId } }))
-      .passwordHash;
-    await (await newBrowser()).client.account.resetPassword.mutate({
-      token: await latestResetToken(userId),
-      password: PASSWORD,
-    });
-    const hashAfterReset = (await db().user.findUniqueOrThrow({ where: { id: userId } }))
-      .passwordHash;
-
-    expect(new Set([hashBeforeChange, hashBeforeReset, hashAfterReset]).size).toBe(3);
-    expect(seenAtIntent).toEqual([hashBeforeChange, hashBeforeReset]);
-    const messages = logLines
-      .map((line) => JSON.parse(line) as { fields: unknown; message: string })
-      .filter(({ message }) => message.startsWith("password ") && !message.includes("request"));
-    expect(messages).toEqual([
-      { fields: { userId }, message: "password write committing" },
-      { fields: { userId }, message: "password changed" },
-      { fields: { userId }, message: "password write committing" },
-      { fields: { userId }, message: "password reset" },
-    ]);
-  });
-
   test("no password, email, reset token, its hash or link appears in a log line", async () => {
     const newBrowser = server();
     const { browser, email, userId } = await registered(newBrowser);

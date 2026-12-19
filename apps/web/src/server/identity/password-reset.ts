@@ -146,16 +146,6 @@ export function createPasswordService({
   }
 
   /**
-   * Logged inside the transaction, as its last step before the commit: a function killed between
-   * the commit and the `password reset` / `password changed` line still leaves this one, which a
-   * point-in-time restore's stop rule reads (docs/messaging/consumer-recovery.md). A line logged
-   * for a transaction that then rolled back only makes that rule stop where it need not.
-   */
-  function logPasswordWriteCommitting(userId: string): void {
-    logger.info({ userId }, "password write committing");
-  }
-
-  /**
    * The change once its sign-in attempt is reserved: checks the current password, hashes the new
    * one and commits, all before `deadline` (the reservation's end) or not at all.
    */
@@ -202,7 +192,6 @@ export function createPasswordService({
       if (now() >= deadline) {
         throw new PasswordChangeLapsedError();
       }
-      logPasswordWriteCommitting(user.id);
     });
   }
 
@@ -305,7 +294,6 @@ export function createPasswordService({
         await invalidateResetTokens(tx, found.userId, at);
         await revokeUserSessions(tx, found.userId, at);
         await writePassword(tx, found.userId, passwordHash);
-        logPasswordWriteCommitting(found.userId);
       });
       logger.info({ userId: found.userId }, "password reset");
       return found.userId;
@@ -345,10 +333,8 @@ export function createPasswordService({
         await settle(() => attempt.release());
         throw error;
       }
-      // Logged before settling: the change has committed, and a function killed while settling
-      // must not leave it without a line (the restore runbook reads these, ADR 0033).
-      logger.info({ userId }, "password changed");
       await settle(() => attempt.succeeded());
+      logger.info({ userId }, "password changed");
     },
   };
 }

@@ -288,9 +288,154 @@ From then on every push to `main` that passes CI deploys itself.
   window from the outbox. Recovery reaches back 14 days: the worker's retention job deletes
   published outbox rows and `processed_messages` older than that. A `FAILED` outbox row has its own
   [runbook](../messaging/failed-outbox-event.md).
-- **Taking the web app off the database.** There is no maintenance mode and Vercel has no
-  scale-to-zero. A point-in-time or logical restore of Postgres removes `DATABASE_URL` from the
-  Production environment and deploys the current production commit again, from a separate git
-  worktree, before the restore, and adds it back afterwards; the
-  commands and their limits are in the consumer recovery runbook's
-  [point-in-time restore procedure](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres).
+- **Point-in-time restore of Postgres.** Point-in-time restore of the identity database is not
+  supported until ticket 94 is closed; do not start one; see
+  [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md). The identity
+  schema shares the one Postgres database with every other schema, so this covers any
+  point-in-time restore of it and any switch to a Neon branch of it.
+- **Taking the apps off the database.** A logical restore of Postgres takes both apps off it
+  before the dump and brings them back after its runbooks:
+  [Taking the apps off the database for a logical restore](#taking-the-apps-off-the-database-for-a-logical-restore).
+
+### Taking the apps off the database for a logical restore
+
+A logical restore (`pg_dump`/`pg_restore` into a new cluster, a provider move) needs both apps off
+Postgres from before the dump until its runbooks and their checks have passed; its steps are in the
+[database docs](../database/index.md#identity-schema) and
+[ADR 0033](../adr/0033-identity-reset-intake-runs-in-the-worker.md). This is the one place for the
+commands that take the apps off and bring them back. **Not verified on a real deployment yet.** It
+is not a point-in-time restore procedure; that is not supported (above).
+
+There is no maintenance mode and Vercel has no scale-to-zero: a deployment's functions run whenever
+a request arrives. Without `DATABASE_URL` every request that needs the database fails at
+`parseServerEnv` with an error naming `DATABASE_URL` and opens no connection. A Vercel variable
+reaches only deployments made after the change, so the web app is deployed again.
+
+**Take the apps off, before the dump:**
+
+1. Freeze deploys: `gh workflow disable Deploy` (the `name:` of `.github/workflows/deploy.yml`),
+   then wait until no Deploy run is in progress (`gh run list --workflow Deploy --limit 5`).
+   Otherwise a push to `main` would migrate and deploy in the middle of the restore.
+2. Stop the worker: `fly scale count 0 --app ticketarena-worker`.
+3. Take the web app off: remove `DATABASE_URL` and deploy the commit the **current production
+   deployment** was built from (Vercel → Project → Deployments → Production (Current); not the tip
+   of `main`, which may hold a commit that never deployed). Check it out in a **separate
+   `git worktree`**, so the recovery checkout that runs the runbooks stays as it is. With
+   `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` exported (`read -rs VERCEL_TOKEN && export VERCEL_TOKEN`;
+   the pinned CLI reads the token itself, so it stays out of the shell history and `ps`), run the
+   deploy workflow's own commands (job `web`):
+
+   ```bash
+   git worktree add ../ticketarena-production-web <commit>
+   cd ../ticketarena-production-web
+   pnpm install --frozen-lockfile
+   npm install --global vercel@66.6.0
+   vercel env rm DATABASE_URL production --yes
+   vercel pull --yes --environment=production
+   vercel build --prod
+   vercel deploy --prebuilt --prod
+   cd -
+   ```
+
+   Wait until the deploy has finished: a request that reads the database (signing in) must now
+   fail, with an error naming `DATABASE_URL` in Vercel → Project → Logs.
+4. Recommended: rotate the old cluster's database credentials before taking the dump, so that
+   earlier deployments (see the limits below) can no longer write. Rotation alone does not do that:
+   a connection that authenticated before it keeps working, on Neon and through its pooler.
+   1. Reset the role's password (Neon console → Roles → Reset password).
+   2. Check that the old one is refused. Enter it without it reaching argv or the shell history;
+      `<password-free URL>` is the old cluster's direct URL without its password:
+
+      ```bash
+      read -rs OLD_PGPASSWORD
+      PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free URL>" -X -c 'SELECT 1'
+      unset OLD_PGPASSWORD
+      ```
+
+      psql must fail with a password authentication error.
+   3. With the **new** password (as in [Passing the database password to
+      psql](#passing-the-database-password-to-psql)), end every other session of the role:
+
+      ```sql
+      SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();
+      ```
+
+   4. Check that none is left: this must return 0. Then take the dump.
+
+      ```sql
+      SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();
+      ```
+
+**Bring them back**, once the restore's runbooks and their checks have passed:
+
+1. The worker: stage the new cluster's direct URL
+   (`fly secrets import --stage --app ticketarena-worker` reads `DATABASE_URL=<direct URL>` from
+   standard input), `fly secrets deploy --app ticketarena-worker`, then
+   `fly scale count 1 --app ticketarena-worker`, and wait for `worker listening` in
+   `fly logs --app ticketarena-worker`. `fly scale count 1` is what starts the worker. On an app
+   scaled to 0, `fly secrets deploy` is expected to update only the stopped machines and start
+   none (not verified); the order above makes that not matter, because the secret is in place
+   before any machine starts.
+2. The web app, from the same worktree:
+
+   ```bash
+   cd ../ticketarena-production-web
+   vercel env add DATABASE_URL production
+   vercel pull --yes --environment=production
+   vercel build --prod
+   vercel deploy --prebuilt --prod
+   cd -
+   ```
+
+   `vercel env add` prompts for the value: the new cluster's **pooled** URL. Check that signing in
+   works again.
+3. Deploys: `gh secret set DATABASE_URL_UNPOOLED` (prompts for the new direct URL), then
+   `gh workflow enable Deploy`; if `main` moved meanwhile, `gh workflow run Deploy --ref main`.
+
+**If you stop** at any step of "Take the apps off" (a failed `vercel build` or deploy included) or
+before the switch, bring back whatever that step and the ones before it changed, on the old cluster
+(with its new password if you rotated it):
+
+- the web app: if `DATABASE_URL` was removed, add it again with the old cluster's pooled URL and
+  deploy, as in step 2 of "Bring them back" (if the worktree was never created, create it as in
+  step 3 above first). If removing it failed, the current deployment still has it and nothing is
+  needed;
+- the worker, if it was stopped: `fly scale count 1 --app ticketarena-worker` (its `DATABASE_URL`
+  is unchanged), then wait for `worker listening`;
+- deploys, if they were frozen: `gh workflow enable Deploy` (`gh secret set DATABASE_URL_UNPOOLED`
+  only if the password was rotated);
+- then the cleanup below.
+
+**Every exit path ends with the cleanup**, whether the restore completed or was abandoned, run from
+the recovery checkout:
+`rm -rf ../ticketarena-production-web/.vercel && git worktree remove ../ticketarena-production-web`.
+`vercel pull` and `vercel build` leave an untracked `.vercel/` directory that holds the pulled
+production environment file, with the production secrets, so a plain `git worktree remove` is
+refused and the directory must not be left behind. Remove it by name, not with `--force`, which
+would also discard any other change left in the worktree; if `git worktree remove` is still
+refused, run `git -C ../ticketarena-production-web status` and look at what is left before deciding
+on `--force`.
+
+**Limits, stated plainly:**
+
+- Not verified on a real deployment.
+- Earlier deployments keep their own `DATABASE_URL` and stay reachable at their deployment URLs
+  unless the project's Deployment Protection covers them.
+- Skew Protection, if on, can route browsers that loaded an earlier deployment to it.
+- A write through such a deployment after the dump lands on the old cluster and is lost. Rotating
+  the old cluster's credentials and then terminating every other session of the role before the
+  dump (step 4) closes that; rotation alone does not, because a connection opened before it keeps
+  working. Not verified on a real deployment.
+
+#### Passing the database password to psql
+
+The runbooks' commands (`psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f …`) and the checks in step 4
+above take a **password-free** `DATABASE_URL` (no `:password@` in it). A password inside the URL is
+part of psql's argv and shows in `ps` for as long as psql runs. Put it in `PGPASSWORD` instead,
+typed so that it reaches neither argv nor the shell history, and unset it when done:
+
+```bash
+read -rs PGPASSWORD && export PGPASSWORD
+psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql
+unset PGPASSWORD
+```

@@ -105,152 +105,61 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     the row and the event carry the same snapshot. A row is pruned only 14 days after it was
     published (ADR 0011's retention invariant), long past the request's 30 minutes, so a pruned row
     only decides `expired` a request that was expired anyway.
-  - _Point-in-time restore_ (Neon's included): a physical copy up to the restore point, which then
-    starts a new history. Transaction ids after the restore point are given again to other writes,
-    and the stream may still hold requests recorded after it; their intake rows are not in the
-    restored database, so the worker decides them `expired` on its own. A Neon branch is the same:
-    requests recorded on the parent after the branch point have no row in the branch. That covers
-    the requests the stream still has to deliver, but not those the broker had already acked: a
-    request whose intake committed before the restore point and whose decision committed after it
-    has its intake row back and its decision, token, mail and `processed_messages` receipt gone,
-    while JetStream, stored apart, keeps its ack. A normal worker start never delivers it again, so
-    it stays undecided. Likewise a request issued before the restore point and mailed after it has
-    its decision and token back but no mail record and no Notification receipt, and nothing would
-    mail it again. The restore also brings back each token's `usedAt` and `invalidatedAt` and each
-    session's `revokedAt` as of the restore point, so a link redeemed or revoked after it, or a
-    session ended after it (a sign-out everywhere, the revocations of a reset or a password
-    change), would be usable again while not yet expired. A Neon restore in place changes the
-    database under the running apps at once, so the
-    [consumer-recovery runbook](../messaging/consumer-recovery.md#after-a-point-in-time-restore-of-postgres)
-    first freezes deploys (`gh workflow disable Deploy`, so no push migrates the restored database
-    or starts the worker), then takes both apps off the database **before** the restore or the
-    branch switch: the worker with `fly scale count 0 --app ticketarena-worker`, and the web app,
-    which redeems links and accepts sessions, by removing its `DATABASE_URL` from Vercel's
-    Production environment (`vercel env rm DATABASE_URL production --yes`) and deploying again,
-    from the commit of the current production deployment, checked out in a separate worktree,
-    with the deploy workflow's install steps and commands (the token comes from the exported
-    `VERCEL_TOKEN`, not the command line). Every other step runs from a recovery checkout of this
-    ticket's commit or later, and before stopping anything the runbook checks that it has the
-    runbooks and the reset consumers and that the restore point's schema has the
-    `20261218200000_identity_reset_request_snapshot` migration (`_prisma_migrations`), that the
-    `TICKETARENA` stream exists (`nats stream info TICKETARENA --json`), and that the web app's
-    logs, across all of the project's deployments, reach back to the restore point and hold no
-    line of the web logger (`"name":"web"`) with exactly `"msg":"password write committing"`
-    (logged inside the transaction just before a reset or change commits), `"msg":"password reset"`
-    or `"msg":"password changed"` (logged once it committed); when any check fails it stops,
-    with production untouched, and points to
-    [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md). Vercel's
-    runtime-log retention is short, so a restore point older than the retained logs always stops
-    there. Right after the apps come off the database and immediately before the restore or the
-    switch, after waiting 5 minutes for Vercel's log view to catch up, it checks the log tail since
-    the pre-check and the stream again, and stops (undoing the shutdown) when either fails. A
-    missing log line still cannot rule out a password write in every failure mode (a dropped line,
-    or one held back by the log ingestion delay); that residual risk is ticket 94's. Every exit
-    path from then on (success, the re-check's undo, the back-out) ends by removing the old web
-    app's worktree and its pulled production environment file (`.vercel/`).
-    Vercel has no scale-to-zero and the repository no maintenance mode; this mechanism is not
-    verified on a deployment yet, earlier deployments keep their variables at their own URLs
-    unless Deployment Protection covers them, and Skew Protection can route old browsers to the
-    previous deployment. Where those cannot be ruled out, the runbook's safe variant first rotates
-    the role's password on the branch production runs on, so no earlier deployment writes there,
-    re-checks the logs up to that rotation, restores into a new branch, rotates the password there
-    too (Neon keeps it in the Postgres catalog, so a restore can bring back an old one), checks the
-    old one is refused, and only then switches the apps. On a branch, nothing points at it until the runbooks and replays below
-    have run on it. Then, on the restored database, invalidate every still usable reset link (not
-    used, not invalidated, not expired on Postgres's clock) and revoke every live session (not
-    revoked, not expired), with the runbooks
+  - _Point-in-time restore_ (Neon's included): Point-in-time restore of the identity database is
+    not supported until ticket 94 is closed; do not start one; see
+    [ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md). A restore
+    is a physical copy up to the restore point, which then starts a new history: transaction ids
+    after the restore point are given again to other writes, and the stream may still hold
+    requests recorded after it. Their intake rows are not in the restored database, so the worker
+    decides them `expired` on its own; a Neon branch is the same for requests recorded on the
+    parent after the branch point. That covers the requests the stream still has to deliver, not
+    those the broker had already acked: a request whose intake committed before the restore point
+    and whose decision committed after it has its intake row back and its decision, token, mail
+    and `processed_messages` receipt gone while JetStream keeps its ack, a link mailed after the
+    restore point has no mail record, and the restore brings back each token's `usedAt` and
+    `invalidatedAt`, each session's `revokedAt` and each password hash as of the restore point.
+    Recovering all of that safely is ticket 94's, which keeps the draft procedure written in this
+    ticket's pull request as its starting point. What this ticket ships for it are tested
+    building blocks, not a procedure: a replayed request that lost its decision and receipt is
+    decided once, a link inside its 30 minutes, `expired` after them
+    (`a request replayed after a restore lost its decision and receipt …`,
+    `apps/worker/src/identity/password-reset-request-handler.test.ts`), and two runbooks end every
+    still usable reset link and every live session:
     [`packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`](../../packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql)
-    and
-    [`packages/db/prisma/runbooks/restore-revoke-sessions.sql`](../../packages/db/prisma/runbooks/restore-revoke-sessions.sql),
-    run as `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`
+    sets `invalidatedAt` on every token not used, not invalidated and not expired on Postgres's
+    clock, and
+    [`packages/db/prisma/runbooks/restore-revoke-sessions.sql`](../../packages/db/prisma/runbooks/restore-revoke-sessions.sql)
+    sets `revokedAt` on every session not revoked and not expired. Each runs in its own
+    transaction, as
+    `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`
     and `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql`,
-    and go on only when both psql runs exited 0 and both checks return 0:
+    and after them both checks must return 0:
 
     ```sql
     SELECT count(*) AS usable_reset_tokens FROM "identity"."password_reset_tokens" WHERE "usedAt" IS NULL AND "invalidatedAt" IS NULL AND "expiresAt" > now();
     SELECT count(*) AS live_user_sessions FROM "identity"."user_sessions" WHERE "revokedAt" IS NULL AND "expiresAt" > now();
     ```
 
-    The database cannot tell a link or a session ended after the restore point from one nobody
-    touched, so all of them go; the web refuses an invalidated link as `TOKEN_INVALID` ("This link
-    is invalid or has expired.", with "Request a new link"), the same check that refuses the links a
-    password change revoked (`after a password change, both are TOKEN_INVALID`,
-    `apps/web/src/server/routers/password-reset.test.ts`), and the user requests a new one; a
-    revoked session is a guest (`a revoked ta_auth is a guest`,
-    `apps/web/src/server/routers/account.test.ts`), and every user signs in again. The runbooks'
-    tests run each twice through psql: on a usable, a used, an invalidated and an expired token
-    only the usable one is invalidated, on a live, a revoked and an expired session only the live
-    one is revoked, and the second run changes nothing (`the reset-token runbook after a restore`,
-    `the session runbook after a restore`, `packages/db/src/logical-restore-runbook.test.ts`). The
-    password hash a reset or change replaced after the restore point comes back too: the restored
-    database has no trace of that write and the runbook has no safe way to bring the newer one
-    back, which is why the log checks above run before anything destructive. Then always
-    re-publish the identity
-    outbox with `outbox:republish --service identity` (its `--from` clamped to no earlier than 14
-    days minus 5 minutes ago, so a row in the window's first minutes is never refused) from 10
-    minutes before the earliest
-    `PUBLISHED` row published in the last 14 days that is an undecided intake row or a reset mail
-    event with no `SENT` notification record (UTC), and go on only when no reset row of that window
-    is still `PUBLISHED`: nothing here proves the stream complete (a restored older JetStream
-    volume keeps its start and loses its newest messages), so the stream's `first_ts` is a hint
-    only and never skips the re-publish. An older row belongs to a request that expired long ago
-    and needs no link; a `FAILED` row goes back through `outbox:requeue`; when the script refuses
-    the `--from` as past the 14-day boundary, the runbook stops and points to ticket 94 rather than
-    retry with the start the error names. That is the only stop after the restore (its facts
-    exist only on the restored database), so the runbook backs out there: to the previous branch
-    after a switch, or after an in-place restore to the pre-restore state (Neon's automatic backup
-    branch is the expected route; a second restore to just before this one is an unverified
-    fallback; neither is verified on this project), on which it first runs the two restore
-    runbooks with their checks (harmless on a true pre-restore state), then points the apps back
-    and unfreezes deploys. Then
-    `pnpm --filter @ticketarena/worker consumer:recover --consumer identity-password-reset-request --ignore-ack-floor`
-    and
-    `pnpm --filter @ticketarena/worker consumer:recover --consumer notification-password-reset --ignore-ack-floor`
-    (Notification's receipt and its per-event mail record keep a mail already recorded from being
-    sent again); then start the worker first (`fly scale count 1 --app ticketarena-worker`), so the
-    replays settle on a database no user writes and can be confirmed, and the web app last
-    (`vercel env add DATABASE_URL production` with the pooled URL, then the same deploy
-    commands), and unfreeze deploys last (`gh workflow enable Deploy`). A replayed mail
-    of a link issued before the restore point carries an invalidated link, and one whose issuing
-    decision the restore lost carries a link whose token is gone: both are refused at redemption,
-    while a request the replay decides again inside its 30 minutes gets a new, usable link; Notification does not check expiry, so expect repeat mails of expired and dead links.
-    `--ignore-ack-floor` drops the broker's ack point; the script scans
-    the retained stream from its first message (ADR 0011's checkpoint scan, the whole 7-day
-    retention, not a time) and starts at the first request with no receipt in the restored
-    database. That start is at or before every request the restore lost, so no lost one is skipped;
-    the tool takes no start time, and none is needed, since the scan covers more than the 30
-    minutes plus a margin before the restore point that would suffice (an older request is decided
-    `expired` anyway). Each replayed request then meets the restored database: one already decided
-    is skipped by its receipt, or by its decision or its token (`issued`) when the receipt is gone;
-    one whose intake row is there and that is undecided is decided normally, expiry first (30
-    minutes or more after the request, `expired`; otherwise its outcome, a new link if it issues
-    one, since the lost link's token is gone too); one whose intake row is missing is `expired`.
-    The handler test proves the middle case
-    (`a request replayed after a restore lost its decision and receipt …`,
-    `apps/worker/src/identity/password-reset-request-handler.test.ts`); the replay's start, at the
-    first message with no receipt, and its skip of the later messages that have one are ADR 0011's
-    checkpoint scan, proved by AT-33 in `packages/messaging/src/consumer-recovery.test.ts`
-    (`AT-33: processed {1, 2, 3, 5} and the consumer deleted, resumes at 4; 5 is redelivered and deduped`).
-
-    **Known limits (ticket 94).** [Ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md) owns, and the runbook stops where one of
-    them matters: a restore point older than this ticket's schema or than the retained web logs;
-    proving stream coverage by
-    event id (until then the window is always re-published); the bootstrap order for a missing
-    `TICKETARENA` stream; `outbox:republish` applying the 14-day boundary itself in the same run;
-    a recovery for every durable that writes to the restored database (until then, a restore that
-    lost payment, refund or booking-saga receipts also needs the runbook's plain per-consumer
-    replay of those durables); an `expired` decision for undecided intake rows older than the
-    window; skipping reset mails older than their 30-minute TTL during a replay; and bringing back
-    the password hashes changed after the restore point (a safe transfer from the pre-restore
-    branch, or a forced reset).
+    The web refuses an invalidated link as `TOKEN_INVALID` ("This link is invalid or has
+    expired.", with "Request a new link"), the same check that refuses the links a password change
+    revoked (`after a password change, both are TOKEN_INVALID`,
+    `apps/web/src/server/routers/password-reset.test.ts`); a revoked session is a guest
+    (`a revoked ta_auth is a guest`, `apps/web/src/server/routers/account.test.ts`). The
+    runbooks' tests run each twice through psql: on a usable, a used, an invalidated and an
+    expired token only the usable one is invalidated, on a live, a revoked and an expired session
+    only the live one is revoked, and the second run changes nothing
+    (`the reset-token runbook after a restore`, `the session runbook after a restore`,
+    `packages/db/src/logical-restore-runbook.test.ts`).
+    Every psql command here takes a password-free `DATABASE_URL`, with the password in `PGPASSWORD` (`read -rs PGPASSWORD && export PGPASSWORD`, then `unset PGPASSWORD`), as [Passing the database password to psql](../operations/deployment.md#passing-the-database-password-to-psql) explains: a password in the URL shows in `ps` while psql runs.
   - _Logical restore into a new cluster_ (`pg_dump`/`pg_restore`, a move to another provider): it
     copies the intake rows but starts its own transaction ids, against which the copied ones are
     arbitrary: an account could stay invisible to every later request, or a pending request could
-    see a writer that had not committed. The order is the point-in-time restore's (no intake, no
-    account writes, no redemption, no session while the runbooks run):
-    1. **Stop both apps before the dump is taken and restored**, with the runbook's commands
-       (`gh workflow disable Deploy`; `fly scale count 0 --app ticketarena-worker`; the web
-       app's `DATABASE_URL` removed from Vercel and deployed again).
+    see a writer that had not committed. In this order (no intake, no account writes, no redemption,
+    no session while the runbooks run):
+    1. **Stop both apps before the dump is taken and restored**, as
+       [Taking the apps off the database for a logical restore](../operations/deployment.md#taking-the-apps-off-the-database-for-a-logical-restore)
+       describes (deploys frozen, the worker stopped, the web app deployed again without
+       `DATABASE_URL`, and, recommended, the old cluster's credentials rotated).
     2. **Run the logical-restore runbook**
        [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
        with psql set to stop at the first error, exactly as
@@ -269,12 +178,12 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
        (`psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`
        and `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql`,
        each check returning 0): a dump taken before the last redemptions and sign-outs brings back
-       `usedAt`, `invalidatedAt` and `revokedAt` just as a point-in-time restore does, and for a
+       `usedAt`, `invalidatedAt` and `revokedAt` as they were when it was taken, and for a
        dump taken with the apps stopped it only costs the holders of a pending link a new request
        and every user a new sign-in.
-    4. **Start the worker, then the web app**, pointed at the new cluster (the worker's direct
-       URL in `fly secrets`, the web app's pooled URL with `vercel env add`, then the deploy
-       commands; `DATABASE_URL_UNPOOLED` in GitHub), and then `gh workflow enable Deploy`.
+    4. **Start the worker, then the web app**, pointed at the new cluster (the worker with the
+       direct URL, the web app with the pooled one, `DATABASE_URL_UNPOOLED` in GitHub), and then
+       unfreeze deploys, with the same section's bring-back steps and its cleanup.
 
     An intake left running is the hazard: its transaction,
     still open while the runbook reads the outbox, records no decision for its request, and a

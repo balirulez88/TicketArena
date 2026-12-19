@@ -1,7 +1,8 @@
--- Run once after a point-in-time restore (or a switch to a Neon branch) and after a logical restore,
--- with the web app and the worker both stopped, before either starts again and before any reset
--- mail is replayed (ADR 0033, docs/messaging/consumer-recovery.md, docs/database/index.md). Safe to
--- run again: a second run changes nothing.
+-- Run once after a logical restore, as its step 3, with the web app and the worker both stopped,
+-- before either starts again (ADR 0033, docs/database/index.md). Safe to run again: a second run
+-- changes nothing.
+-- Point-in-time restore of the identity database is not supported until ticket 94 is closed; do not
+-- start one (issues/94-point-in-time-restore-recovery-for-every-consumer.md).
 --
 -- Why: a restore brings back each reset token's "usedAt" and "invalidatedAt" as they were at the
 -- restore point, so a link redeemed or revoked after it, and not yet expired, would be usable

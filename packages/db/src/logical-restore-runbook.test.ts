@@ -36,6 +36,10 @@ const VERIFICATION_QUERY =
 const COMPOSE_POSTGRES_PORT = "55432";
 const COMPOSE_HOSTS = new Set(["localhost", "127.0.0.1"]);
 
+function isComposeEndpoint(host: string, port: string): boolean {
+  return COMPOSE_HOSTS.has(host) && port === COMPOSE_POSTGRES_PORT;
+}
+
 type Env = Readonly<Record<string, string | undefined>>;
 
 interface PsqlInvocation {
@@ -129,8 +133,10 @@ function pgTarget(url: string): PgTarget {
  * Only the compose endpoint is rewritten to the container's own address; any other configured
  * endpoint needs a local psql, and without one the test fails rather than run psql against a
  * different server. The probe runs only for such an endpoint, so the compose path never spawns a
- * local psql. With no password the inherited environment is passed unchanged, as `pg` then falls
- * back to it too.
+ * local psql. libpq reads a connection setting from a `PG*` variable wherever the URL leaves it
+ * out (`PGHOSTADDR`, `PGSERVICE`, `PGOPTIONS`, …), so every inherited one is dropped and the target
+ * comes from the URL alone. With no password the inherited `PGPASSWORD` and `PGPASSFILE` stay, as
+ * `pg` then falls back to them too.
  */
 function psqlInvocation(
   url: string,
@@ -138,10 +144,17 @@ function psqlInvocation(
   inherited: Env = process.env,
 ): PsqlInvocation {
   const { host, port, user, database, password } = pgTarget(url);
-  const env = password === "" ? { ...inherited } : { ...inherited, PGPASSWORD: password };
+  const keptLibpq = password === "" ? ["PGPASSWORD", "PGPASSFILE"] : [];
+  /** Drops every inherited `PG*` variable, the TLS ones (`PGSSLMODE`, `PGSSLROOTCERT`, …) too; test-only. */
+  const kept = Object.fromEntries(
+    Object.entries(inherited).filter(
+      ([name]) => !/^PG/i.test(name) || keptLibpq.includes(name.toUpperCase()),
+    ),
+  );
+  const env = password === "" ? kept : { ...kept, PGPASSWORD: password };
   const query = keptQuery(new URL(url).search);
   const psqlArgs = [...PSQL_FLAGS, "-f", "-"];
-  if (COMPOSE_HOSTS.has(host) && port === COMPOSE_POSTGRES_PORT) {
+  if (isComposeEndpoint(host, port)) {
     return {
       command: "docker",
       args: [
@@ -363,19 +376,32 @@ describe("the psql the runbook tests run", () => {
     }
   });
 
-  it("leaves the inherited PGPASSWORD alone when the URL has no password", () => {
+  it("leaves the inherited PGPASSWORD and PGPASSFILE alone when the URL has no password, and drops every other PG variable", () => {
     for (const url of [
       "postgresql://ticketarena@localhost:55432/runbook_db",
       "postgresql://ticketarena@db.example.test:6543/runbook_db",
     ]) {
       const withInherited = psqlInvocation(url, () => true, {
         PGPASSWORD: "inherited-test-pw",
+        PGPASSFILE: "/tmp/pgpass",
+        PGHOST: "elsewhere.example.test",
+        PgService: "elsewhere",
         OTHER: "kept",
       });
-      expect(withInherited.env).toEqual({ PGPASSWORD: "inherited-test-pw", OTHER: "kept" });
+      expect(withInherited.env).toEqual({
+        PGPASSWORD: "inherited-test-pw",
+        PGPASSFILE: "/tmp/pgpass",
+        OTHER: "kept",
+      });
       const without = psqlInvocation(url, () => true, { OTHER: "kept" });
       expect(without.env).toEqual({ OTHER: "kept" });
     }
+    const withPassword = psqlInvocation(
+      "postgresql://ticketarena:url-test-pw@db.example.test:6543/runbook_db",
+      () => true,
+      { PGPASSFILE: "/tmp/pgpass", PGHOSTADDR: "192.0.2.1", OTHER: "kept" },
+    );
+    expect(withPassword.env).toEqual({ PGPASSWORD: "url-test-pw", OTHER: "kept" });
   });
 
   it("refuses a URL whose server it cannot pick from host and port alone, naming the reason", () => {
@@ -450,6 +476,72 @@ describe("the psql the runbook tests run", () => {
       "pg-connection-string",
     );
     expect(realpathSync(fromHere)).toBe(realpathSync(fromPg));
+  });
+
+  it("runs a local psql on the URL's database even when the parent environment points libpq elsewhere", () => {
+    const misleading = {
+      PGHOSTADDR: "192.0.2.1",
+      PGSERVICE: "runbook-wrong-service",
+      PGDATABASE: "runbook_wrong_database",
+      PGHOST: "runbook-wrong-host.invalid",
+      PGPORT: "6543",
+      PGUSER: "runbook_wrong_user",
+      PGOPTIONS: "-c search_path=runbook_wrong",
+      PGTARGETSESSIONATTRS: "standby",
+    };
+    const fixture = pgTarget(database.url);
+    const onCompose = isComposeEndpoint(fixture.host, fixture.port);
+    // What each path proves. On the compose endpoint (CI), localhost:5432 inside the container is
+    // the fixture's server but not the compose endpoint, so the helper takes its local-psql path,
+    // and that psql runs in the container with exactly the libpq variables the helper hands it,
+    // passed by name so no value lands in docker's argv: this proves the helper's filtering (none of
+    // the misleading variables reaches psql, and the URL alone still reaches the fixture's
+    // database). With a local psql on PATH (any other endpoint) it runs on this machine, as
+    // configured, and also proves libpq precedence there: the URL the helper builds decides the
+    // target on the libpq the operator's own psql uses.
+    const target = new URL(database.url);
+    if (onCompose) {
+      target.port = "5432";
+    }
+    const invocation = psqlInvocation(
+      target.toString(),
+      onCompose ? () => true : localPsqlAvailable,
+      {
+        ...process.env,
+        ...misleading,
+      },
+    );
+    expect(invocation.command).toBe("psql");
+    const libpqVariables = Object.keys(invocation.env).filter((name) => /^PG/i.test(name));
+    const run = onCompose
+      ? spawnSync(
+          "docker",
+          [
+            "compose",
+            "-f",
+            resolve(repoRoot, "docker-compose.yml"),
+            "exec",
+            "-T",
+            ...libpqVariables.flatMap((name) => ["-e", name]),
+            "postgres",
+            invocation.command,
+            ...invocation.args,
+          ],
+          { input: "SELECT current_database();", encoding: "utf8", env: invocation.env },
+        )
+      : spawnSync(invocation.command, invocation.args, {
+          input: "SELECT current_database();",
+          encoding: "utf8",
+          env: invocation.env,
+        });
+
+    expect(run.error).toBeUndefined();
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain(fixture.database);
+    for (const name of libpqVariables) {
+      expect(["PGPASSWORD", "PGPASSFILE"]).toContain(name);
+    }
   });
 
   it("fails, naming the reason, when another endpoint is configured and no psql is on PATH", () => {
@@ -542,334 +634,119 @@ describe("the logical-restore runbook run with the documented psql command", () 
   });
 });
 
-// The point-in-time restore procedure of the consumer-recovery runbook (ADR 0033): its commands
-// must name consumers and scripts that exist, and its coverage query must run on the schema.
+// Ticket 88 ships no point-in-time restore procedure for the identity database: every doc that
+// describes the restore runbooks says so in the same words and links ticket 94, which owns it, and
+// none of them carries the draft procedure's steps. The logical restore, which is supported, takes
+// the apps off the database with commands kept in one place, deployment.md; the other docs link it.
 const RECOVERY_DOC = "docs/messaging/consumer-recovery.md";
-const WORKER = "@ticketarena/worker";
-const RESTORE_CONSUMERS = ["identity-password-reset-request", "notification-password-reset"];
-/**
- * Takes the web app off the database: Vercel has no scale-to-zero and the repo no maintenance mode.
- * The runbook leaves the token to the CLI's VERCEL_TOKEN environment variable, so it never shows in
- * argv (`ps`) or the shell history; the workflow passes the same commands with this flag.
- */
-const TOKEN_FLAG = ' --token="$VERCEL_TOKEN"';
-const WEB_STOP = "vercel env rm DATABASE_URL production --yes";
-const WEB_START = "vercel env add DATABASE_URL production";
-const VERCEL_DEPLOY = [
-  "vercel pull --yes --environment=production",
-  "vercel build --prod",
-  "vercel deploy --prebuilt --prod",
-] as const;
-/** The deploy workflow's `name:`: frozen before the restore, so no push migrates or starts anything. */
-const DEPLOY_WORKFLOW = "Deploy";
-const FREEZE_DEPLOYS = `gh workflow disable ${DEPLOY_WORKFLOW}`;
-const THAW_DEPLOYS = `gh workflow enable ${DEPLOY_WORKFLOW}`;
-
-/** The coverage check of step 2, character for character as the runbook prints it. */
-const COVERAGE_QUERY =
-  `SELECT (SELECT min(e."publishedAt") AT TIME ZONE 'UTC' FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_request_received' AND e."status" = 'PUBLISHED' AND e."publishedAt" >= (now() AT TIME ZONE 'UTC') - interval '14 days' ` +
-  `AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_request_decisions" d WHERE d."requestId" = e."id") ` +
-  `AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_tokens" t WHERE t."id" = e."id")) AS earliest_undecided_published, ` +
-  `(SELECT min(e."publishedAt") AT TIME ZONE 'UTC' FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_requested' AND e."status" = 'PUBLISHED' AND e."publishedAt" >= (now() AT TIME ZONE 'UTC') - interval '14 days' ` +
-  `AND NOT EXISTS (SELECT 1 FROM "notification"."notifications" n WHERE n."dedupeKey" = 'event:' || e."id" AND n."status" = 'SENT')) AS earliest_unmailed_published;`;
-
-/** Where the procedure cannot go on safely, it stops and hands over to ticket 94. */
+const DEPLOYMENT_DOC = "docs/operations/deployment.md";
+const LEARNING_NOTE = "docs/learning/88-password-reset-change-and-sign-out-everywhere.md";
+const PITR_UNSUPPORTED =
+  "Point-in-time restore of the identity database is not supported until ticket 94 is closed; do not start one";
 const TICKET_94 = "../../issues/94-point-in-time-restore-recovery-for-every-consumer.md";
-/** The migration that gives reset requests their snapshot: the restore point must have it. */
-const SNAPSHOT_MIGRATION = "20261218200000_identity_reset_request_snapshot";
-const MIGRATION_CHECK = `SELECT finished_at FROM "_prisma_migrations" WHERE migration_name = '${SNAPSHOT_MIGRATION}' AND finished_at IS NOT NULL AND rolled_back_at IS NULL;`;
-/** The recovery checkout must hold the runbooks and the reset consumers the steps run. */
-const SOURCE_CHECK =
-  "test -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql && test -f packages/db/prisma/runbooks/restore-revoke-sessions.sql && " +
-  `grep -q 'consumer: "identity-password-reset-request"' apps/worker/src/consumers.ts && grep -q 'consumer: "notification-password-reset"' apps/worker/src/consumers.ts && echo ok`;
-const PRODUCTION_WORKTREE = "git worktree add ../ticketarena-production-web <commit>";
-/** The pulled `.vercel/` (with the production env file) is untracked, so it goes before the worktree. */
-const PRODUCTION_WORKTREE_REMOVAL =
-  "rm -rf ../ticketarena-production-web/.vercel && git worktree remove ../ticketarena-production-web";
-/** Stated once in step 1; the re-check's undo, step 4's back-out and step 7 each end with it. */
-const CLEANUP_RULE = "Every exit path ends with the cleanup";
-const CLEANUP_REFUSED = "git -C ../ticketarena-production-web status";
-/** Checked before anything stops: a missing stream has no bootstrap here. */
-const STREAM_CHECK = "nats stream info TICKETARENA --json";
-/**
- * The web logger's exact lines for a password write, as they appear in a JSON log line: matched
- * with their quotes, so "password reset request recorded" or "sign-in refused: the password
- * changed meanwhile" never match. The intent line is logged inside the transaction, before the
- * commit, so a function killed after the commit still leaves one.
- */
-const WEB_LOGGER_NAME = "web";
-const PASSWORD_WRITE_MESSAGES = [
+/** Steps of the PITR draft that now lives in ticket 94; no doc but deployment.md may carry them. */
+const PROCEDURE_MARKERS = [
+  "nats stream info",
+  "vercel pull",
+  "vercel env rm",
+  "\\copy",
+  "consumer:recover --consumer identity-password-reset-request",
   "password write committing",
-  "password reset",
-  "password changed",
-] as const;
-/** Step 4 goes on only when no reset row of the window is still PUBLISHED. */
-const REPUBLISH_CHECK =
-  `SELECT count(*) AS unmoved_rows FROM "identity"."outbox_events" WHERE "status" = 'PUBLISHED' AND "eventType" IN ('user.password_reset_request_received', 'user.password_reset_requested') ` +
-  `AND "publishedAt" >= '<the same --from>'::timestamptz AT TIME ZONE 'UTC';`;
+  "outbox:republish --service identity",
+];
+/**
+ * Commands of the apps' stop and start that only deployment.md's logical-restore subsection carries;
+ * consumer-recovery.md keeps its own general worker stop and `--ignore-ack-floor` replay.
+ */
+const STOP_MARKERS = ["fly scale count 0", "gh workflow disable", "--ignore-ack-floor"];
+const LOGICAL_RESTORE_SHUTDOWN =
+  "../operations/deployment.md#taking-the-apps-off-the-database-for-a-logical-restore";
+const PASSWORD_TO_PSQL = "../operations/deployment.md#passing-the-database-password-to-psql";
+/** What must hold for a doc: the statement in English (none for the Hungarian note), and markers. */
+const PITR_CHECKS: ReadonlyArray<{
+  doc: string;
+  statement: boolean;
+  forbidden: readonly string[];
+}> = [
+  { doc: DOCS[0] ?? "", statement: true, forbidden: [...PROCEDURE_MARKERS, ...STOP_MARKERS] },
+  { doc: DOCS[1] ?? "", statement: true, forbidden: [...PROCEDURE_MARKERS, ...STOP_MARKERS] },
+  { doc: RECOVERY_DOC, statement: true, forbidden: PROCEDURE_MARKERS },
+  { doc: LEARNING_NOTE, statement: false, forbidden: [...PROCEDURE_MARKERS, ...STOP_MARKERS] },
+  { doc: DEPLOYMENT_DOC, statement: true, forbidden: ["password write committing"] },
+];
 
-function restoreProcedure(): string {
-  const text = readFileSync(resolve(repoRoot, RECOVERY_DOC), "utf8");
-  const start = text.indexOf("### After a point-in-time restore of Postgres");
-  const end = text.indexOf("## 3. Beyond the stream", start);
-  expect(start).toBeGreaterThanOrEqual(0);
-  expect(end).toBeGreaterThan(start);
-  return text.slice(start, end);
+function docText(doc: string): string {
+  return readFileSync(resolve(repoRoot, doc), "utf8").replace(/\s+/g, " ");
 }
 
-describe("the point-in-time restore procedure", () => {
-  it("gives commands whose consumers and scripts exist in the worker", () => {
-    const procedure = restoreProcedure();
-    for (const consumer of RESTORE_CONSUMERS) {
-      expect(procedure).toContain(
-        `pnpm --filter ${WORKER} consumer:recover --consumer ${consumer} --ignore-ack-floor`,
-      );
-    }
-    expect(procedure).toContain(
-      `pnpm --filter ${WORKER} outbox:republish --service identity --from `,
-    );
-    expect(procedure).toContain(
-      `pnpm --filter ${WORKER} outbox:requeue --service identity --id <outbox id> --operator <your name> --reason "<what you fixed>"`,
-    );
-    expect(procedure).toContain("fly scale count 0 --app ticketarena-worker");
-    expect(procedure).toContain("fly scale count 1 --app ticketarena-worker");
-    expect(procedure).toContain(COVERAGE_QUERY);
-
-    // Deploys are frozen and both apps come off the database before the restore and its runbooks,
-    // and come back after them, deploys last; the web app's redeploy is the deploy workflow's own
-    // install steps and three commands, with the token left to the environment.
-    const runbooks = procedure.indexOf(TOKEN_COMMAND);
-    for (const stop of [FREEZE_DEPLOYS, WEB_STOP, "fly scale count 0 --app ticketarena-worker"]) {
-      expect(procedure.indexOf(stop)).toBeGreaterThanOrEqual(0);
-      expect(procedure.indexOf(stop)).toBeLessThan(runbooks);
-    }
-    for (const start of [WEB_START, "fly scale count 1 --app ticketarena-worker"]) {
-      expect(procedure.lastIndexOf(start)).toBeGreaterThan(runbooks);
-      expect(procedure.lastIndexOf(THAW_DEPLOYS)).toBeGreaterThan(procedure.lastIndexOf(start));
-    }
-    const workflow = readFileSync(resolve(repoRoot, ".github/workflows/deploy.yml"), "utf8");
-    expect(workflow).toMatch(new RegExp(`^name: ${DEPLOY_WORKFLOW}$`, "m"));
-    for (const command of VERCEL_DEPLOY) {
-      expect(procedure).toContain(command);
-      expect(workflow).toContain(`${command}${TOKEN_FLAG}`);
-    }
-    for (const command of [WEB_STOP, WEB_START, ...VERCEL_DEPLOY]) {
-      expect(procedure).not.toContain(`${command} --token`);
-    }
-    const vercelInstall = /^\s*(npm install --global vercel@\S+)$/m.exec(workflow)?.[1];
-    expect(vercelInstall).toBeDefined();
-    for (const install of ["pnpm install --frozen-lockfile", `${vercelInstall}`]) {
-      expect(workflow).toContain(install);
-      expect(procedure.indexOf(install)).toBeGreaterThanOrEqual(0);
-      expect(procedure.indexOf(install)).toBeLessThan(procedure.indexOf(WEB_STOP));
-    }
-
-    const consumers = readFileSync(resolve(repoRoot, "apps/worker/src/consumers.ts"), "utf8");
-    for (const consumer of RESTORE_CONSUMERS) {
-      expect(consumers).toContain(`consumer: "${consumer}"`);
-    }
-    const workerPackage: unknown = JSON.parse(
-      readFileSync(resolve(repoRoot, "apps/worker/package.json"), "utf8"),
-    );
-    expect(workerPackage).toMatchObject({
-      name: WORKER,
-      scripts: {
-        "consumer:recover": expect.any(String),
-        "outbox:republish": expect.any(String),
-        "outbox:requeue": expect.any(String),
-      },
-    });
-  });
-
-  it("stops and points to ticket 94 wherever it cannot go on safely", () => {
-    const procedure = restoreProcedure();
-    const step = (n: number) => procedure.indexOf(`\n${n}. **`);
-    const stops = (from: number, to: number) => {
-      const text = procedure.slice(from, to);
-      expect(text).toMatch(/stop\s+here/);
-      expect(text).toContain(TICKET_94);
-    };
-
-    // Before anything stops, every stop whose facts are known in advance: the recovery source, the
-    // restore point's schema, the stream, and the web app's logs since the restore point.
-    const preCheck = procedure.slice(0, step(1));
-    for (const check of [SOURCE_CHECK, MIGRATION_CHECK, STREAM_CHECK]) {
-      expect(preCheck.indexOf(check)).toBeGreaterThan(0);
-    }
-    expect(preCheck).toContain(`"name":"${WEB_LOGGER_NAME}"`);
-    for (const message of PASSWORD_WRITE_MESSAGES) {
-      expect(preCheck).toContain(`"msg":"${message}"`);
-    }
-    expect(preCheck).toContain("runtime-log retention");
-    // The columns are prisma's own, read the same way by reset-request-migrations.test.ts.
-    expect(existsSync(resolve(repoRoot, "packages/db/prisma/migrations", SNAPSHOT_MIGRATION))).toBe(
+describe("the point-in-time restore of the identity database", () => {
+  it("is stated unsupported until ticket 94 in every doc that mentioned it, with no procedure steps left", () => {
+    expect(existsSync(resolve(repoRoot, "issues", TICKET_94.replace("../../issues/", "")))).toBe(
       true,
     );
-    expect(procedure.indexOf(FREEZE_DEPLOYS)).toBeGreaterThan(step(1));
-    stops(procedure.indexOf(MIGRATION_CHECK), step(1));
-    // The old web deploys from its own worktree; the recovery checkout never changes.
-    expect(procedure).toContain(PRODUCTION_WORKTREE);
-    expect(procedure).not.toContain("git checkout");
-
-    // The logs are checked again from the pre-check up to the moment just before the restore,
-    // across every deployment of the project, and the stream once more.
-    const step1 = procedure.slice(step(1), step(2));
-    const recheck = step1.indexOf("Re-check, immediately before the restore");
-    expect(recheck).toBeGreaterThan(0);
-    expect(step1.indexOf("all of the project's deployments", recheck)).toBeGreaterThan(recheck);
-    expect(step1.indexOf(STREAM_CHECK, recheck)).toBeGreaterThan(recheck);
-    expect(step1.indexOf("Only then restore")).toBeGreaterThan(recheck);
-    stops(step(1) + recheck, step(2));
-    // Vercel's log view lags: the re-check waits before it reads the logs.
-    expect(step1.slice(recheck)).toMatch(/wait 5 minutes/);
-    // The pulled production env file goes on every exit path, by one rule stated once in step 1.
-    const cleanup = step1.indexOf(CLEANUP_RULE);
-    expect(cleanup).toBeGreaterThan(step1.indexOf(PRODUCTION_WORKTREE));
-    expect(cleanup).toBeLessThan(recheck);
-    expect(step1.indexOf(PRODUCTION_WORKTREE_REMOVAL)).toBeGreaterThan(cleanup);
-    expect(step1.indexOf(CLEANUP_REFUSED)).toBeGreaterThan(cleanup);
-    expect(procedure.split(PRODUCTION_WORKTREE_REMOVAL)).toHaveLength(2);
-    expect(step1.slice(recheck)).toMatch(/end\s+with\s+the\s+cleanup/);
-    const step7 = procedure.slice(step(7), procedure.indexOf("The worker goes first", step(7)));
-    expect(step7).toMatch(/end\s+with\s+step\s+1's\s+cleanup/);
-    // After the restore nothing stops on a fact that was known before it: no write-back of a
-    // password, and no stream check, in steps 2 and 3.
-    for (const after of [procedure.slice(step(2), step(3)), procedure.slice(step(3), step(4))]) {
-      expect(after).not.toMatch(/stop\s+here/);
-    }
-    for (const removed of ["\\copy", "PRE_RESTORE_URL", "pre-restore-hashes", "revived password"]) {
-      expect(procedure).not.toContain(removed);
-    }
-    const step3 = procedure.slice(step(3), step(4));
-    // first_ts is a hint only; the window is always re-published, then verified.
-    expect(step3).toContain("never skips step 4");
-    expect(step3).not.toContain("covers both when");
-    // A row in the 14-day window's first minutes never yields a --from the script refuses.
-    expect(step3).toMatch(/now\s+minus\s+14\s+days\s+plus\s+5\s+minutes/);
-    const step4 = procedure.slice(step(4), step(5));
-    expect(step4).toContain(REPUBLISH_CHECK);
-    // A --from past the 14-day boundary stops; no retry with the start the error names.
-    stops(step(4), step(5));
-    expect(step4).not.toContain("pass that");
-    expect(step4).toContain("Do not run it again with the start the error names");
-    // The one stop after the restore backs out to the state before it: in place, to Neon's backup
-    // branch, with the restore runbooks run on it before any app points at it; and the back-out
-    // ends with the cleanup before the paragraph that goes on.
-    expect(step4).toContain("Back out");
-    expect(step4).toContain("pre-restore");
-    const backOut = step4.slice(
-      step4.indexOf("Back out"),
-      step4.indexOf("That ends the back-out."),
-    );
-    expect(backOut).toContain("Neon's automatic backup branch");
-    for (const runbook of ["restore-invalidate-reset-tokens.sql", "restore-revoke-sessions.sql"]) {
-      expect(backOut.indexOf(runbook)).toBeGreaterThan(0);
-      expect(backOut.indexOf(runbook)).toBeLessThan(backOut.indexOf("Then point the apps back"));
-    }
-    expect(backOut).toMatch(/end\s+with\s+step\s+1's\s+cleanup/);
-    expect(step4.indexOf("Otherwise, go on only when the script exited 0")).toBeGreaterThan(
-      step4.indexOf("That ends the back-out."),
-    );
-    expect(step4.indexOf(REPUBLISH_CHECK)).toBeGreaterThan(
-      step4.indexOf("Otherwise, go on only when the script exited 0"),
-    );
-  });
-
-  it("stops on the exact lines the web app logs for a password write", () => {
-    const logger = readFileSync(resolve(repoRoot, "apps/web/src/server/logger.ts"), "utf8");
-    expect(logger).toContain(`name: "${WEB_LOGGER_NAME}"`);
-    const service = readFileSync(
-      resolve(repoRoot, "apps/web/src/server/identity/password-reset.ts"),
-      "utf8",
-    );
-    for (const message of PASSWORD_WRITE_MESSAGES) {
-      expect(service).toMatch(
-        new RegExp(`logger\\.info\\(\\{ userId(: [\\w.]+)? \\}, "${message}"\\)`),
-      );
+    for (const { doc, statement, forbidden } of PITR_CHECKS) {
+      const text = docText(doc);
+      if (statement) {
+        expect(text, doc).toContain(PITR_UNSUPPORTED);
+      }
+      expect(text, doc).toContain(`(${TICKET_94})`);
+      for (const marker of forbidden) {
+        expect(text, `${doc}: ${marker}`).not.toContain(marker);
+      }
     }
   });
 
-  const schemaCheck = setupTestDatabase();
-
-  it("runs its re-publish check on the migrated schema: 0 only once no row of the window is PUBLISHED", async () => {
-    const db = new pg.Client({ connectionString: schemaCheck.url });
-    await db.connect();
-    try {
-      const from = new Date(Date.now() - 3_600_000);
-      await db.query(
-        `INSERT INTO identity.outbox_events (id, "aggregateType", "aggregateId", "eventType", payload, status, "publishedAt")
-         VALUES ('51000000-0000-4000-8000-000000000001', 'password_reset_request', 'r', 'user.password_reset_requested', '{}', 'PUBLISHED', $1::timestamptz AT TIME ZONE 'UTC')`,
-        [new Date(from.getTime() + 60_000).toISOString()],
-      );
-      const check = REPUBLISH_CHECK.replace("<the same --from>", from.toISOString());
-      expect((await db.query(check)).rows).toEqual([{ unmoved_rows: "1" }]);
-      await db.query(`UPDATE identity.outbox_events SET status = 'PENDING', "publishedAt" = NULL`);
-      expect((await db.query(check)).rows).toEqual([{ unmoved_rows: "0" }]);
-    } finally {
-      await db.end();
+  it("leaves the logical restore's app shutdown and bring-back in deployment.md alone, linked from its steps", () => {
+    const deployment = docText(DEPLOYMENT_DOC);
+    for (const step of [
+      "### Taking the apps off the database for a logical restore",
+      "gh workflow disable Deploy",
+      "fly scale count 0 --app ticketarena-worker",
+      "git worktree add ../ticketarena-production-web <commit>",
+      "vercel env rm DATABASE_URL production --yes",
+      "vercel env add DATABASE_URL production",
+      "fly scale count 1 --app ticketarena-worker",
+      "gh workflow enable Deploy",
+      "rm -rf ../ticketarena-production-web/.vercel && git worktree remove ../ticketarena-production-web",
+      "git -C ../ticketarena-production-web status",
+      "Earlier deployments keep their own `DATABASE_URL`",
+      "Skew Protection",
+      "rotate the old cluster's database credentials",
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
+      "SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
+      "read -rs OLD_PGPASSWORD",
+      `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free URL>" -X -c 'SELECT 1'`,
+      "Rotating the old cluster's credentials and then terminating every other session of the role before the dump (step 4) closes that; rotation alone does not",
+      "`fly scale count 1` is what starts the worker",
+      'at any step of "Take the apps off" (a failed `vercel build` or deploy included)',
+      "Not verified on a real deployment",
+    ]) {
+      expect(deployment, step).toContain(step);
+    }
+    for (const doc of [...DOCS, LEARNING_NOTE]) {
+      expect(docText(doc), doc).toContain(`(${LOGICAL_RESTORE_SHUTDOWN})`);
     }
   });
 
-  const restored = setupTestDatabase();
-
-  it("finds the earliest undecided request and unmailed link inside the 14-day window, as instants", async () => {
-    const db = new pg.Client({ connectionString: restored.url });
-    await db.connect();
-    try {
-      const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000);
-      const event = async (id: string, eventType: string, publishedAt: Date) => {
-        await db.query(
-          `INSERT INTO identity.outbox_events (id, "aggregateType", "aggregateId", "eventType", payload, status, "publishedAt")
-           VALUES ($1::uuid, 'password_reset_request', $1::text, $2, '{}', 'PUBLISHED', $3::timestamptz AT TIME ZONE 'UTC')`,
-          [id, eventType, publishedAt.toISOString()],
-        );
-      };
-      const mailRecord = async (eventId: string, status: "PENDING" | "SENT") => {
-        await db.query(
-          `INSERT INTO notification.notifications (id, "sourceEventId", "dedupeKey", channel, recipient, template, status, "createdAt")
-           VALUES (gen_random_uuid(), $1::text, 'event:' || $1::text, 'EMAIL', 'user@example.com', 'password-reset', $2, now())`,
-          [eventId, status],
-        );
-      };
-      const intake = "user.password_reset_request_received";
-      const mail = "user.password_reset_requested";
-      const undecided = hoursAgo(2);
-      const unmailed = hoursAgo(3);
-
-      await event("50000000-0000-4000-8000-000000000001", intake, undecided);
-      // Older than the republish tool's window: covered by "Beyond the 14 days", not by the query.
-      await event("50000000-0000-4000-8000-000000000002", intake, hoursAgo(15 * 24));
-      await event("50000000-0000-4000-8000-000000000003", intake, hoursAgo(5));
-      await db.query(
-        `INSERT INTO identity.password_reset_request_decisions ("requestId", outcome, "decidedAt")
-         VALUES ('50000000-0000-4000-8000-000000000003', 'no_account', now())`,
-      );
-      await event("50000000-0000-4000-8000-000000000004", mail, hoursAgo(4));
-      await mailRecord("50000000-0000-4000-8000-000000000004", "SENT");
-      // A PENDING record is not a sent mail: it still needs its event.
-      await event("50000000-0000-4000-8000-000000000005", mail, unmailed);
-      await mailRecord("50000000-0000-4000-8000-000000000005", "PENDING");
-      await event("50000000-0000-4000-8000-000000000006", mail, hoursAgo(1));
-      await event("50000000-0000-4000-8000-000000000007", mail, hoursAgo(16 * 24));
-
-      const { rows } = await db.query(COVERAGE_QUERY);
-      expect(rows).toEqual([
-        { earliest_undecided_published: undecided, earliest_unmailed_published: unmailed },
-      ]);
-      const types = await db.query(
-        `SELECT pg_typeof(q.earliest_undecided_published)::text AS undecided, pg_typeof(q.earliest_unmailed_published)::text AS unmailed FROM (${COVERAGE_QUERY.slice(0, -1)}) q`,
-      );
-      expect(types.rows).toEqual([
-        { undecided: "timestamp with time zone", unmailed: "timestamp with time zone" },
-      ]);
-    } finally {
-      await db.end();
+  it("keeps the database password out of psql's argv, in deployment.md and linked from the runbooks' docs", () => {
+    const deployment = docText(DEPLOYMENT_DOC);
+    for (const step of [
+      "#### Passing the database password to psql",
+      "**password-free** `DATABASE_URL`",
+      "shows in `ps`",
+      "read -rs PGPASSWORD && export PGPASSWORD",
+      "unset PGPASSWORD",
+    ]) {
+      expect(deployment, step).toContain(step);
+    }
+    for (const doc of [...DOCS, RECOVERY_DOC]) {
+      expect(docText(doc), doc).toContain(`(${PASSWORD_TO_PSQL})`);
     }
   });
 });
 
-// The reset-token runbook both restore procedures run before the apps start (ADR 0033): a restore
-// brings back `usedAt` and `invalidatedAt` as of the restore point, so every link still usable
+// The reset-token runbook, a building block run before the apps start (ADR 0033): a restore brings
+// back `usedAt` and `invalidatedAt` as of the restore point, so every link still usable
 // then is invalidated and its user requests a new one.
 const TOKEN_RUNBOOK = "packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql";
 const tokenRunbook = readFileSync(resolve(repoRoot, TOKEN_RUNBOOK), "utf8");
@@ -878,14 +755,13 @@ const TOKEN_COMMAND = `psql "$DATABASE_URL" ${PSQL_FLAGS.join(" ")} -f ${TOKEN_R
 const USABLE_TOKENS_QUERY = `SELECT count(*) AS usable_reset_tokens FROM "identity"."password_reset_tokens" WHERE "usedAt" IS NULL AND "invalidatedAt" IS NULL AND "expiresAt" > now();`;
 
 describe("the reset-token runbook after a restore", () => {
-  it("is the SQL the restore procedures link, run with the command and checked with the query they give", () => {
+  it("is the SQL the docs link, run with the command and checked with the query they give", () => {
     for (const doc of [...DOCS, RECOVERY_DOC]) {
       const text = readFileSync(resolve(repoRoot, doc), "utf8");
       expect(text).toContain(`prisma/runbooks/restore-invalidate-reset-tokens.sql`);
       expect(text).toContain(TOKEN_COMMAND);
       expect(text).toContain(USABLE_TOKENS_QUERY);
     }
-    expect(restoreProcedure()).toContain(TOKEN_COMMAND);
     expect(tokenRunbook).toContain(TOKEN_COMMAND);
     expect(tokenRunbook).toContain(`--   ${USABLE_TOKENS_QUERY}`);
   });
@@ -952,7 +828,7 @@ describe("the reset-token runbook after a restore", () => {
   });
 });
 
-// The session runbook both restore procedures run in the same step as the token runbook: a restore
+// The session runbook, run in the same step as the token runbook: a restore
 // brings back every session revoked after the restore point (a sign-out everywhere, and the
 // revocations of a password reset or change), so every live session is revoked and its user signs
 // in again. A revoked session is refused like any other (`a revoked ta_auth is a guest`,
@@ -964,14 +840,13 @@ const SESSION_COMMAND = `psql "$DATABASE_URL" ${PSQL_FLAGS.join(" ")} -f ${SESSI
 const LIVE_SESSIONS_QUERY = `SELECT count(*) AS live_user_sessions FROM "identity"."user_sessions" WHERE "revokedAt" IS NULL AND "expiresAt" > now();`;
 
 describe("the session runbook after a restore", () => {
-  it("is the SQL the restore procedures link, run with the command and checked with the query they give", () => {
+  it("is the SQL the docs link, run with the command and checked with the query they give", () => {
     for (const doc of [...DOCS, RECOVERY_DOC]) {
       const text = readFileSync(resolve(repoRoot, doc), "utf8");
       expect(text).toContain("prisma/runbooks/restore-revoke-sessions.sql");
       expect(text).toContain(SESSION_COMMAND);
       expect(text).toContain(LIVE_SESSIONS_QUERY);
     }
-    expect(restoreProcedure()).toContain(SESSION_COMMAND);
     expect(sessionRunbook).toContain(SESSION_COMMAND);
     expect(sessionRunbook).toContain(`--   ${LIVE_SESSIONS_QUERY}`);
     expect(sessionRunbook).toMatch(/^BEGIN;$/m);

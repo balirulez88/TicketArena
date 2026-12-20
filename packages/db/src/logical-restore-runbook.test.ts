@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { parse } from "pg-connection-string";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // The logical-restore runbook of ADR 0033, run exactly as the docs link it, on a migrated database
 // holding one request of each kind the runbook must tell apart.
@@ -117,10 +117,28 @@ function pgTarget(url: string): PgTarget {
   if (!config.database) {
     throw new Error("TEST_DATABASE_URL names no database in its path");
   }
+  // Where the URL leaves out the host, port or user, pg fills them in from PGHOST, PGPORT, PGUSER
+  // and its own defaults when the fixture's client is built. The helper drops those variables for
+  // psql, so it writes the values pg's client settles on, read from an unconnected client, never a
+  // guess of its own that could send the mutating SQL to another server.
+  const effective = new pg.Client({ connectionString: url });
+  // psqlUrl writes host and user into the URL's authority, where a socket directory is not a host
+  // and an empty user leaves libpq to pick its own; either could reach another server or role.
+  if (effective.host.startsWith("/")) {
+    throw new Error(
+      `TEST_DATABASE_URL names a Unix socket (${effective.host}); the runbook tests need a TCP host and port`,
+    );
+  }
+  const user = effective.user ?? "";
+  if (user === "") {
+    throw new Error(
+      "TEST_DATABASE_URL names no user, and pg found none in PGUSER or the OS user; give one in the URL",
+    );
+  }
   return {
-    host,
-    port: config.port || "5432",
-    user: config.user ?? "",
+    host: effective.host,
+    port: String(effective.port),
+    user,
     database: config.database,
     password: config.password ?? "",
   };
@@ -544,6 +562,66 @@ describe("the psql the runbook tests run", () => {
     }
   });
 
+  it("targets the host, port, user and database pg uses when the URL leaves them to PGHOST, PGPORT and PGUSER", () => {
+    vi.stubEnv("PGHOST", "db.example.test");
+    vi.stubEnv("PGPORT", "6543");
+    vi.stubEnv("PGUSER", "ticketarena");
+    try {
+      const invocation = psqlInvocation("postgresql:///runbook_db", () => true, {});
+      expect(invocation.command).toBe("psql");
+      expect(invocation.args[0]).toBe("postgresql://ticketarena@db.example.test:6543/runbook_db");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("runs the runbook psql on the fixture's database when TEST_DATABASE_URL omits the port and PGPORT supplies it", async () => {
+    const fixture = new URL(database.url);
+    const withoutPort = new URL(database.url);
+    withoutPort.port = "";
+    vi.stubEnv("PGPORT", fixture.port);
+    try {
+      // The fixture's own pg client, given the port-less URL, reaches the fixture's server.
+      const db = new pg.Client({ connectionString: withoutPort.toString() });
+      await db.connect();
+      await db.end();
+
+      const run = psqlRunbook(withoutPort.toString(), "SELECT current_database();");
+
+      expect(run.error).toBeUndefined();
+      expect(run.stderr).toBe("");
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain(fixture.pathname.slice(1));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("refuses a URL whose host is a Unix socket directory, naming the reason", () => {
+    expect(() =>
+      psqlInvocation(
+        "postgresql://ticketarena@localhost:5432/runbook_db?host=/var/run/postgresql",
+        () => true,
+        {},
+      ),
+    ).toThrow(/TEST_DATABASE_URL names a Unix socket \(\/var\/run\/postgresql\)/);
+  });
+
+  it("refuses a URL for which pg settles on no user, naming the reason", () => {
+    // pg falls back to PGUSER, then to the OS user it read when it loaded; both stand empty here.
+    const osUser = pg.defaults.user;
+    vi.stubEnv("PGUSER", "");
+    pg.defaults.user = "";
+    try {
+      expect(() =>
+        psqlInvocation("postgresql://db.example.test:6543/runbook_db", () => true, {}),
+      ).toThrow(/TEST_DATABASE_URL names no user, and pg found none in PGUSER or the OS user/);
+    } finally {
+      pg.defaults.user = osUser;
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("fails, naming the reason, when another endpoint is configured and no psql is on PATH", () => {
     expect(() =>
       psqlInvocation("postgresql://ticketarena:x@localhost:5433/runbook_db", () => false),
@@ -654,11 +732,21 @@ const PROCEDURE_MARKERS = [
   "password write committing",
   "outbox:republish --service identity",
 ];
+/** Commands of the logical restore's app shutdown that only deployment.md's subsection carries. */
+const LOGICAL_RESTORE_ONLY_MARKERS = ["gh workflow disable", "read -rs WORKER_URL"];
 /**
- * Commands of the apps' stop and start that only deployment.md's logical-restore subsection carries;
- * consumer-recovery.md keeps its own general worker stop and `--ignore-ack-floor` replay.
+ * Worker stops that belong to the operations docs: deployment.md and consumer-recovery.md both stop
+ * the worker's machine for a recovery, and consumer-recovery.md keeps its `--ignore-ack-floor`
+ * replay; the restore runbooks' other docs link them instead.
  */
-const STOP_MARKERS = ["fly scale count 0", "gh workflow disable", "--ignore-ack-floor"];
+const WORKER_STOP_MARKERS = ["fly machine stop", "--ignore-ack-floor"];
+/** Scaling the worker to zero destroys its one machine, so no doc stops it that way. */
+const SCALE_TO_ZERO_MARKERS = ["fly scale count 0"];
+const STOP_MARKERS = [
+  ...LOGICAL_RESTORE_ONLY_MARKERS,
+  ...WORKER_STOP_MARKERS,
+  ...SCALE_TO_ZERO_MARKERS,
+];
 const LOGICAL_RESTORE_SHUTDOWN =
   "../operations/deployment.md#taking-the-apps-off-the-database-for-a-logical-restore";
 const PASSWORD_TO_PSQL = "../operations/deployment.md#passing-the-database-password-to-psql";
@@ -670,9 +758,22 @@ const PITR_CHECKS: ReadonlyArray<{
 }> = [
   { doc: DOCS[0] ?? "", statement: true, forbidden: [...PROCEDURE_MARKERS, ...STOP_MARKERS] },
   { doc: DOCS[1] ?? "", statement: true, forbidden: [...PROCEDURE_MARKERS, ...STOP_MARKERS] },
-  { doc: RECOVERY_DOC, statement: true, forbidden: PROCEDURE_MARKERS },
+  {
+    doc: RECOVERY_DOC,
+    statement: true,
+    forbidden: [
+      ...PROCEDURE_MARKERS,
+      ...LOGICAL_RESTORE_ONLY_MARKERS,
+      ...SCALE_TO_ZERO_MARKERS,
+      "fly scale count 1",
+    ],
+  },
   { doc: LEARNING_NOTE, statement: false, forbidden: [...PROCEDURE_MARKERS, ...STOP_MARKERS] },
-  { doc: DEPLOYMENT_DOC, statement: true, forbidden: ["password write committing"] },
+  {
+    doc: DEPLOYMENT_DOC,
+    statement: true,
+    forbidden: ["password write committing", ...SCALE_TO_ZERO_MARKERS],
+  },
 ];
 
 function docText(doc: string): string {
@@ -701,30 +802,105 @@ describe("the point-in-time restore of the identity database", () => {
     for (const step of [
       "### Taking the apps off the database for a logical restore",
       "gh workflow disable Deploy",
-      "fly scale count 0 --app ticketarena-worker",
       "git worktree add ../ticketarena-production-web <commit>",
       "vercel env rm DATABASE_URL production --yes",
       "vercel env add DATABASE_URL production",
-      "fly scale count 1 --app ticketarena-worker",
       "gh workflow enable Deploy",
       "rm -rf ../ticketarena-production-web/.vercel && git worktree remove ../ticketarena-production-web",
       "git -C ../ticketarena-production-web status",
       "Earlier deployments keep their own `DATABASE_URL`",
       "Skew Protection",
-      "rotate the old cluster's database credentials",
       "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
       "SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
       "read -rs OLD_PGPASSWORD",
       `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free URL>" -X -c 'SELECT 1'`,
-      "Rotating the old cluster's credentials and then terminating every other session of the role before the dump (step 4) closes that; rotation alone does not",
-      "`fly scale count 1` is what starts the worker",
       'at any step of "Take the apps off" (a failed `vercel build` or deploy included)',
       "Not verified on a real deployment",
     ]) {
       expect(deployment, step).toContain(step);
     }
+  });
+
+  it("takes the dump only once every app writer is proven stopped: each app role rotated, the old password refused, no other session left", () => {
+    const deployment = docText(DEPLOYMENT_DOC);
+    for (const step of [
+      "4. Prove that every app writer has stopped. Mandatory:",
+      "the web app's pooled `DATABASE_URL`, the worker's direct `DATABASE_URL` and the deploy workflow's `DATABASE_URL_UNPOOLED`",
+      "If they name different roles, do 1 to 4 below for each of them",
+      "Reset the role's password (Neon console → Roles → Reset password).",
+      "psql must fail with a password authentication error.",
+      "Take the dump only when, for every role, the old password is refused and this returns 0.",
+      "If either check cannot be shown, do not take the dump: stop here and follow **If you stop** below.",
+      "A write through such a deployment after the dump would land on the old cluster and be lost; step 4 is what proves none can happen",
+      "SELECT usename, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY usename;",
+      "Every role in the result other than the operator's must be one of the app roles that 1 to 4 cover, or have a written explanation of why it cannot write to the database; otherwise stop here",
+      "A Vercel Preview or Development scope `DATABASE_URL` that points at this database is a writer too.",
+      "Read the role of each URL from the Neon console's connection details or from the setup record; Fly and GitHub secrets cannot be read back.",
+      "Run all of step 4 before opening any other session for the dump: 3 also ends the operator's other sessions of the same role.",
+      "When `pg_dump` finishes, run the count of 4 again: it must still return 0. If it does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid and repeat step 4",
+      "If removing it failed, you stopped at step 3, before step 4 could reset a password: the current deployment still has its `DATABASE_URL` and nothing is needed;",
+    ]) {
+      expect(deployment, step).toContain(step);
+    }
+    for (const stale of [
+      "Recommended: rotate",
+      "with its new password if you rotated it",
+      "only if the password was rotated",
+      "nothing is needed unless step 4 reset the password",
+    ]) {
+      expect(deployment, stale).not.toContain(stale);
+    }
+  });
+
+  it("stops and starts the worker's one machine, never scaling it to zero, and gives it a URL that authenticates before it starts", () => {
+    const deployment = docText(DEPLOYMENT_DOC);
+    const section = deployment.slice(
+      deployment.indexOf("### Taking the apps off the database for a logical restore"),
+      deployment.indexOf("#### Passing the database password to psql"),
+    );
+    for (const step of [
+      "fly machine list --app ticketarena-worker --json",
+      "fly machine stop <machine id> --app ticketarena-worker",
+      "fly machine start <machine id> --app ticketarena-worker",
+      "fly machine status <machine id> --app ticketarena-worker",
+      "(https://fly.io/docs/launch/scale-count/#scale-to-zero-and-back-up)",
+      "fly secrets import --stage --app ticketarena-worker",
+      "fly secrets deploy --app ticketarena-worker",
+      "`worker listening`",
+      "`password authentication failed`",
+      "the old cluster's direct URL with the password step 4 set",
+      "read -rs WORKER_URL",
+      `printf 'DATABASE_URL=%s\\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker; unset WORKER_URL`,
+      "(the same `read -rs WORKER_URL` and `printf` form)",
+      `printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production; unset WEB_URL`,
+      `printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED; unset DEPLOY_URL`,
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    // A URL with its password is never typed into a prompt that echoes it.
+    expect(section).not.toContain("type it, then Enter and Ctrl-D");
+    expect(section).not.toContain("(prompts for the new direct URL)");
+    expect(section).not.toContain("fly scale count 0");
+    expect(section).not.toContain("fly scale count 1");
+    expect(section).not.toContain("DATABASE_URL` is unchanged");
     for (const doc of [...DOCS, LEARNING_NOTE]) {
       expect(docText(doc), doc).toContain(`(${LOGICAL_RESTORE_SHUTDOWN})`);
+    }
+  });
+
+  it("stops the worker's machine for a consumer recovery too, never scaling it to zero", () => {
+    for (const doc of [DEPLOYMENT_DOC, RECOVERY_DOC]) {
+      const text = docText(doc);
+      for (const step of [
+        "fly machine list --app ticketarena-worker --json",
+        "fly machine stop <machine id> --app ticketarena-worker",
+        "fly machine start <machine id> --app ticketarena-worker",
+        "scaling to zero destroys the machine, and scaling back up has none left to clone",
+      ]) {
+        expect(text, `${doc}: ${step}`).toContain(step);
+      }
+      expect(text, doc).not.toContain("fly scale count 0");
+      expect(text, doc).not.toContain("scale it back to 1");
     }
   });
 

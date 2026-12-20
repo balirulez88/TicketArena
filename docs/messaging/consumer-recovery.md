@@ -17,8 +17,11 @@ or when you must move its start, for example to replay a dead-lettered message.
 
 ## 1. Stop the consumer
 
-Stop the worker first, so no consumer is running while its durable is recreated:
-`fly scale count 0 --app ticketarena-worker`. Bring it back after step 2 with `fly scale count 1 --app ticketarena-worker`.
+Stop the worker first, so no consumer is running while its durable is recreated. Find its one
+machine's id with `fly machine list --app ticketarena-worker --json`, then
+`fly machine stop <machine id> --app ticketarena-worker`. Bring it back after step 2 with
+`fly machine start <machine id> --app ticketarena-worker`. Stop the machine rather than scale the
+app to zero: scaling to zero destroys the machine, and scaling back up has none left to clone.
 The worker's start finds the recreated durable and keeps its start position.
 
 ## 2. Recreate the consumer

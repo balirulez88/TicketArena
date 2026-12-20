@@ -281,9 +281,12 @@ From then on every push to `main` that passes CI deploys itself.
   volume loses only undelivered messages and consumer positions; the outbox rows stay in Postgres.
 - **Recovery.** Recreating a consumer, replaying a dead-lettered message and recovering from a lost
   NATS volume follow the [consumer recovery runbook](../messaging/consumer-recovery.md)
-  ([ADR 0011](../adr/0011-delivery-retry-dlq-recovery.md)): stop the worker
-  (`fly scale count 0 --app ticketarena-worker`), run `consumer:recover` or `outbox:republish` from a
-  machine that reaches Neon (direct URL) and NATS, then scale it back to 1. After a lost volume,
+  ([ADR 0011](../adr/0011-delivery-retry-dlq-recovery.md)): stop the worker's one machine (its id
+  from `fly machine list --app ticketarena-worker --json`, then
+  `fly machine stop <machine id> --app ticketarena-worker`), run `consumer:recover` or
+  `outbox:republish` from a machine that reaches Neon (direct URL) and NATS, then
+  `fly machine start <machine id> --app ticketarena-worker`. Stop it rather than scale the app to
+  zero: scaling to zero destroys the machine, and scaling back up has none left to clone. After a lost volume,
   start the worker first (it declares the empty stream and its consumers), then re-publish the lost
   window from the outbox. Recovery reaches back 14 days: the worker's retention job deletes
   published outbox rows and `processed_messages` older than that. A `FAILED` outbox row has its own
@@ -316,7 +319,14 @@ reaches only deployments made after the change, so the web app is deployed again
 1. Freeze deploys: `gh workflow disable Deploy` (the `name:` of `.github/workflows/deploy.yml`),
    then wait until no Deploy run is in progress (`gh run list --workflow Deploy --limit 5`).
    Otherwise a push to `main` would migrate and deploy in the middle of the restore.
-2. Stop the worker: `fly scale count 0 --app ticketarena-worker`.
+2. Stop the worker, keeping its machine. Record the id of its one machine (the setup runs exactly
+   one) from `fly machine list --app ticketarena-worker --json`, then
+   `fly machine stop <machine id> --app ticketarena-worker`, and check that
+   `fly machine status <machine id> --app ticketarena-worker` shows it `stopped`. Do not scale the
+   app to zero: that destroys the machine, and scaling back up has no machine left to clone
+   ([Fly docs](https://fly.io/docs/launch/scale-count/#scale-to-zero-and-back-up)). The worker
+   serves nothing public (no `[http_service]` in its `fly.toml`), so no request restarts a
+   stopped machine.
 3. Take the web app off: remove `DATABASE_URL` and deploy the commit the **current production
    deployment** was built from (Vercel → Project → Deployments → Production (Current); not the tip
    of `main`, which may hold a commit that never deployed). Check it out in a **separate
@@ -338,10 +348,31 @@ reaches only deployments made after the change, so the web app is deployed again
    ```
 
    Wait until the deploy has finished: a request that reads the database (signing in) must now
-   fail, with an error naming `DATABASE_URL` in Vercel → Project → Logs.
-4. Recommended: rotate the old cluster's database credentials before taking the dump, so that
-   earlier deployments (see the limits below) can no longer write. Rotation alone does not do that:
-   a connection that authenticated before it keeps working, on Neon and through its pooler.
+   fail, with an error naming `DATABASE_URL` in Vercel → Project → Logs. This shows only that the
+   new deployment is off; earlier deployments keep their own `DATABASE_URL` and can still write
+   (see the limits below), which step 4 closes.
+4. Prove that every app writer has stopped. Mandatory: the dump and the switch depend on it. The
+   apps reach the old cluster through the web app's pooled `DATABASE_URL`, the worker's direct
+   `DATABASE_URL` and the deploy workflow's `DATABASE_URL_UNPOOLED`. The setup copies all three
+   from the one Neon project's connection strings, so they name one role: the user in those URLs. Check that it is
+   the same in all three. Read the role of each URL from the Neon console's connection details
+   or from the setup record; Fly and GitHub secrets cannot be read back. A Vercel Preview or
+   Development scope `DATABASE_URL` that points at this database is a writer too. If they name
+   different roles, do 1 to 4 below for each of them, and
+   list every one of them in the queries of 3 and 4 (`usename IN ('<role>', …)`). Rotation alone
+   does not stop a writer: a connection that authenticated before it keeps working, on Neon and
+   through its pooler, so the sessions are ended too.
+
+   Before 1, list every role that has a session, as the operator's role:
+
+   ```sql
+   SELECT usename, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY usename;
+   ```
+
+   Every role in the result other than the operator's must be one of the app roles that 1 to 4
+   cover, or have a written explanation of why it cannot write to the database; otherwise stop
+   here and follow **If you stop** below. Run all of step 4 before opening any other session for
+   the dump: 3 also ends the operator's other sessions of the same role.
    1. Reset the role's password (Neon console → Roles → Reset password).
    2. Check that the old one is refused. Enter it without it reaching argv or the shell history;
       `<password-free URL>` is the old cluster's direct URL without its password:
@@ -360,50 +391,85 @@ reaches only deployments made after the change, so the web app is deployed again
       SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();
       ```
 
-   4. Check that none is left: this must return 0. Then take the dump.
+   4. Check that none is left, other than your own session:
 
       ```sql
       SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();
       ```
 
+   Take the dump only when, for every role, the old password is refused and this returns 0.
+   A session that reappears after 3 authenticated with the new password, so something still holds
+   it: find it before going on, with
+   `SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`.
+   If either check cannot be shown, do not take the dump: stop here and follow **If you stop** below.
+   When `pg_dump` finishes, run the count of 4 again: it must still return 0. If it does not, run
+   the `pid, application_name, client_addr` query above, treat the dump as invalid and repeat
+   step 4 before taking a new one.
+
 **Bring them back**, once the restore's runbooks and their checks have passed:
 
-1. The worker: stage the new cluster's direct URL
-   (`fly secrets import --stage --app ticketarena-worker` reads `DATABASE_URL=<direct URL>` from
-   standard input), `fly secrets deploy --app ticketarena-worker`, then
-   `fly scale count 1 --app ticketarena-worker`, and wait for `worker listening` in
-   `fly logs --app ticketarena-worker`. `fly scale count 1` is what starts the worker. On an app
-   scaled to 0, `fly secrets deploy` is expected to update only the stopped machines and start
-   none (not verified); the order above makes that not matter, because the secret is in place
-   before any machine starts.
+1. The worker, on the machine recorded in step 2: stage the new cluster's direct URL, apply it,
+   then start the machine:
+
+   ```bash
+   read -rs WORKER_URL
+   printf 'DATABASE_URL=%s\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker; unset WORKER_URL
+   fly secrets deploy --app ticketarena-worker
+   fly machine start <machine id> --app ticketarena-worker
+   ```
+
+   `read -rs` takes the direct URL without echoing it, and `printf` is a shell builtin, so the URL
+   with its password reaches neither argv, the shell history nor the scrollback; `fly secrets import`
+   reads it from standard input. Every URL with a password typed in this subsection is passed the
+   same way.
+   `fly secrets deploy` on a stopped machine is expected to update it without starting it (not
+   verified); either way the secret is in place before the worker runs. Wait for a healthy start:
+   `fly machine status <machine id> --app ticketarena-worker` shows it `started`,
+   `fly checks list --app ticketarena-worker` shows `health` passing, and
+   `fly logs --app ticketarena-worker` shows `worker listening` and no
+   `password authentication failed`.
 2. The web app, from the same worktree:
 
    ```bash
    cd ../ticketarena-production-web
-   vercel env add DATABASE_URL production
+   read -rs WEB_URL
+   printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production; unset WEB_URL
    vercel pull --yes --environment=production
    vercel build --prod
    vercel deploy --prebuilt --prod
    cd -
    ```
 
-   `vercel env add` prompts for the value: the new cluster's **pooled** URL. Check that signing in
-   works again.
-3. Deploys: `gh secret set DATABASE_URL_UNPOOLED` (prompts for the new direct URL), then
-   `gh workflow enable Deploy`; if `main` moved meanwhile, `gh workflow run Deploy --ref main`.
+   `WEB_URL` is the new cluster's **pooled** URL; `vercel env add` reads the value from standard
+   input. Check that signing in works again.
+3. Deploys, with the new direct URL:
+
+   ```bash
+   read -rs DEPLOY_URL
+   printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED; unset DEPLOY_URL
+   gh workflow enable Deploy
+   ```
+
+   `gh secret set` reads the value from standard input. If `main` moved meanwhile,
+   `gh workflow run Deploy --ref main`.
 
 **If you stop** at any step of "Take the apps off" (a failed `vercel build` or deploy included) or
-before the switch, bring back whatever that step and the ones before it changed, on the old cluster
-(with its new password if you rotated it):
+before the switch, bring back whatever that step and the ones before it changed, on the old cluster.
+If step 4 reset a role's password, every URL given back below carries the password step 4 set;
+the old one is refused now:
 
 - the web app: if `DATABASE_URL` was removed, add it again with the old cluster's pooled URL and
   deploy, as in step 2 of "Bring them back" (if the worktree was never created, create it as in
-  step 3 above first). If removing it failed, the current deployment still has it and nothing is
-  needed;
-- the worker, if it was stopped: `fly scale count 1 --app ticketarena-worker` (its `DATABASE_URL`
-  is unchanged), then wait for `worker listening`;
-- deploys, if they were frozen: `gh workflow enable Deploy` (`gh secret set DATABASE_URL_UNPOOLED`
-  only if the password was rotated);
+  step 3 above first). If removing it failed, you stopped at step 3, before step 4 could reset a
+  password: the current deployment still has its `DATABASE_URL` and nothing is needed;
+- the worker, if it was stopped: as in step 1 of "Bring them back" (the same `read -rs WORKER_URL`
+  and `printf` form), on the machine recorded in step 2, with the old cluster's direct URL with the
+  password step 4 set. If step 4 reset no password, its `DATABASE_URL` still authenticates: skip
+  `fly secrets import` and `fly secrets deploy` and only start the machine. Wait for the same
+  healthy start;
+- deploys, if they were frozen: if step 4 reset the password, set `DATABASE_URL_UNPOOLED` as in
+  step 3 of "Bring them back" (the old cluster's direct URL with the new password); then
+  `gh workflow enable Deploy`;
 - then the cleanup below.
 
 **Every exit path ends with the cleanup**, whether the restore completed or was abandoned, run from
@@ -422,10 +488,12 @@ on `--force`.
 - Earlier deployments keep their own `DATABASE_URL` and stay reachable at their deployment URLs
   unless the project's Deployment Protection covers them.
 - Skew Protection, if on, can route browsers that loaded an earlier deployment to it.
-- A write through such a deployment after the dump lands on the old cluster and is lost. Rotating
-  the old cluster's credentials and then terminating every other session of the role before the
-  dump (step 4) closes that; rotation alone does not, because a connection opened before it keeps
-  working. Not verified on a real deployment.
+- A write through such a deployment after the dump would land on the old cluster and be lost;
+  step 4 is what proves none can happen, by rotating every app role's password and then ending
+  every other session of it before the dump (rotation alone does not, because a connection opened
+  before it keeps working;
+  [Vercel on rotating secrets](https://vercel.com/docs/environment-variables/rotating-secrets)).
+  Not verified on a real deployment.
 
 #### Passing the database password to psql
 

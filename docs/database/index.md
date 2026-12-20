@@ -594,9 +594,13 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
      of the URLs the apps are given are built from this record, never from those URLs.
   3. **Run the logical-restore runbook**
      [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql).
-     Before running this runbook, compare the host and the database of the URL you give psql here
-     with the record, character by character, and stop on any difference; run its check and those
-     of 4 on that URL too. Then run it exactly as
+     Run it with the record-bound psql block
+     ([Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target)) and `STEP='3'`: the block builds
+     psql's URL from the record, drops every inherited `PG*` variable and runs the runbook only once
+     `SELECT current_database()` returns the recorded database; a typed URL could name the record's
+     host and database and still reach another server through a query parameter or a `PG*`
+     variable. Run its check and those of 4 in the same block with `STEP='session'`. The block runs
+     it exactly as
      `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql`
      on the restored database (no `-1`: the file has its own `BEGIN`/`COMMIT`; without
      `ON_ERROR_STOP` psql reads on after a failed statement, the `COMMIT` only rolls back, and psql
@@ -608,7 +612,8 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
      ```
 
   4. **Run the reset-token and the session runbooks** with the commands and checks above (each
-     check returning 0): a dump older than the last redemptions and sign-outs brings back
+     check returning 0), through the same block with `STEP='4'`, which runs them in that order and
+     stops at the first that fails: a dump older than the last redemptions and sign-outs brings back
      `usedAt`, `invalidatedAt` and `revokedAt` as they were when it was taken.
   5. **Start the worker, then the web app**, pointed at the new cluster (the worker with the
      direct URL, the web app with the pooled one, `DATABASE_URL_UNPOOLED` in GitHub), then unfreeze

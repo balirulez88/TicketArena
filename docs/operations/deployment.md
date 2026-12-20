@@ -537,8 +537,30 @@ Each block below also reads the target record, which you set at its top as `RECO
 `RECORD_DB`, as you set `PAST_NO_RETURN`: a placeholder left in or an empty value stops it before it
 reads the URL. After `read -rs` the block takes the URL's host and database with shell builtins, so
 the URL reaches no argv and is never printed, compares them with the record, and on any difference
-prints which one differs and stops before any secret update. The host is what follows `scheme://`
-and any userinfo up to the last `@`, up to the port or the path; the database is the path up to `?`.
+prints which one differs and stops before any secret update. Before it splits the URL, the block
+stops unless the URL starts exactly with `postgresql://` or `postgres://`, in lower case, and on a
+`\`, a tab or any other control character anywhere in it: libpq, `pg` and the block's own split
+could each read such a URL in their own way. For a URL starting `postgresql://` or `postgres://`,
+the block reads it as `pg` (and the apps' drivers) does: the authority runs from after `scheme://`
+to the first `/`, the host is what follows the authority's last `@`, up to the port, and the
+database is everything after that first `/`, up to `?`. libpq ends the userinfo at the first `@`
+instead, so a raw `@` in a password must be written as `%40` for psql. Either way the result fails
+safe: libpq then reads a host holding an `@`, which reaches no server, let alone another one. A database holding a `/` or an `@` stops the block. libpq needs a `/` in the password
+percent-encoded (`%2F`): a raw one ends the authority early, so the block reads another host or port
+and stops, as libpq would not reach the recorded host either. It also stops there on a URL whose query holds any parameter but `sslmode`,
+`channel_binding`, `application_name` and `connect_timeout`, or one of them twice, on a URL naming
+several hosts or a port other than 5432, and on a URL holding a `#`: libpq lets a query parameter
+such as `host`, `hostaddr`, `port`, `dbname`, `user`, `service` or `options` override what the
+authority and the path name, so a URL whose host and database match the record could still reach
+another server. The list is the parameters the Neon console puts in its URLs (`sslmode`,
+`channel_binding`) and the worker's `application_name`, plus `connect_timeout`; a name in another
+case or percent-encoded is another parameter and stops the block too. Of those parameters it accepts
+`sslmode` only as `require`, `verify-ca` or `verify-full`, `channel_binding` only as `require` or
+`prefer`, `application_name` only of letters, digits, `.`, `_` and `-`, and `connect_timeout` only
+of digits, and it stops on a second `?`: `sslmode=disable`, `allow` or `prefer` would let the app
+connect without TLS. A record value holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace
+stops the block too, before it reads the URL: inside a URL such a value would end the host or the
+database early, or name a port or a second host.
 Toward the new cluster the record is the target record written down when the dump was loaded; from
 **If you stop**, the old cluster's record.
 
@@ -559,9 +581,11 @@ URL, and do what the block printed.
    the start, run on the **check URL**, built from the target record written down when the
    dump was loaded ([database docs](../database/index.md#identity-schema), step 2 of the logical
    restore), never from the URL the worker is given:
-   `postgresql://<role>@<recorded host>/<recorded database>?sslmode=require`, password-free, with
-   the password in `PGPASSWORD` ([Passing the database password to psql](#passing-the-database-password-to-psql)).
-   It carries no `application_name`, so psql labels its sessions `psql`, never the run's name.
+   `postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`, password-free, with
+   the password in `PGPASSWORD` ([Passing the database password to psql](#passing-the-database-password-to-psql)),
+   opened with the record-bound psql block and `STEP='session'` ([Running psql on the recorded target](#running-psql-on-the-recorded-target)),
+   which builds that URL, drops every inherited `PG*` variable and opens the session only once
+   `current_database()` returns the recorded database. It carries no `application_name`, so psql labels its sessions `psql`, never the run's name.
    First, on the first run only, on the check URL, as the operator, close your other sessions of
    the worker's role and check that this returns 0:
 
@@ -593,24 +617,48 @@ URL, and do what the block printed.
      for recorded in "$RECORD_HOST" "$RECORD_DB"; do
        case "$recorded" in
          ''|*'<'*|*'>'*) echo "RECORD_HOST or RECORD_DB is empty or a placeholder: stop" >&2; exit 1 ;;
+         *['?/@#,:&%']*|*[[:space:]]*)
+           echo "RECORD_HOST or RECORD_DB holds a character a URL reads differently: stop" >&2; exit 1 ;;
        esac
      done
      read -rs WORKER_URL && [ -n "$WORKER_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
-     rest=${WORKER_URL#*://}
-     rest=${rest##*@}
-     rest=${rest%%\?*}
-     host=${rest%%/*}
-     host=${host%%:*}
+     refuse() { unset WORKER_URL; echo "$1: stop, nothing was changed" >&2; exit 1; }
+     case "$WORKER_URL" in *\\*|*[[:cntrl:]]*) refuse "the URL holds a backslash or a control character" ;; esac
+     case "$WORKER_URL" in
+       postgresql://*|postgres://*) ;;
+       *) refuse "the URL does not start with postgresql:// or postgres://" ;;
+     esac
+     case "$WORKER_URL" in *'#'*) refuse "the URL holds a #" ;; esac
+     base=${WORKER_URL%%\?*}
+     query=${WORKER_URL#"$base"}
+     query=${query#\?}
+     case "$query" in *'?'*) refuse "the URL holds a second ?" ;; esac
+     rest=${base#*://}
+     authority=${rest%%/*}
+     hostport=${authority##*@}
+     case "$hostport" in *,*) refuse "the URL names more than one host" ;; esac
+     host=${hostport%%:*}
+     case "$hostport" in *:*) [ "${hostport#*:}" = 5432 ] || refuse "the URL's port is not 5432" ;; esac
      db=''
      case "$rest" in */*) db=${rest#*/} ;; esac
-     if [ "$host" != "$RECORD_HOST" ]; then
-       unset WORKER_URL
-       echo "the URL's host is not RECORD_HOST: stop, nothing was changed" >&2; exit 1
-     fi
-     if [ "$db" != "$RECORD_DB" ]; then
-       unset WORKER_URL
-       echo "the URL's database is not RECORD_DB: stop, nothing was changed" >&2; exit 1
-     fi
+     [ "$host" = "$RECORD_HOST" ] || refuse "the URL's host is not RECORD_HOST"
+     case "$db" in *[/@]*) refuse "the URL's database holds a / or @" ;; esac
+     [ "$db" = "$RECORD_DB" ] || refuse "the URL's database is not RECORD_DB"
+     bad_value="the URL's query gives sslmode, channel_binding, application_name or connect_timeout a value not allowed"
+     seen=' '
+     while [ -n "$query" ]; do
+       param=${query%%&*}
+       case "$query" in *'&'*) query=${query#*&} ;; *) query='' ;; esac
+       case "$param" in
+         sslmode=require|sslmode=verify-ca|sslmode=verify-full|channel_binding=require|channel_binding=prefer) ;;
+         application_name=*) case "${param#*=}" in ''|*[!A-Za-z0-9._-]*) refuse "$bad_value" ;; esac ;;
+         connect_timeout=*) case "${param#*=}" in ''|*[!0-9]*) refuse "$bad_value" ;; esac ;;
+         sslmode=*|channel_binding=*) refuse "$bad_value" ;;
+         *) refuse "the URL's query holds a parameter other than sslmode, channel_binding, application_name and connect_timeout" ;;
+       esac
+       case "$seen" in *" ${param%%=*} "*) refuse "the URL's query repeats a parameter" ;; esac
+       seen="$seen${param%%=*} "
+     done
      printf 'DATABASE_URL=%s\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker
      rc=$?
      unset WORKER_URL
@@ -691,26 +739,51 @@ URL, and do what the block printed.
      for recorded in "$RECORD_HOST" "$RECORD_DB"; do
        case "$recorded" in
          ''|*'<'*|*'>'*) echo "RECORD_HOST or RECORD_DB is empty or a placeholder: stop" >&2; exit 1 ;;
+         *['?/@#,:&%']*|*[[:space:]]*)
+           echo "RECORD_HOST or RECORD_DB holds a character a URL reads differently: stop" >&2; exit 1 ;;
        esac
      done
      cd ../ticketarena-production-web || exit 1
      read -rs WEB_URL && [ -n "$WEB_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
-     rest=${WEB_URL#*://}
-     rest=${rest##*@}
-     rest=${rest%%\?*}
-     host=${rest%%/*}
-     host=${host%%:*}
+     refuse() { unset WEB_URL; echo "$1: stop, nothing was changed" >&2; exit 1; }
+     case "$WEB_URL" in *\\*|*[[:cntrl:]]*) refuse "the URL holds a backslash or a control character" ;; esac
+     case "$WEB_URL" in
+       postgresql://*|postgres://*) ;;
+       *) refuse "the URL does not start with postgresql:// or postgres://" ;;
+     esac
+     case "$WEB_URL" in *'#'*) refuse "the URL holds a #" ;; esac
+     base=${WEB_URL%%\?*}
+     query=${WEB_URL#"$base"}
+     query=${query#\?}
+     case "$query" in *'?'*) refuse "the URL holds a second ?" ;; esac
+     rest=${base#*://}
+     authority=${rest%%/*}
+     hostport=${authority##*@}
+     case "$hostport" in *,*) refuse "the URL names more than one host" ;; esac
+     host=${hostport%%:*}
+     case "$hostport" in *:*) [ "${hostport#*:}" = 5432 ] || refuse "the URL's port is not 5432" ;; esac
      db=''
      case "$rest" in */*) db=${rest#*/} ;; esac
      pooler_host="${RECORD_HOST%%.*}-pooler.${RECORD_HOST#*.}"
-     if [ "$host" != "$RECORD_HOST" ] && [ "$host" != "$pooler_host" ]; then
-       unset WEB_URL
-       echo "the URL's host is neither RECORD_HOST nor its -pooler form: stop, nothing was changed" >&2; exit 1
-     fi
-     if [ "$db" != "$RECORD_DB" ]; then
-       unset WEB_URL
-       echo "the URL's database is not RECORD_DB: stop, nothing was changed" >&2; exit 1
-     fi
+     [ "$host" = "$RECORD_HOST" ] || [ "$host" = "$pooler_host" ] ||
+       refuse "the URL's host is neither RECORD_HOST nor its -pooler form"
+     case "$db" in *[/@]*) refuse "the URL's database holds a / or @" ;; esac
+     [ "$db" = "$RECORD_DB" ] || refuse "the URL's database is not RECORD_DB"
+     bad_value="the URL's query gives sslmode, channel_binding, application_name or connect_timeout a value not allowed"
+     seen=' '
+     while [ -n "$query" ]; do
+       param=${query%%&*}
+       case "$query" in *'&'*) query=${query#*&} ;; *) query='' ;; esac
+       case "$param" in
+         sslmode=require|sslmode=verify-ca|sslmode=verify-full|channel_binding=require|channel_binding=prefer) ;;
+         application_name=*) case "${param#*=}" in ''|*[!A-Za-z0-9._-]*) refuse "$bad_value" ;; esac ;;
+         connect_timeout=*) case "${param#*=}" in ''|*[!0-9]*) refuse "$bad_value" ;; esac ;;
+         sslmode=*|channel_binding=*) refuse "$bad_value" ;;
+         *) refuse "the URL's query holds a parameter other than sslmode, channel_binding, application_name and connect_timeout" ;;
+       esac
+       case "$seen" in *" ${param%%=*} "*) refuse "the URL's query repeats a parameter" ;; esac
+       seen="$seen${param%%=*} "
+     done
      printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production --force
      rc=$?
      unset WEB_URL
@@ -748,24 +821,48 @@ URL, and do what the block printed.
      for recorded in "$RECORD_HOST" "$RECORD_DB"; do
        case "$recorded" in
          ''|*'<'*|*'>'*) echo "RECORD_HOST or RECORD_DB is empty or a placeholder: stop" >&2; exit 1 ;;
+         *['?/@#,:&%']*|*[[:space:]]*)
+           echo "RECORD_HOST or RECORD_DB holds a character a URL reads differently: stop" >&2; exit 1 ;;
        esac
      done
      read -rs DEPLOY_URL && [ -n "$DEPLOY_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
-     rest=${DEPLOY_URL#*://}
-     rest=${rest##*@}
-     rest=${rest%%\?*}
-     host=${rest%%/*}
-     host=${host%%:*}
+     refuse() { unset DEPLOY_URL; echo "$1: stop, nothing was changed" >&2; exit 1; }
+     case "$DEPLOY_URL" in *\\*|*[[:cntrl:]]*) refuse "the URL holds a backslash or a control character" ;; esac
+     case "$DEPLOY_URL" in
+       postgresql://*|postgres://*) ;;
+       *) refuse "the URL does not start with postgresql:// or postgres://" ;;
+     esac
+     case "$DEPLOY_URL" in *'#'*) refuse "the URL holds a #" ;; esac
+     base=${DEPLOY_URL%%\?*}
+     query=${DEPLOY_URL#"$base"}
+     query=${query#\?}
+     case "$query" in *'?'*) refuse "the URL holds a second ?" ;; esac
+     rest=${base#*://}
+     authority=${rest%%/*}
+     hostport=${authority##*@}
+     case "$hostport" in *,*) refuse "the URL names more than one host" ;; esac
+     host=${hostport%%:*}
+     case "$hostport" in *:*) [ "${hostport#*:}" = 5432 ] || refuse "the URL's port is not 5432" ;; esac
      db=''
      case "$rest" in */*) db=${rest#*/} ;; esac
-     if [ "$host" != "$RECORD_HOST" ]; then
-       unset DEPLOY_URL
-       echo "the URL's host is not RECORD_HOST: stop, nothing was changed" >&2; exit 1
-     fi
-     if [ "$db" != "$RECORD_DB" ]; then
-       unset DEPLOY_URL
-       echo "the URL's database is not RECORD_DB: stop, nothing was changed" >&2; exit 1
-     fi
+     [ "$host" = "$RECORD_HOST" ] || refuse "the URL's host is not RECORD_HOST"
+     case "$db" in *[/@]*) refuse "the URL's database holds a / or @" ;; esac
+     [ "$db" = "$RECORD_DB" ] || refuse "the URL's database is not RECORD_DB"
+     bad_value="the URL's query gives sslmode, channel_binding, application_name or connect_timeout a value not allowed"
+     seen=' '
+     while [ -n "$query" ]; do
+       param=${query%%&*}
+       case "$query" in *'&'*) query=${query#*&} ;; *) query='' ;; esac
+       case "$param" in
+         sslmode=require|sslmode=verify-ca|sslmode=verify-full|channel_binding=require|channel_binding=prefer) ;;
+         application_name=*) case "${param#*=}" in ''|*[!A-Za-z0-9._-]*) refuse "$bad_value" ;; esac ;;
+         connect_timeout=*) case "${param#*=}" in ''|*[!0-9]*) refuse "$bad_value" ;; esac ;;
+         sslmode=*|channel_binding=*) refuse "$bad_value" ;;
+         *) refuse "the URL's query holds a parameter other than sslmode, channel_binding, application_name and connect_timeout" ;;
+       esac
+       case "$seen" in *" ${param%%=*} "*) refuse "the URL's query repeats a parameter" ;; esac
+       seen="$seen${param%%=*} "
+     done
      printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED
      rc=$?
      unset DEPLOY_URL
@@ -883,6 +980,98 @@ typed so that it reaches neither argv nor the shell history, and unset it when d
 
 ```bash
 read -rs PGPASSWORD && export PGPASSWORD
-psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql
+psql "$DATABASE_URL" -X -c 'SELECT 1'
 unset PGPASSWORD
 ```
+
+On the logical restore's target, the runbooks and the operator's checks do this inside the block
+below, which also fixes where psql connects.
+
+#### Running psql on the recorded target
+
+The logical restore's runbooks (step 3 and step 4 of the
+[database docs](../database/index.md#identity-schema)), their checks and the operator's sessions of
+step 1 of "Bring them back" run psql only through this block, never on a typed URL. libpq takes a
+connection setting from the URL first and, where the URL leaves one out, from a `PG*` variable
+(`PGPORT`, `PGHOSTADDR`, `PGSERVICE`, `PGOPTIONS`, …), and a query parameter of a typed URL can
+override its host and database. So the block builds psql's URL from the target record alone,
+`postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`, drops every exported
+`PG*` variable of the shell before it reads the password into `PGPASSWORD`, stops if `compgen -e`
+still lists a `PG*` name afterwards (`unset` cannot drop a readonly variable, and its failure does
+not stop the block), and asks psql for
+`SELECT current_database()` first: it runs a runbook or opens the session only when that returns the
+recorded database, and stops on any difference or failure. psql's URL asks for
+`sslmode=verify-full&sslrootcert=system`: libpq then checks that the server's certificate is signed
+by a CA the system trusts and names the recorded host, where `sslmode=require` encrypts but accepts
+any certificate. `sslrootcert=system` needs psql and libpq 16 or newer (`psql --version`); an older
+libpq takes `system` for a file name, finds no such file and refuses to connect, so the block stops
+at the probe. With an older psql, replace `sslrootcert=system` in the block with the path of the
+system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt`
+on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL. The limit:
+the check proves that the server holds a certificate for the recorded host; that the recorded host
+is the right one rests on the record's own check against the Neon console. Set at its top the record, as the
+bring-back blocks take it, the role you connect as, and `STEP`: `3` runs the logical-restore
+runbook, `4` the reset-token runbook and then the session runbook, stopping at the first that fails,
+and `session` opens an interactive psql for the checks of 3 and 4 and the session counts of step 1.
+A placeholder left in or an empty value stops it before it reads the password. A record value or role
+holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the
+password. Run it from the
+recovery checkout's root, so the runbooks' paths resolve; it runs in a subshell, so neither the
+password nor the dropped variables leave it.
+
+```bash
+(
+  RECORD_HOST='<recorded host>'
+  RECORD_DB='<recorded database>'
+  DB_ROLE='<role>'
+  STEP='<3, 4 or session>'
+  for value in "$RECORD_HOST" "$RECORD_DB" "$DB_ROLE"; do
+    case "$value" in
+      ''|*'<'*|*'>'*) echo "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop" >&2; exit 1 ;;
+      *['?/@#,:&%']*|*[[:space:]]*)
+        echo "RECORD_HOST, RECORD_DB or DB_ROLE holds a character a URL reads differently: stop" >&2; exit 1 ;;
+    esac
+  done
+  case "$STEP" in
+    3|4|session) ;;
+    *) echo "STEP is neither 3, 4 nor session: stop" >&2; exit 1 ;;
+  esac
+  exported=$(compgen -e) || { echo "cannot list the exported variables: stop" >&2; exit 1; }
+  for name in $exported; do
+    case "$name" in PG*) unset "$name" ;; esac
+  done
+  exported=$(compgen -e) || { echo "cannot list the exported variables: stop" >&2; exit 1; }
+  for name in $exported; do
+    case "$name" in PG*) echo "$name is still exported, so it may be readonly: stop" >&2; exit 1 ;; esac
+  done
+  read -rs PGPASSWORD && [ -n "$PGPASSWORD" ] || { echo "no password read: stop" >&2; exit 1; }
+  export PGPASSWORD
+  DATABASE_URL="postgresql://$DB_ROLE@$RECORD_HOST/$RECORD_DB?sslmode=verify-full&sslrootcert=system"
+  connected=$(psql "$DATABASE_URL" -X -A -t -v ON_ERROR_STOP=1 -c 'SELECT current_database()') ||
+    { echo "psql could not reach the record: stop, nothing was changed" >&2; exit 1; }
+  if [ "$connected" != "$RECORD_DB" ]; then
+    echo "psql reached another database than RECORD_DB: stop, nothing was changed" >&2; exit 1
+  fi
+  case "$STEP" in
+    3)
+      psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql ||
+        { echo "the logical-restore runbook failed: stop" >&2; exit 1; } ;;
+    4)
+      psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql ||
+        { echo "the reset-token runbook failed: stop" >&2; exit 1; }
+      psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql ||
+        { echo "the session runbook failed: stop" >&2; exit 1; } ;;
+    session)
+      psql "$DATABASE_URL" -X ;;
+  esac
+)
+```
+
+`read -rs` takes the password without echoing it, and the URL carries none, so it reaches neither
+argv nor the output. `current_database()` checks the database; the host is the record's because the
+URL holds nothing else and no `PG*` variable is left to override it, while `inet_server_addr()` is
+not compared, for the reason given in step 1 of "Bring them back". The block's tests run it with
+`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGSERVICE`, `PGOPTIONS` and a wrong
+`PGPASSWORD` exported in the parent shell, through real psql on a local Postgres, and it still
+reaches the recorded database (`the record-bound psql block`,
+`packages/db/src/logical-restore-runbook.test.ts`).

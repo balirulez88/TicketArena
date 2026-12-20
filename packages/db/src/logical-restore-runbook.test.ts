@@ -1123,7 +1123,9 @@ const TARGET_RECORD =
 const CONSOLE_ANCHOR =
   "Check that the recorded host is the endpoint host of the Neon project or branch you created for this restore, as the Neon console shows it where you created it (not verified); on any difference, stop.";
 const RUNBOOK_COMPARE =
-  "Before running this runbook, compare the host and the database of the URL you give psql here with the record, character by character, and stop on any difference;";
+  "Run it with the record-bound psql block ([Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target)) and `STEP='3'`: the block builds psql's URL from the record, drops every inherited `PG*` variable and runs the runbook only once `SELECT current_database()` returns the recorded database;";
+/** Where step 3's and 4's checks run: the same block, as an operator session. */
+const RUNBOOK_CHECKS = "Run its check and those of 4 in the same block with `STEP='session'`.";
 const RECORD_USE =
   "The worker's session check after its start and the checks of the URLs the apps are given are built from this record, never from those URLs.";
 /** The logical restore's steps, in this order, in the database docs and ADR 0033. */
@@ -1138,8 +1140,33 @@ const RESTORE_STEPS = [
 const RECORD_HOST = "new-cluster.example.test";
 const RECORD_DB = "ticketarena";
 const RECORD_PLACEHOLDERS = ["<recorded host>", "<recorded database>"] as const;
+/** Characters that would end a record's host or database early, or add a port or a host, in a URL. */
+const RECORD_BAD_CHARACTERS = ["?", "/", "@", "#", ",", ":", "&", "%", " ", "\t"] as const;
 const BLOCK_RECORD_CHECK =
   "Each block below also reads the target record, which you set at its top as `RECORD_HOST` and `RECORD_DB`, as you set `PAST_NO_RETURN`: a placeholder left in or an empty value stops it before it reads the URL. After `read -rs` the block takes the URL's host and database with shell builtins, so the URL reaches no argv and is never printed, compares them with the record, and on any difference prints which one differs and stops before any secret update.";
+/** The query whitelist each bring-back block applies, since libpq lets a parameter override the target. */
+const BLOCK_QUERY_CHECK =
+  "It also stops there on a URL whose query holds any parameter but `sslmode`, `channel_binding`, `application_name` and `connect_timeout`, or one of them twice, on a URL naming several hosts or a port other than 5432, and on a URL holding a `#`: libpq lets a query parameter such as `host`, `hostaddr`, `port`, `dbname`, `user`, `service` or `options` override what the authority and the path name, so a URL whose host and database match the record could still reach another server.";
+/** What each bring-back block refuses before it splits the URL at all. */
+const BLOCK_SCHEME_RULE =
+  "Before it splits the URL, the block stops unless the URL starts exactly with `postgresql://` or `postgres://`, in lower case, and on a `\\`, a tab or any other control character anywhere in it: libpq, `pg` and the block's own split could each read such a URL in their own way.";
+/** How the bring-back blocks split the URL: `pg`'s reading, not the last `@` of the string. */
+const BLOCK_AUTHORITY_RULE =
+  "For a URL starting `postgresql://` or `postgres://`, the block reads it as `pg` (and the apps' drivers) does: the authority runs from after `scheme://` to the first `/`, the host is what follows the authority's last `@`, up to the port, and the database is everything after that first `/`, up to `?`. libpq ends the userinfo at the first `@` instead, so a raw `@` in a password must be written as `%40` for psql. Either way the result fails safe: libpq then reads a host holding an `@`, which reaches no server, let alone another one. A database holding a `/` or an `@` stops the block. libpq needs a `/` in the password percent-encoded (`%2F`): a raw one ends the authority early, so the block reads another host or port and stops, as libpq would not reach the recorded host either.";
+/** The values each allowed query parameter may take: a weaker `sslmode` would drop TLS. */
+const BLOCK_VALUE_CHECK =
+  "Of those parameters it accepts `sslmode` only as `require`, `verify-ca` or `verify-full`, `channel_binding` only as `require` or `prefer`, `application_name` only of letters, digits, `.`, `_` and `-`, and `connect_timeout` only of digits, and it stops on a second `?`: `sslmode=disable`, `allow` or `prefer` would let the app connect without TLS.";
+/** A record value a URL would read differently stops a block before it reads anything secret. */
+const BLOCK_RECORD_CHARS =
+  "A record value holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops the block too, before it reads the URL: inside a URL such a value would end the host or the database early, or name a port or a second host.";
+const NOTE_AUTHORITY_RULE =
+  "A blokk a bontás előtt megáll, ha az URL nem pontosan `postgresql://` vagy `postgres://` előtaggal kezdődik (kisbetűvel), vagy bárhol `\\`-t, tabot vagy más vezérlőkaraktert tartalmaz. A `postgresql://` vagy `postgres://` kezdetű URL-t úgy bontja, ahogy a `pg` (és az appok driverei): az authority a `scheme://` utáni első `/`-ig tart, a host az authority utolsó `@`-ja utáni rész a portig, az adatbázis pedig az első `/` utáni rész a `?`-ig. A libpq viszont az első `@`-nál zárja le a userinfót, ezért psql-hez a jelszó nyers `@`-ját `%40`-ként kell írni. Az eredmény így is, úgy is biztonságosan hibázik: a libpq ilyenkor `@`-t tartalmazó hostot olvas, amely egyetlen szerverhez sem visz, másikhoz sem.";
+const NOTE_VALUE_CHECK =
+  "Az `sslmode` csak `require`, `verify-ca` vagy `verify-full`, a `channel_binding` csak `require` vagy `prefer` lehet";
+const NOTE_BLOCK_QUERY =
+  "A blokkok az URL lekérdezésében csak az `sslmode`, `channel_binding`, `application_name` és `connect_timeout` paramétert engedik, mindegyiket egyszer";
+const NOTE_RECORD_PSQL =
+  "A runbookok és az operátor ellenőrzései a feljegyzéshez kötött psql blokkban futnak";
 const WEB_POOLER_HOST =
   "The block accepts as `WEB_URL`'s host the recorded host or its `-pooler` form, `<first label>-pooler.<rest>`.";
 const DUMP_RECORD =
@@ -1333,7 +1360,11 @@ describe("the logical restore's target record", () => {
       expect(compare, `${doc}: ${RUNBOOK_COMPARE}`).toBeGreaterThan(runbookStep);
       expect(command, `${doc}: ${PSQL_COMMAND}`).toBeGreaterThan(compare);
       expect(command, `${doc}: ${PSQL_COMMAND}`).toBeLessThan(tokenStep);
-      expect(text, doc).toContain("run its check and those of 4 on that URL too.");
+      expect(text, doc).toContain(RUNBOOK_CHECKS);
+      expect(text, doc).not.toContain("run its check and those of 4 on that URL too.");
+      expect(text, doc).not.toContain(
+        "compare the host and the database of the URL you give psql here with the record, character by character",
+      );
       expect(text, doc).not.toContain("those of 3 on that URL");
       expect(text, doc).not.toContain(
         "write down the **target record**: the host of the new cluster's direct URL you pass to psql here",
@@ -1359,7 +1390,17 @@ describe("the logical restore's target record", () => {
       section.indexOf("read -rs WORKER_URL"),
     );
     expect(section).toContain(WEB_POOLER_HOST);
+    expect(section).toContain(BLOCK_QUERY_CHECK);
+    expect(section).toContain(BLOCK_SCHEME_RULE);
+    expect(section).toContain(BLOCK_AUTHORITY_RULE);
+    expect(section).toContain(BLOCK_VALUE_CHECK);
+    expect(section).toContain(BLOCK_RECORD_CHARS);
+    const note = docText(LEARNING_NOTE).replace(/\s+/g, " ");
+    expect(note).toContain(NOTE_AUTHORITY_RULE);
+    expect(note).toContain(NOTE_VALUE_CHECK);
     for (const stale of [
+      "any userinfo up to the last `@` before the query",
+      "The block reads the URL as libpq and `pg` do",
       "Before typing `WEB_URL` into the block, compare",
       "Before typing `DEPLOY_URL` into the block, compare",
       "Before typing the worker's URL into the block, compare",
@@ -1404,10 +1445,18 @@ describe("the logical restore's target record", () => {
     const limits = section.slice(section.indexOf("**Limits, stated plainly:**"));
     expect(limits).toContain(RECORD_LIMIT);
     const note = docText(LEARNING_NOTE);
-    for (const step of [NOTE_RECORD, NOTE_RECORD_LIMIT, NOTE_BLOCK_RECORD, NOTE_OLD_RECORD]) {
+    for (const step of [
+      NOTE_RECORD,
+      NOTE_RECORD_LIMIT,
+      NOTE_BLOCK_RECORD,
+      NOTE_OLD_RECORD,
+      NOTE_BLOCK_QUERY,
+      NOTE_RECORD_PSQL,
+    ]) {
       expect(note, step).toContain(step);
     }
     expect(note).not.toContain("a worker URL-jét beírás előtt összeveti vele");
+    expect(note).not.toContain("A runbook-lépés psql URL-jét az operátor a futtatás előtt");
   });
 });
 
@@ -2070,7 +2119,7 @@ describe("the logical restore's secret updates", () => {
       WORKER_SESSION_QUERY,
       "returns at least one row",
       "The operator's own sessions, for this count and for the session query after the start, run on the **check URL**, built from the target record written down when the dump was loaded",
-      "never from the URL the worker is given: `postgresql://<role>@<recorded host>/<recorded database>?sslmode=require`",
+      "never from the URL the worker is given: `postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`",
       "It carries no `application_name`, so psql labels its sessions `psql`, never the run's name.",
       "The block compares the host and the database (the path after the host) of the URL you type with the target record and stops before any secret update on any difference: a worker URL that authenticates on the wrong database would otherwise pass every check below that it alone defines.",
       "The query also returns no row when the check URL reaches another database than the recorded one, even one where the worker's session carries this run's name",
@@ -2146,6 +2195,81 @@ describe("the logical restore's secret updates", () => {
   });
 });
 
+/** A query value other than the allowed ones: a weaker `sslmode` would drop TLS. */
+const BAD_VALUE =
+  "the URL's query gives sslmode, channel_binding, application_name or connect_timeout a value not allowed: stop";
+const DB_PATH = "the URL's database holds a / or @: stop";
+/** Values each allowed query parameter may take, which the bring-back blocks pass on. */
+const ALLOWED_VALUE_QUERIES = [
+  "sslmode=verify-ca",
+  "sslmode=verify-full&channel_binding=prefer",
+  "application_name=ticketarena-worker_1.a&connect_timeout=5",
+] as const;
+
+/**
+ * URLs a bring-back block must stop on for a query value, a second `?`, or an authority read the
+ * way libpq and `pg` read it: up to the first `/`, so an `@` past it is in the path. `url` builds a
+ * URL with `secret` as its password.
+ */
+function valueAndAuthorityStops(
+  url: (host: string, rest?: string) => string,
+  wrongHost: string,
+  secret: string,
+): (readonly [string, string, string])[] {
+  return [
+    ...[
+      "sslmode=disable",
+      "sslmode=prefer",
+      "sslmode=allow",
+      "sslmode=",
+      "channel_binding=disable",
+      "application_name=",
+      "application_name=a%20b",
+      "application_name=a@b",
+      "connect_timeout=10s",
+      "connect_timeout=",
+    ].map(
+      (parameter) =>
+        [
+          `a query carrying ${parameter}`,
+          url(RECORD_HOST, `/${RECORD_DB}?${parameter}`),
+          BAD_VALUE,
+        ] as const,
+    ),
+    ...[
+      `/${RECORD_DB}?sslmode=require?host=old-cluster.example.test`,
+      `/${RECORD_DB}?application_name=a?b`,
+    ].map(
+      (rest) =>
+        [`a second ? (${rest})`, url(RECORD_HOST, rest), "the URL holds a second ?: stop"] as const,
+    ),
+    // libpq and `pg` end the authority at its first `/`: an `@` past it is in the path, so the
+    // host is the one before it, whatever the path repeats.
+    [
+      "a path that repeats the record after an @, with no userinfo",
+      `postgresql://old-cluster.example.test/x@${RECORD_HOST}/${RECORD_DB}`,
+      wrongHost,
+    ],
+    [
+      "a path that repeats the record after an @, with userinfo",
+      url("old-cluster.example.test", `/x@${RECORD_HOST}/${RECORD_DB}`),
+      wrongHost,
+    ],
+    [
+      "a password holding a raw / and a :",
+      `postgresql://app:pa/${secret}@${RECORD_HOST}/${RECORD_DB}`,
+      "the URL's port is not 5432: stop",
+    ],
+    ["a user holding a raw /", `postgresql://ap/${secret}@${RECORD_HOST}/${RECORD_DB}`, wrongHost],
+    [
+      "a database holding an @",
+      url(RECORD_HOST, `/${RECORD_DB}@old-cluster.example.test`),
+      DB_PATH,
+    ],
+    ["a database holding a /", url(RECORD_HOST, `/${RECORD_DB}/x`), DB_PATH],
+  ];
+}
+
 describe("the bring-back blocks' check of the URL against the target record", () => {
   const SECRET = "s3cret";
   /** The recorded host's `-pooler` form, as Neon names the pooled endpoint. */
@@ -2190,6 +2314,103 @@ describe("the bring-back blocks' check of the URL against the target record", ()
       ],
     ] as const) {
       it(`stops ${name}'s block before any CLI on ${why}, naming what differs and never the URL`, () => {
+        const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+        expect(run.error).toBeUndefined();
+        expect(made(run.stdout)).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain(message);
+        expect(run.stderr).toContain("nothing was changed");
+        expectUrlKeptOut(run);
+      });
+    }
+
+    it(`runs ${name}'s update for a query of only the allowed parameters, as Neon's console writes it`, () => {
+      const typed = url(
+        RECORD_HOST,
+        `/${RECORD_DB}?sslmode=require&channel_binding=require&connect_timeout=10&application_name=ticketarena-worker-20270106T101500Z`,
+      );
+      const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+      expect(run.error).toBeUndefined();
+      expect(made(run.stdout)[0]).toBe(updateCall(typed));
+      expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+    });
+
+    it(`runs ${name}'s update for each allowed value of sslmode, channel_binding, application_name and connect_timeout`, () => {
+      for (const query of ALLOWED_VALUE_QUERIES) {
+        const typed = url(RECORD_HOST, `/${RECORD_DB}?${query}`);
+        const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+        expect(run.error, query).toBeUndefined();
+        expect(made(run.stdout)[0], query).toBe(updateCall(typed));
+        expect(run.stdout, query).toContain("AFTER rc=0 urls=unset,unset,unset");
+      }
+    });
+
+    // libpq lets a query parameter override the target the authority and path name, so a URL whose
+    // host and database match the record could still reach another server, database or role.
+    const NOT_ALLOWED =
+      "the URL's query holds a parameter other than sslmode, channel_binding, application_name and connect_timeout: stop";
+    for (const [why, typed, message] of [
+      ...[
+        "host=old-cluster.example.test",
+        "hostaddr=192.0.2.1",
+        "port=6543",
+        "dbname=neondb",
+        "user=postgres",
+        "service=old",
+        "options=-csearch_path%3Dother",
+        "target_session_attrs=any",
+        "passfile=/tmp/pgpass",
+        "sslrootcert=/tmp/root.crt",
+        "HOST=old-cluster.example.test",
+        "%68ost=old-cluster.example.test",
+        "sslmode",
+      ].map(
+        (parameter) =>
+          [
+            `a query carrying ${parameter}`,
+            url(RECORD_HOST, `/${RECORD_DB}?sslmode=require&${parameter}`),
+            NOT_ALLOWED,
+          ] as const,
+      ),
+      [
+        "an empty query parameter",
+        url(RECORD_HOST, `/${RECORD_DB}?sslmode=require&&channel_binding=require`),
+        NOT_ALLOWED,
+      ],
+      [
+        "a repeated parameter",
+        url(RECORD_HOST, `/${RECORD_DB}?sslmode=require&sslmode=verify-full`),
+        "the URL's query repeats a parameter: stop",
+      ],
+      ...valueAndAuthorityStops(url, wrongHost, SECRET),
+      [
+        "several hosts",
+        url(`${RECORD_HOST},old-cluster.example.test`),
+        "the URL names more than one host: stop",
+      ],
+      [
+        "several hosts with ports",
+        url(`${RECORD_HOST}:5432,old-cluster.example.test:5432`),
+        "the URL names more than one host: stop",
+      ],
+      ["a port other than 5432", url(`${RECORD_HOST}:6543`), "the URL's port is not 5432: stop"],
+      [
+        "a query that repeats the record after an @",
+        url("old-cluster.example.test", `/neondb?application_name=@${RECORD_HOST}/${RECORD_DB}`),
+        update.startsWith("vercel")
+          ? "the URL's host is neither RECORD_HOST nor its -pooler form: stop"
+          : "the URL's host is not RECORD_HOST: stop",
+      ],
+      [
+        "a fragment",
+        url("old-cluster.example.test", `#@${RECORD_HOST}/${RECORD_DB}`),
+        "the URL holds a #: stop",
+      ],
+    ] as const) {
+      it(`stops ${name}'s block before any CLI on ${why}`, () => {
         const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
 
         expect(run.error).toBeUndefined();
@@ -2250,6 +2471,506 @@ describe("the bring-back blocks' check of the URL against the target record", ()
       });
     }
   }
+});
+
+describe("the bring-back blocks' check of the URL's scheme and characters", () => {
+  const SECRET = "s3cret";
+
+  /** The URL must reach neither a CLI's argv nor anything the block prints. */
+  function expectUrlKeptOut(run: { stdout: string; stderr: string }) {
+    expect(run.stdout).not.toContain(SECRET);
+    expect(run.stderr).not.toContain(SECRET);
+  }
+
+  for (const { name, update, stdin } of SECRET_UPDATES) {
+    const updateCall = (typed: string) => `CALL ${update} <${stdin.replace(SECRET_URL, typed)}>`;
+    const made = (stdout: string) => calls(stdout).filter((line) => !line.startsWith("CALL cd "));
+
+    it(`runs ${name}'s update for a URL starting postgres://`, () => {
+      const typed = `postgres://app:${SECRET}@${RECORD_HOST}/${RECORD_DB}?sslmode=require`;
+      const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+      expect(run.error).toBeUndefined();
+      expect(made(run.stdout)[0]).toBe(updateCall(typed));
+      expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+    });
+
+    // libpq, `pg` and the block's own parsing each read a scheme, a backslash or a control
+    // character in their own way, so the block refuses them before it parses anything.
+    const NO_SCHEME = "the URL does not start with postgresql:// or postgres://: stop";
+    const CONTROL = "the URL holds a backslash or a control character: stop";
+    for (const [why, typed, message] of [
+      [
+        "another scheme and a backslash",
+        `http://old\\x:${SECRET}@${RECORD_HOST}/${RECORD_DB}`,
+        CONTROL,
+      ],
+      ["a tab inside ://", `postgresql:/\t/app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`, CONTROL],
+      [
+        "another control character",
+        `postgresql://app:${SECRET}\x01@${RECORD_HOST}/${RECORD_DB}`,
+        CONTROL,
+      ],
+      ["a DEL", `postgresql://app:${SECRET}\x7f@${RECORD_HOST}/${RECORD_DB}`, CONTROL],
+      [
+        "a backslash in the password",
+        `postgresql://app:pa\\${SECRET}@${RECORD_HOST}/${RECORD_DB}`,
+        CONTROL,
+      ],
+      ["an uppercase scheme", `POSTGRESQL://app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`, NO_SCHEME],
+      ["a mixed-case scheme", `Postgres://app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`, NO_SCHEME],
+      ["another scheme", `http://app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`, NO_SCHEME],
+      ["a missing scheme", `app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`, NO_SCHEME],
+      ["a scheme-relative URL", `//app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`, NO_SCHEME],
+      [
+        "a scheme past a leading character",
+        `xpostgresql://app:${SECRET}@${RECORD_HOST}/${RECORD_DB}`,
+        NO_SCHEME,
+      ],
+    ] as const) {
+      it(`stops ${name}'s block before it parses the URL on ${why}, never printing it`, () => {
+        const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+        expect(run.error).toBeUndefined();
+        expect(made(run.stdout)).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain(message);
+        expect(run.stderr).toContain("nothing was changed");
+        expect(run.stdout + run.stderr).not.toContain(typed);
+        expectUrlKeptOut(run);
+      });
+    }
+
+    it(`refuses ${name}'s URL by scheme and characters before it splits it`, () => {
+      const block = bashBlockWith(update);
+      const check = block.indexOf("[[:cntrl:]]");
+      const scheme = block.indexOf("postgresql://*|postgres://*)");
+      expect(check).toBeGreaterThan(block.indexOf("read -rs"));
+      expect(scheme).toBeGreaterThan(check);
+      expect(scheme).toBeLessThan(block.indexOf("base=${"));
+      expect(block).toContain("*\\\\*");
+    });
+  }
+});
+
+describe("the bring-back blocks' check of the target record's own characters", () => {
+  const cases = SECRET_UPDATES.flatMap(({ name, update }) =>
+    RECORD_BAD_CHARACTERS.flatMap((bad) => [
+      {
+        name,
+        update,
+        bad,
+        field: "RECORD_HOST",
+        record: { recordHost: `new${bad}cluster.example.test` },
+      },
+      { name, update, bad, field: "RECORD_DB", record: { recordDb: `ticket${bad}arena` } },
+    ]),
+  );
+  for (const { name, update, bad, field, record } of cases) {
+    it(`stops ${name}'s block before it reads the URL with ${JSON.stringify(bad)} in ${field}`, () => {
+      const run = runSecretBlock(bashBlockWith(update), record);
+
+      expect(run.error).toBeUndefined();
+      expect(calls(run.stdout).filter((line) => !line.startsWith("CALL cd "))).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+      expect(run.stderr).toContain(
+        "RECORD_HOST or RECORD_DB holds a character a URL reads differently: stop",
+      );
+      expect(run.stderr).not.toContain("no URL read");
+    });
+  }
+});
+
+// The restore's runbooks and the operator's checks run psql on the target record, never on a typed
+// URL: one documented block builds psql's URL from the record, drops every inherited libpq
+// variable, and runs nothing before psql reports the recorded database.
+const RECORD_PSQL_HEADING = "#### Running psql on the recorded target";
+const RECORD_PSQL_LINK = "../operations/deployment.md#running-psql-on-the-recorded-target";
+const RECORD_PSQL_PLACEHOLDERS = {
+  host: "<recorded host>",
+  database: "<recorded database>",
+  role: "<role>",
+  step: "<3, 4 or session>",
+} as const;
+/** TLS that checks the server's certificate and name, not only encryption as `sslmode=require`. */
+const RECORD_PSQL_TLS = "sslmode=verify-full&sslrootcert=system";
+const RECORD_PSQL_URL = `DATABASE_URL="postgresql://$DB_ROLE@$RECORD_HOST/$RECORD_DB?${RECORD_PSQL_TLS}"`;
+const RECORD_PSQL_TLS_PROSE = [
+  "psql's URL asks for `sslmode=verify-full&sslrootcert=system`: libpq then checks that the server's certificate is signed by a CA the system trusts and names the recorded host, where `sslmode=require` encrypts but accepts any certificate.",
+  "`sslrootcert=system` needs psql and libpq 16 or newer (`psql --version`); an older libpq takes `system` for a file name, finds no such file and refuses to connect, so the block stops at the probe.",
+  "With an older psql, replace `sslrootcert=system` in the block with the path of the system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL.",
+  "The limit: the check proves that the server holds a certificate for the recorded host; that the recorded host is the right one rests on the record's own check against the Neon console.",
+] as const;
+const DATABASE_PROBE = `psql "$DATABASE_URL" -X -A -t -v ON_ERROR_STOP=1 -c 'SELECT current_database()'`;
+/** libpq settings an operator's shell could hold that would steer a psql left to inherit them. */
+const MISLEADING_LIBPQ = {
+  PGHOST: "runbook-wrong-host.invalid",
+  PGHOSTADDR: "not-an-address",
+  PGPORT: "6543",
+  PGDATABASE: "runbook_wrong_database",
+  PGUSER: "runbook_wrong_user",
+  PGSERVICE: "runbook-wrong-service",
+  PGSERVICEFILE: "/nonexistent/pg_service.conf",
+  PGOPTIONS: "-c search_path=runbook_wrong",
+  PGSYSCONFDIR: "/nonexistent",
+  PGTARGETSESSIONATTRS: "standby",
+  PGPASSWORD: "inherited-wrong-password",
+} as const;
+
+function recordPsqlBlock(): string {
+  const raw = readFileSync(resolve(repoRoot, DEPLOYMENT_DOC), "utf8");
+  const section = raw.slice(raw.indexOf(RECORD_PSQL_HEADING));
+  expect(raw.indexOf(RECORD_PSQL_HEADING), RECORD_PSQL_HEADING).toBeGreaterThan(-1);
+  return /```bash\n([\s\S]*?)```/.exec(section)?.[1] ?? "";
+}
+
+function fillRecordPsql(
+  block: string,
+  values: { host?: string | null; database?: string | null; role?: string | null; step?: string },
+): string {
+  let filled = block;
+  for (const key of ["host", "database", "role", "step"] as const) {
+    const value = values[key];
+    if (value !== null && value !== undefined) {
+      filled = filled.replaceAll(`'${RECORD_PSQL_PLACEHOLDERS[key]}'`, `'${value}'`);
+    }
+  }
+  return filled;
+}
+
+const libpqExports = (env: Readonly<Record<string, string>>) =>
+  Object.entries(env)
+    .map(([name, value]) => `export ${name}='${value.replaceAll("'", "'\\''")}'`)
+    .join("\n");
+
+/**
+ * The record-bound block filled with the fixture's record. The fixture's Postgres has no TLS, so
+ * the block's TLS settings become `sslmode=disable`; off the compose endpoint the record holds no
+ * port, so the fixture's port is appended to the host in the URL the block builds.
+ */
+function fixtureRecordBlock(fixture: PgTarget, onCompose: boolean, step: string): string {
+  const filled = fillRecordPsql(recordPsqlBlock(), {
+    host: onCompose ? "localhost" : fixture.host,
+    database: fixture.database,
+    role: fixture.user,
+    step,
+  }).replace(`?${RECORD_PSQL_TLS}`, "?sslmode=disable");
+  return onCompose ? filled : filled.replace("@$RECORD_HOST/", `@$RECORD_HOST:${fixture.port}/`);
+}
+
+describe("the record-bound psql block", () => {
+  const PASSWORD = "s3cret-record";
+
+  /**
+   * Runs the block in the guard bash with `psql` stubbed: each call goes to stderr as
+   * `CALL psql <args> env:<exported PG* names>`, and the database probe prints `connected`.
+   */
+  function runStubbed(
+    values: Parameters<typeof fillRecordPsql>[1],
+    options: {
+      connected?: string;
+      failProbe?: boolean;
+      fail?: string;
+      input?: string;
+      readonlyPg?: string;
+    } = {},
+  ) {
+    const stub = [
+      `CONNECTED='${options.connected ?? RECORD_DB}'`,
+      `PROBE_RC=${options.failProbe === true ? 2 : 0}`,
+      `FAIL='${options.fail ?? ""}'`,
+      'psql() { local pg=""; for n in $(compgen -e); do case "$n" in PG*) pg="$pg $n" ;; esac; done; echo "CALL psql $* env:$pg" >&2; case "$*" in *current_database*) [ "$PROBE_RC" -eq 0 ] && echo "$CONNECTED"; return "$PROBE_RC" ;; esac; case "$*" in *"$FAIL"*) [ -n "$FAIL" ] && return 3 ;; esac; return 0; }',
+      libpqExports(MISLEADING_LIBPQ),
+      options.readonlyPg === undefined ? "" : `readonly ${options.readonlyPg}`,
+    ].join("\n");
+    const script = `${stub}\n${fillRecordPsql(recordPsqlBlock(), {
+      host: RECORD_HOST,
+      database: RECORD_DB,
+      role: "app",
+      ...values,
+    })}\necho "AFTER rc=$?"\n`;
+    const run = runGuardedBash(script, options.input ?? `${PASSWORD}\n`);
+    expect(run.marker, "the block reached a real CLI past its stub").toBe("");
+    const psqlCalls = run.stderr.split("\n").filter((line) => line.startsWith("CALL psql "));
+    return { ...run, psqlCalls };
+  }
+
+  const recordUrl = `postgresql://app@${RECORD_HOST}/${RECORD_DB}?${RECORD_PSQL_TLS}`;
+  const probeCall = `CALL psql ${recordUrl} -X -A -t -v ON_ERROR_STOP=1 -c SELECT current_database() env: PGPASSWORD`;
+  const runbookCall = (file: string) =>
+    `CALL psql ${recordUrl} -X -v ON_ERROR_STOP=1 -f ${file} env: PGPASSWORD`;
+
+  for (const [step, files] of [
+    ["3", [RUNBOOK]],
+    ["4", [TOKEN_RUNBOOK, SESSION_RUNBOOK]],
+  ] as const) {
+    it(`runs step ${step}'s runbooks on the record's URL, after the database probe, with only PGPASSWORD of libpq's variables`, () => {
+      const run = runStubbed({ step });
+
+      expect(run.error).toBeUndefined();
+      expect(run.psqlCalls).toEqual([probeCall, ...files.map(runbookCall)]);
+      expect(run.stdout).toContain("AFTER rc=0");
+      expect(run.stdout + run.stderr).not.toContain(PASSWORD);
+      expect(run.stdout + run.stderr).not.toContain(MISLEADING_LIBPQ.PGPASSWORD);
+    });
+  }
+
+  it("opens an interactive session on the record's URL after the probe for the operator's checks", () => {
+    const run = runStubbed({ step: "session" });
+
+    expect(run.psqlCalls).toEqual([probeCall, `CALL psql ${recordUrl} -X env: PGPASSWORD`]);
+    expect(run.stdout).toContain("AFTER rc=0");
+  });
+
+  it("runs no runbook when psql reaches another database than the record", () => {
+    const run = runStubbed({ step: "3" }, { connected: "neondb" });
+
+    expect(run.psqlCalls).toEqual([probeCall]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain(
+      "psql reached another database than RECORD_DB: stop, nothing was changed",
+    );
+  });
+
+  it("runs no runbook when the probe fails", () => {
+    const run = runStubbed({ step: "4" }, { failProbe: true });
+
+    expect(run.psqlCalls).toEqual([probeCall]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain("psql could not reach the record: stop, nothing was changed");
+  });
+
+  it("stops step 4 before the session runbook when the reset-token runbook fails", () => {
+    const run = runStubbed({ step: "4" }, { fail: TOKEN_RUNBOOK });
+
+    expect(run.psqlCalls).toEqual([probeCall, runbookCall(TOKEN_RUNBOOK)]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain("the reset-token runbook failed: stop");
+  });
+
+  for (const [why, values, message] of [
+    [
+      "the host left as its placeholder",
+      { host: null, step: "3" },
+      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
+    ],
+    [
+      "the database left as its placeholder",
+      { database: null, step: "3" },
+      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
+    ],
+    [
+      "the role left as its placeholder",
+      { role: null, step: "3" },
+      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
+    ],
+    [
+      "an empty database",
+      { database: "", step: "3" },
+      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
+    ],
+    ...RECORD_BAD_CHARACTERS.flatMap((bad) =>
+      (
+        [
+          ["host", { host: `new${bad}cluster.example.test`, step: "3" }],
+          ["database", { database: `ticket${bad}arena`, step: "3" }],
+          ["role", { role: `ap${bad}p`, step: "3" }],
+        ] as const
+      ).map(
+        ([field, values]) =>
+          [
+            `${JSON.stringify(bad)} in the ${field}`,
+            values,
+            "RECORD_HOST, RECORD_DB or DB_ROLE holds a character a URL reads differently: stop",
+          ] as const,
+      ),
+    ),
+    ["the step left as its placeholder", {}, "STEP is neither 3, 4 nor session: stop"],
+    ["an unknown step", { step: "5" }, "STEP is neither 3, 4 nor session: stop"],
+  ] as const) {
+    it(`runs no psql and reads no password with ${why}`, () => {
+      const run = runStubbed(values);
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(message);
+      expect(run.stderr).not.toContain("no password read");
+    });
+  }
+
+  // `unset` cannot drop a readonly variable, and the block does not stop on its failure, so only
+  // a second listing shows that a PG* variable is still exported to psql.
+  for (const name of ["PGHOSTADDR", "PGSERVICE"] as const) {
+    it(`runs no psql and reads no password when the parent shell made ${name} readonly and exported`, () => {
+      const run = runStubbed({ step: "3" }, { readonlyPg: name });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(`${name} is still exported, so it may be readonly: stop`);
+      expect(run.stderr).not.toContain("no password read");
+    });
+  }
+
+  it("says in deployment.md and the learning note why it lists the exported variables again", () => {
+    expect(docText(DEPLOYMENT_DOC).replace(/\s+/g, " ")).toContain(
+      "stops if `compgen -e` still lists a `PG*` name afterwards (`unset` cannot drop a readonly variable, and its failure does not stop the block)",
+    );
+    expect(docText(LEARNING_NOTE).replace(/\s+/g, " ")).toContain(
+      "megáll, ha a `compgen -e` utána is listáz `PG*` nevet (az `unset` a readonly változót nem tudja törölni, és a hibája nem állítja meg a blokkot)",
+    );
+  });
+
+  for (const input of ["", "\n"]) {
+    it(`runs no psql when it reads no password (${JSON.stringify(input)} on stdin)`, () => {
+      const run = runStubbed({ step: "3" }, { input });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stderr).toContain("no password read: stop");
+    });
+  }
+
+  it("is the block the docs send the runbooks and the operator's checks to", () => {
+    const block = recordPsqlBlock();
+    for (const line of [
+      RECORD_PSQL_URL,
+      DATABASE_PROBE,
+      PSQL_COMMAND,
+      TOKEN_COMMAND,
+      SESSION_COMMAND,
+    ]) {
+      expect(block, line).toContain(line);
+    }
+    // The probe comes before every runbook.
+    for (const command of [PSQL_COMMAND, TOKEN_COMMAND, SESSION_COMMAND]) {
+      expect(block.indexOf(DATABASE_PROBE)).toBeLessThan(block.indexOf(command));
+    }
+    for (const doc of DOCS) {
+      expect(docText(doc), doc).toContain(`(${RECORD_PSQL_LINK})`);
+    }
+    const raw = readFileSync(resolve(repoRoot, DEPLOYMENT_DOC), "utf8");
+    const prose = raw.slice(raw.indexOf(RECORD_PSQL_HEADING)).replace(/\s+/g, " ");
+    for (const sentence of [
+      ...RECORD_PSQL_TLS_PROSE,
+      "A record value or role holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the password.",
+    ]) {
+      expect(prose, sentence).toContain(sentence);
+    }
+    expect(prose).not.toContain("?sslmode=require");
+    expect(docText(RECOVERY_DOC).replace(/\s+/g, " ")).toContain(
+      "On a logical restore these runbooks run only through the record-bound psql block, [Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target), never on a typed URL.",
+    );
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    expect(section).toContain(
+      "opened with the record-bound psql block and `STEP='session'` ([Running psql on the recorded target](#running-psql-on-the-recorded-target))",
+    );
+  });
+
+  // The block run with the real psql the runbook tests use, its parent environment pointing libpq
+  // elsewhere. On the compose endpoint (CI) psql runs in the container: a `psql` function passes it
+  // exactly the PG* variables exported where the block calls it, by name, so an inherited one the
+  // block failed to drop would reach it, and gives it the `-f` file on stdin. The fixture's Postgres
+  // has no TLS, so the block's TLS settings are the one text the test changes (and, off the compose
+  // endpoint, the port it appends to the host, since the record holds no port). `control` runs,
+  // instead of the block, a psql on the same URL with the right password that keeps the inherited
+  // variables: it must fail, or the test would prove nothing.
+  function realRun(url: string, step: string, input: string) {
+    const fixture = pgTarget(url);
+    const onCompose = isComposeEndpoint(fixture.host, fixture.port);
+    if (!(onCompose || localPsqlAvailable())) {
+      throw new Error(
+        `TEST_DATABASE_URL (${fixture.host}:${fixture.port}) is not the docker-compose endpoint and there is no psql on PATH`,
+      );
+    }
+    const compose = `docker compose -f '${resolve(repoRoot, "docker-compose.yml").replaceAll("\\", "/")}' exec -T "\${envs[@]}" postgres psql "\${args[@]}"`;
+    const wrapper = [
+      "psql() {",
+      '  local envs=() args=() input="" probe="" name',
+      '  for name in $(compgen -e); do case "$name" in PG*) envs+=(-e "$name") ;; esac; done',
+      "  while [ $# -gt 0 ]; do",
+      '    case "$1" in',
+      "      -f) input=$2; args+=(-f -); shift 2 ;;",
+      '      -c) probe=1; args+=("$1" "$2"); shift 2 ;;',
+      '      *) args+=("$1"); shift ;;',
+      "    esac",
+      "  done",
+      `  if [ -n "$input" ]; then ${compose} < "$input"`,
+      `  elif [ -n "$probe" ]; then ${compose} < /dev/null`,
+      `  else ${compose}; fi`,
+      "}",
+    ].join("\n");
+    const host = onCompose ? "localhost" : `${fixture.host}:${fixture.port}`;
+    const body =
+      step === "control"
+        ? `read -rs PGPASSWORD; export PGPASSWORD\npsql "postgresql://${fixture.user}@${host}/${fixture.database}?sslmode=disable" -X -A -t -c 'SELECT current_database()'`
+        : fixtureRecordBlock(fixture, onCompose, step);
+    const dir = mkdtempSync(join(tmpdir(), "record-psql-"));
+    try {
+      const scriptPath = join(dir, "block.sh");
+      writeFileSync(scriptPath, `${onCompose ? wrapper : ""}\n${body}\n`);
+      return spawnSync(BASH, [scriptPath.replaceAll("\\", "/")], {
+        input,
+        encoding: "utf8",
+        cwd: repoRoot,
+        env: { ...process.env, ...MISLEADING_LIBPQ, MSYS_NO_PATHCONV: "1" },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("probes and reaches the fixture's database through real psql although PGHOST, PGSERVICE, PGDATABASE and others point elsewhere", () => {
+    const fixture = pgTarget(database.url);
+    const run = realRun(
+      database.url,
+      "session",
+      `${fixture.password}\nSELECT current_database();\n`,
+    );
+
+    expect(run.error).toBeUndefined();
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout.split("\n")).toContain(` ${fixture.database}`);
+  });
+
+  it("would not reach it with those variables left in place: the positive control", () => {
+    const fixture = pgTarget(database.url);
+    const run = realRun(database.url, "control", `${fixture.password}\n`);
+
+    expect(run.error).toBeUndefined();
+    expect(run.status).not.toBe(0);
+    // Refused for an inherited variable, not for the password or a missing psql.
+    expect(run.stderr).toMatch(/runbook-wrong-service|pg_service\.conf|not-an-address|6543/);
+  });
+
+  const restored = setupTestDatabase();
+
+  it("runs step 3's runbook through real psql on the record, after which its check returns 0 and 0", async () => {
+    const fixture = pgTarget(restored.url);
+    const db = new pg.Client({ connectionString: restored.url });
+    await db.connect();
+    try {
+      const pending = "40000000-0000-4000-8000-000000000019";
+      await db.query(
+        `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
+         VALUES ('30000000-0000-4000-8000-000000000019', 'record@example.com', 'h', now())`,
+      );
+      await db.query(
+        `INSERT INTO identity.outbox_events (id, "aggregateType", "aggregateId", "eventType", payload)
+         VALUES ($1, 'password_reset_request', $2, 'user.password_reset_request_received', '{}')`,
+        [pending, pending],
+      );
+
+      const run = realRun(restored.url, "3", `${fixture.password}\n`);
+
+      expect(run.error).toBeUndefined();
+      expect(run.status).toBe(0);
+      expect((await db.query(VERIFICATION_QUERY)).rows).toEqual([
+        { unfrozen_accounts: "0", undecided_requests: "0" },
+      ]);
+    } finally {
+      await db.end();
+    }
+  });
 });
 
 describe("the logical restore's proof that pooled clients are gone", () => {

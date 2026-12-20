@@ -172,9 +172,13 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
        checks of the URLs the apps are given are built from this record, never from those URLs.
     3. **Run the logical-restore runbook**
        [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
-       with psql set to stop at the first error. Before running this runbook, compare the host and
-       the database of the URL you give psql here with the record, character by character, and
-       stop on any difference; run its check and those of 4 on that URL too. Then run it exactly as
+       with psql set to stop at the first error. Run it with the record-bound psql block
+       ([Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target)) and `STEP='3'`: the block builds
+       psql's URL from the record, drops every inherited `PG*` variable and runs the runbook only
+       once `SELECT current_database()` returns the recorded database; a typed URL could name the
+       record's host and database and still reach another server through a query parameter or a
+       `PG*` variable. Run its check and those of 4 in the same block with `STEP='session'`. The
+       block runs it exactly as
        `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql`
        (no `-1`: the file has its own `BEGIN`/`COMMIT`). psql's default reads on after a failed
        statement, so the lock, the xid rewrite or the decisions could fail, the `COMMIT` only roll
@@ -189,7 +193,8 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
     4. **Run the reset-token and the session runbooks** above, with the same commands and checks
        (`psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`
        and `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql`,
-       each check returning 0): a dump taken before the last redemptions and sign-outs brings back
+       each check returning 0), through the same block with `STEP='4'`, which runs them in that
+       order and stops at the first that fails: a dump taken before the last redemptions and sign-outs brings back
        `usedAt`, `invalidatedAt` and `revokedAt` as they were when it was taken, and for a
        dump taken with the apps stopped it only costs the holders of a pending link a new request
        and every user a new sign-in.

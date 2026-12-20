@@ -112,7 +112,7 @@ blocks: running them is not a supported point-in-time restore. Each runs in its 
 (`BEGIN`/`COMMIT` in the file), with psql set to stop at the first error, so a failed statement
 exits non-zero and commits nothing. A second run changes nothing. The logical-restore runbook
 (`logical-restore-reset-requests.sql`) is described in
-[the database docs](../database/index.md#identity-schema). Every psql command here takes a password-free `DATABASE_URL`, with the password in `PGPASSWORD` (`read -rs PGPASSWORD && export PGPASSWORD`, then `unset PGPASSWORD`), as [Passing the database password to psql](../operations/deployment.md#passing-the-database-password-to-psql) explains: a password in the URL shows in `ps` while psql runs.
+[the database docs](../database/index.md#identity-schema). Every psql command here takes a password-free `DATABASE_URL`, with the password in `PGPASSWORD` (`read -rs PGPASSWORD && export PGPASSWORD`, then `unset PGPASSWORD`), as [Passing the database password to psql](../operations/deployment.md#passing-the-database-password-to-psql) explains: a password in the URL shows in `ps` while psql runs. On a logical restore these runbooks run only through the record-bound psql block, [Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target), never on a typed URL.
 
 - [`packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`](../../packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql)
   sets `invalidatedAt` on every reset token that is not used, not invalidated and not expired on

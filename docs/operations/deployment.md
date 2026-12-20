@@ -358,10 +358,10 @@ reaches only deployments made after the change, so the web app is deployed again
    the same in all three. Read the role of each URL from the Neon console's connection details
    or from the setup record; Fly and GitHub secrets cannot be read back. A Vercel Preview or
    Development scope `DATABASE_URL` that points at this database is a writer too. If they name
-   different roles, do 1 to 4 below for each of them, and
-   list every one of them in the queries of 3 and 4 (`usename IN ('<role>', …)`). Rotation alone
-   does not stop a writer: a connection that authenticated before it keeps working, on Neon and
-   through its pooler, so the sessions are ended too.
+   different roles, do 1 and 3 to 6 below for each of them, 2 once, after all the resets, and list
+   every one of them in the queries of 5 and 6 (`usename IN ('<role>', …)`). Rotation alone does not
+   stop a writer: a connection that authenticated before it keeps working, on Neon and through its
+   pooler, so the compute is restarted and the sessions are ended too.
 
    Before 1, list every role that has a session, as the operator's role:
 
@@ -369,53 +369,100 @@ reaches only deployments made after the change, so the web app is deployed again
    SELECT usename, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY usename;
    ```
 
-   Every role in the result other than the operator's must be one of the app roles that 1 to 4
+   Every role in the result other than the operator's must be one of the app roles that 1 to 6
    cover, or have a written explanation of why it cannot write to the database; otherwise stop
    here and follow **If you stop** below. Run all of step 4 before opening any other session for
-   the dump: 3 also ends the operator's other sessions of the same role.
+   the dump: 2 ends every session of the compute, and 5 also ends the operator's other sessions of
+   the same role.
    1. Reset the role's password (Neon console → Roles → Reset password).
-   2. Check that the old one is refused. Enter it without it reaching argv or the shell history;
-      `<password-free URL>` is the old cluster's direct URL without its password:
+   2. Once every role's password is reset, restart the old cluster's compute (Neon console → the
+      branch → Computes → Restart; the Neon API's
+      `POST /projects/{project_id}/endpoints/{endpoint_id}/restart` is meant to do the same; neither
+      the labels nor the API call are verified), and wait until the compute is active again. Neon
+      documents the restart for a reset password
+      ([Neon on resetting a password](https://neon.com/docs/manage/roles#reset-a-password)): a client
+      that authenticated before the reset stays connected until the compute restarts. Through the
+      pooler in transaction mode
+      ([Neon on connection pooling](https://neon.com/docs/connect/connection-pooling#connection-pooling-in-transaction-mode))
+      an idle client holds no Postgres backend at all and gets one back for its next transaction,
+      so no count of backends can show it gone; the restart drops direct and pooled clients alike.
+   3. Check that the old password is refused on both endpoints, the direct host and the `-pooler`
+      host. Enter it without it reaching argv or the shell history; `<password-free direct URL>` and
+      `<password-free pooled URL>` are the old cluster's direct and pooled URLs without their
+      password:
 
       ```bash
-      read -rs OLD_PGPASSWORD
-      PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free URL>" -X -c 'SELECT 1'
-      unset OLD_PGPASSWORD
+      (
+        read -rs OLD_PGPASSWORD && [ -n "$OLD_PGPASSWORD" ] || { echo "no password read: stop" >&2; exit 1; }
+        PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free direct URL>" -X -c 'SELECT 1'
+        PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free pooled URL>" -X -c 'SELECT 1'
+        unset OLD_PGPASSWORD
+      )
       ```
 
-      psql must fail with a password authentication error.
-   3. With the **new** password (as in [Passing the database password to
-      psql](#passing-the-database-password-to-psql)), end every other session of the role:
+      Each psql must fail with a password authentication error.
+   4. With the **new** password, after the restart, list every role that has a session again
+      (as in [Passing the database password to psql](#passing-the-database-password-to-psql)),
+      with the query above: the same rule applies to its result.
+   5. End every other session of the role:
 
       ```sql
       SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();
       ```
 
-   4. Check that none is left, other than your own session:
+   6. Check that none is left, other than your own session:
 
       ```sql
       SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();
       ```
 
-   Take the dump only when, for every role, the old password is refused and this returns 0.
-   A session that reappears after 3 authenticated with the new password, so something still holds
-   it: find it before going on, with
+   Take the dump only when, for every role, the compute has restarted after its password reset,
+   the old password is refused on the direct and on the pooled endpoint, and the count of 6
+   returns 0. A session that reappears after 5 authenticated with the new password, so something
+   still holds it: find it before going on, with
    `SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`.
-   If either check cannot be shown, do not take the dump: stop here and follow **If you stop** below.
-   When `pg_dump` finishes, run the count of 4 again: it must still return 0. If it does not, run
-   the `pid, application_name, client_addr` query above, treat the dump as invalid and repeat
-   step 4 before taking a new one.
+   If any of these checks cannot be shown, do not take the dump: stop here and follow **If you
+   stop** below. When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it
+   does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid
+   and repeat step 4 before taking a new one.
 
-**Bring them back**, once the restore's runbooks and their checks have passed:
+**Bring them back**, once the restore's runbooks and their checks have passed. Each URL goes back
+through a secret update, and each update must succeed before its own restart, web deploy or
+workflow re-enable runs: every block below runs the next step only when the update exited 0, and
+forgets the URL either way. If a secret update fails, stop: do not restart the worker, deploy the
+web app or re-enable Deploy, and follow **If you stop** below. Paste each block whole: its parentheses
+make the shell read all of it before `read -rs` waits for the URL, so no later line is taken as
+the URL, and run it in a subshell, so neither the URL nor `set -o pipefail` stays in your shell.
+`set -o pipefail` makes the pipeline fail when `printf` fails too, not only the update. A block
+that reads an empty URL stops before any CLI runs, and a block whose restart, deploy or re-enable
+fails prints which step failed. Any non-zero exit from a block means stop: do not go on to the next
+block, and follow **If you stop** below.
 
 1. The worker, on the machine recorded in step 2: stage the new cluster's direct URL, apply it,
-   then start the machine:
+   then start the machine. First, on the database the worker is given, as the operator, close
+   your other sessions of the worker's role and check that this returns 0:
+
+   ```sql
+   SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND pid <> pg_backend_pid();
+   ```
+
+   Then:
 
    ```bash
-   read -rs WORKER_URL
-   printf 'DATABASE_URL=%s\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker; unset WORKER_URL
-   fly secrets deploy --app ticketarena-worker
-   fly machine start <machine id> --app ticketarena-worker
+   (
+     set -o pipefail
+     read -rs WORKER_URL && [ -n "$WORKER_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
+     printf 'DATABASE_URL=%s\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker
+     rc=$?
+     unset WORKER_URL
+     if [ "$rc" -ne 0 ]; then
+       echo "secret update failed (exit $rc): stop and follow If you stop" >&2
+       false
+     else
+       fly secrets deploy --app ticketarena-worker && fly machine start <machine id> --app ticketarena-worker ||
+         { echo "worker restart failed: stop and follow If you stop" >&2; false; }
+     fi
+   )
    ```
 
    `read -rs` takes the direct URL without echoing it, and `printf` is a shell builtin, so the URL
@@ -424,20 +471,48 @@ reaches only deployments made after the change, so the web app is deployed again
    same way.
    `fly secrets deploy` on a stopped machine is expected to update it without starting it (not
    verified); either way the secret is in place before the worker runs. Wait for a healthy start:
-   `fly machine status <machine id> --app ticketarena-worker` shows it `started`,
-   `fly checks list --app ticketarena-worker` shows `health` passing, and
-   `fly logs --app ticketarena-worker` shows `worker listening` and no
-   `password authentication failed`.
+   `fly machine status <machine id> --app ticketarena-worker` shows it `started` and
+   `fly checks list --app ticketarena-worker` shows `health` passing. That check only shows that
+   the process serves `/health`, whose `status` is always `ok`. The worker's start does not wait
+   for the database: its loops connect when they first use it, and the outbox relays start before
+   the consumers subscribe, so they may query Postgres, and fail, before `worker listening` is
+   logged. So check separately that it reaches the database it was given:
+   - `fly logs --app ticketarena-worker`, read from the machine's start, not from
+     `worker listening`, and for at least 2 minutes after the start, shows `worker listening` and
+     neither `outbox relay tick failed` (each outbox relay queries Postgres every 250 ms; the
+     worker logs a cause's first failure at once, then at most once every 60 s) nor
+     `password authentication failed`;
+   - `/health`'s `outbox` field is an object (`alert`, `services`), not `"unavailable"`: it is the
+     result of the worker's own query of the outbox tables. `/health` is private, so read it on the
+     machine (not verified):
+     `fly ssh console --app ticketarena-worker --command "node -e \"fetch('http://127.0.0.1:8080/health').then((r) => r.text()).then(console.log)\""`;
+   - the count above, run again, returns at least 1. The worker sets no `application_name`, so the
+     role and the database are the filter; here the web app and deploys are still off, so the
+     session is the worker's, on this database. Its URL is the direct one, so each of its
+     connections is a backend here. If the count was not 0 before the start, find those sessions
+     with the `pid, application_name, client_addr` query of step 4 before going on.
+
+   If any of these fails, the worker does not reach the database: stop it again
+   (`fly machine stop <machine id> --app ticketarena-worker`), do not bring back the web app, and
+   find why before going on.
 2. The web app, from the same worktree:
 
    ```bash
-   cd ../ticketarena-production-web
-   read -rs WEB_URL
-   printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production; unset WEB_URL
-   vercel pull --yes --environment=production
-   vercel build --prod
-   vercel deploy --prebuilt --prod
-   cd -
+   (
+     set -o pipefail
+     cd ../ticketarena-production-web || exit 1
+     read -rs WEB_URL && [ -n "$WEB_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
+     printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production
+     rc=$?
+     unset WEB_URL
+     if [ "$rc" -ne 0 ]; then
+       echo "secret update failed (exit $rc): stop and follow If you stop" >&2
+       false
+     else
+       vercel pull --yes --environment=production && vercel build --prod && vercel deploy --prebuilt --prod ||
+         { echo "web deploy failed: stop and follow If you stop" >&2; false; }
+     fi
+   )
    ```
 
    `WEB_URL` is the new cluster's **pooled** URL; `vercel env add` reads the value from standard
@@ -445,9 +520,19 @@ reaches only deployments made after the change, so the web app is deployed again
 3. Deploys, with the new direct URL:
 
    ```bash
-   read -rs DEPLOY_URL
-   printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED; unset DEPLOY_URL
-   gh workflow enable Deploy
+   (
+     set -o pipefail
+     read -rs DEPLOY_URL && [ -n "$DEPLOY_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
+     printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED
+     rc=$?
+     unset DEPLOY_URL
+     if [ "$rc" -ne 0 ]; then
+       echo "secret update failed (exit $rc): stop and follow If you stop" >&2
+       false
+     else
+       gh workflow enable Deploy || { echo "Deploy re-enable failed: stop and follow If you stop" >&2; false; }
+     fi
+   )
    ```
 
    `gh secret set` reads the value from standard input. If `main` moved meanwhile,
@@ -456,20 +541,26 @@ reaches only deployments made after the change, so the web app is deployed again
 **If you stop** at any step of "Take the apps off" (a failed `vercel build` or deploy included) or
 before the switch, bring back whatever that step and the ones before it changed, on the old cluster.
 If step 4 reset a role's password, every URL given back below carries the password step 4 set;
-the old one is refused now:
+the old one is refused now. A secret update that fails here too is not retried blindly: find why
+before going on.
 
+- the worker, if it was stopped: as in step 1 of "Bring them back" (the same `read -rs WORKER_URL`
+  and `printf` form), on the machine recorded in step 2, with the old cluster's direct URL with the
+  password step 4 set. If step 4 reset no password, its `DATABASE_URL` still authenticates: do not
+  run that block, run only `fly machine start <machine id> --app ticketarena-worker`. Wait for the
+  same healthy start and the same log and `/health` checks. The session count applies only when the
+  web app is really off: if you stopped at step 2, or at step 3 before its deploy finished (because
+  `vercel env rm`, `vercel build` or the deploy failed), the current production deployment still
+  has its `DATABASE_URL`, its sessions of the same role are expected and the count
+  proves nothing, so rely on the log and `/health` checks there. Otherwise bring the worker back
+  before the web app, so the session count sees only the worker;
 - the web app: if `DATABASE_URL` was removed, add it again with the old cluster's pooled URL and
   deploy, as in step 2 of "Bring them back" (if the worktree was never created, create it as in
   step 3 above first). If removing it failed, you stopped at step 3, before step 4 could reset a
   password: the current deployment still has its `DATABASE_URL` and nothing is needed;
-- the worker, if it was stopped: as in step 1 of "Bring them back" (the same `read -rs WORKER_URL`
-  and `printf` form), on the machine recorded in step 2, with the old cluster's direct URL with the
-  password step 4 set. If step 4 reset no password, its `DATABASE_URL` still authenticates: skip
-  `fly secrets import` and `fly secrets deploy` and only start the machine. Wait for the same
-  healthy start;
 - deploys, if they were frozen: if step 4 reset the password, set `DATABASE_URL_UNPOOLED` as in
-  step 3 of "Bring them back" (the old cluster's direct URL with the new password); then
-  `gh workflow enable Deploy`;
+  step 3 of "Bring them back" (the old cluster's direct URL with the new password), which
+  re-enables Deploy once the secret is set; otherwise `gh workflow enable Deploy`;
 - then the cleanup below.
 
 **Every exit path ends with the cleanup**, whether the restore completed or was abandoned, run from
@@ -489,11 +580,18 @@ on `--force`.
   unless the project's Deployment Protection covers them.
 - Skew Protection, if on, can route browsers that loaded an earlier deployment to it.
 - A write through such a deployment after the dump would land on the old cluster and be lost;
-  step 4 is what proves none can happen, by rotating every app role's password and then ending
-  every other session of it before the dump (rotation alone does not, because a connection opened
-  before it keeps working;
+  step 4 is what proves none can happen, by rotating every app role's password, restarting the
+  compute so that no client that authenticated before stays connected, directly or through the
+  pooler, and then ending every other session of it before the dump (rotation alone does not,
+  because a connection opened before it keeps working;
   [Vercel on rotating secrets](https://vercel.com/docs/environment-variables/rotating-secrets)).
   Not verified on a real deployment.
+- On Neon's transaction-mode pooler an idle client holds no backend, so a count of 0 says nothing
+  about pooled clients without the compute restart. The restart also drops every other connection
+  to that compute, the operator's included. Its console labels and API call are not verified.
+- The worker's database check rests on its outbox relays' log, its `/health` `outbox` field and a
+  session of its role; it proves a connection and a working query, not that every consumer is
+  healthy.
 
 #### Passing the database password to psql
 

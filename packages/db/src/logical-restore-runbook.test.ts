@@ -1,7 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { parse } from "pg-connection-string";
@@ -577,9 +586,18 @@ describe("the psql the runbook tests run", () => {
 
   it("runs the runbook psql on the fixture's database when TEST_DATABASE_URL omits the port and PGPORT supplies it", async () => {
     const fixture = new URL(database.url);
+    // The port the fixture's pg client settled on (the URL's, a query `port`, an inherited PGPORT
+    // or pg's default), never the URL's alone, which is empty when the fixture's URL has none.
+    const resolvedPort = String(new pg.Client({ connectionString: database.url }).port);
     const withoutPort = new URL(database.url);
     withoutPort.port = "";
-    vi.stubEnv("PGPORT", fixture.port);
+    // A query `port` would also supply it; dropped, so the PGPORT fallback runs in every setup.
+    withoutPort.search = withoutPort.search
+      .replace(/^\?/, "")
+      .split("&")
+      .filter((raw) => raw !== "" && new URLSearchParams(raw).keys().next().value !== "port")
+      .join("&");
+    vi.stubEnv("PGPORT", resolvedPort);
     try {
       // The fixture's own pg client, given the port-less URL, reaches the fixture's server.
       const db = new pg.Client({ connectionString: withoutPort.toString() });
@@ -813,7 +831,8 @@ describe("the point-in-time restore of the identity database", () => {
       "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
       "SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
       "read -rs OLD_PGPASSWORD",
-      `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free URL>" -X -c 'SELECT 1'`,
+      `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free direct URL>" -X -c 'SELECT 1'`,
+      `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free pooled URL>" -X -c 'SELECT 1'`,
       'at any step of "Take the apps off" (a failed `vercel build` or deploy included)',
       "Not verified on a real deployment",
     ]) {
@@ -826,18 +845,18 @@ describe("the point-in-time restore of the identity database", () => {
     for (const step of [
       "4. Prove that every app writer has stopped. Mandatory:",
       "the web app's pooled `DATABASE_URL`, the worker's direct `DATABASE_URL` and the deploy workflow's `DATABASE_URL_UNPOOLED`",
-      "If they name different roles, do 1 to 4 below for each of them",
+      "If they name different roles, do 1 and 3 to 6 below for each of them, 2 once, after all the resets,",
       "Reset the role's password (Neon console → Roles → Reset password).",
-      "psql must fail with a password authentication error.",
-      "Take the dump only when, for every role, the old password is refused and this returns 0.",
-      "If either check cannot be shown, do not take the dump: stop here and follow **If you stop** below.",
+      "Each psql must fail with a password authentication error.",
+      "Take the dump only when, for every role, the compute has restarted after its password reset, the old password is refused on the direct and on the pooled endpoint, and the count of 6 returns 0.",
+      "If any of these checks cannot be shown, do not take the dump: stop here and follow **If you stop** below.",
       "A write through such a deployment after the dump would land on the old cluster and be lost; step 4 is what proves none can happen",
       "SELECT usename, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY usename;",
-      "Every role in the result other than the operator's must be one of the app roles that 1 to 4 cover, or have a written explanation of why it cannot write to the database; otherwise stop here",
+      "Every role in the result other than the operator's must be one of the app roles that 1 to 6 cover, or have a written explanation of why it cannot write to the database; otherwise stop here",
       "A Vercel Preview or Development scope `DATABASE_URL` that points at this database is a writer too.",
       "Read the role of each URL from the Neon console's connection details or from the setup record; Fly and GitHub secrets cannot be read back.",
-      "Run all of step 4 before opening any other session for the dump: 3 also ends the operator's other sessions of the same role.",
-      "When `pg_dump` finishes, run the count of 4 again: it must still return 0. If it does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid and repeat step 4",
+      "Run all of step 4 before opening any other session for the dump: 2 ends every session of the compute, and 5 also ends the operator's other sessions of the same role.",
+      "When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid and repeat step 4",
       "If removing it failed, you stopped at step 3, before step 4 could reset a password: the current deployment still has its `DATABASE_URL` and nothing is needed;",
     ]) {
       expect(deployment, step).toContain(step);
@@ -847,6 +866,9 @@ describe("the point-in-time restore of the identity database", () => {
       "with its new password if you rotated it",
       "only if the password was rotated",
       "nothing is needed unless step 4 reset the password",
+      "do 1 to 4 below for each of them",
+      "If either check cannot be shown",
+      "the old password is refused and this returns 0",
     ]) {
       expect(deployment, stale).not.toContain(stale);
     }
@@ -870,10 +892,7 @@ describe("the point-in-time restore of the identity database", () => {
       "`password authentication failed`",
       "the old cluster's direct URL with the password step 4 set",
       "read -rs WORKER_URL",
-      `printf 'DATABASE_URL=%s\\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker; unset WORKER_URL`,
       "(the same `read -rs WORKER_URL` and `printf` form)",
-      `printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production; unset WEB_URL`,
-      `printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED; unset DEPLOY_URL`,
     ]) {
       expect(section, step).toContain(step);
     }
@@ -918,6 +937,313 @@ describe("the point-in-time restore of the identity database", () => {
     for (const doc of [...DOCS, RECOVERY_DOC]) {
       expect(docText(doc), doc).toContain(`(${PASSWORD_TO_PSQL})`);
     }
+  });
+});
+
+// The logical restore gives each app its URL back through a secret update, then restarts, deploys or
+// unfreezes. The update's failure must stop that next step, so each documented block is run as
+// written in bash, with the CLIs replaced by stubs that record their calls and fail on demand.
+const LOGICAL_RESTORE_HEADING = "### Taking the apps off the database for a logical restore";
+const PASSWORD_HEADING = "#### Passing the database password to psql";
+const SECRET_URL = "postgresql://app:s3cret@new-cluster.example.test/ticketarena";
+
+function logicalRestoreSection(): string {
+  const raw = readFileSync(resolve(repoRoot, DEPLOYMENT_DOC), "utf8");
+  return raw.slice(raw.indexOf(LOGICAL_RESTORE_HEADING), raw.indexOf(PASSWORD_HEADING));
+}
+
+/** The subsection's one fenced bash block that runs `command`, without its fences. */
+function bashBlockWith(command: string): string {
+  const blocks = [...logicalRestoreSection().matchAll(/```bash\n([\s\S]*?)```/g)].map(
+    (match) => match[1] ?? "",
+  );
+  const found = blocks.filter((block) => block.includes(command));
+  expect(found, command).toHaveLength(1);
+  return found[0] ?? "";
+}
+
+/** The CLIs a documented block may call; each also gets a failing executable on the guard PATH. */
+const GUARDED_CLIS = ["fly", "vercel", "gh", "psql"] as const;
+
+/**
+ * The bash the blocks run in. On Windows `bash` on PATH may be WSL's, which neither forwards the
+ * environment nor reads Windows paths, so Git Bash is resolved explicitly there.
+ */
+function resolveBash(): string {
+  if (process.platform !== "win32") {
+    return "bash";
+  }
+  const candidates: string[] = [];
+  const execPath = spawnSync("git", ["--exec-path"], { encoding: "utf8" });
+  if (execPath.status === 0) {
+    // `git --exec-path` is <git root>/mingw64/libexec/git-core.
+    const gitRoot = resolve(execPath.stdout.trim(), "../../..");
+    candidates.push(resolve(gitRoot, "usr/bin/bash.exe"), resolve(gitRoot, "bin/bash.exe"));
+  }
+  candidates.push(
+    "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+    "C:\\Program Files\\Git\\bin\\bash.exe",
+  );
+  const found = candidates.find((candidate) => existsSync(candidate));
+  if (found === undefined) {
+    throw new Error(
+      `no Git Bash found (tried ${candidates.join(", ")}): the documented blocks need Git for Windows' bash, not WSL's`,
+    );
+  }
+  return found;
+}
+
+const BASH = resolveBash();
+
+/**
+ * Runs `script` in bash with a minimal environment: PATH is only a temp directory holding failing
+ * `fly`, `vercel`, `gh` and `psql` executables that append to a marker file, and nothing else is
+ * inherited (no BASH_ENV, no tokens). A block that ever bypassed the function stubs would leave
+ * its call in `marker` instead of reaching a real CLI.
+ */
+function runGuardedBash(script: string, input: string) {
+  const dir = mkdtempSync(join(tmpdir(), "runbook-bash-"));
+  try {
+    const marker = join(dir, "real-cli-called").replaceAll("\\", "/");
+    for (const cli of GUARDED_CLIS) {
+      const path = join(dir, cli);
+      writeFileSync(path, `#!/bin/sh\necho "${cli} $*" >> '${marker}'\nexit 97\n`);
+      chmodSync(path, 0o755);
+    }
+    const scriptPath = join(dir, "block.sh");
+    writeFileSync(scriptPath, script);
+    const run = spawnSync(BASH, [scriptPath.replaceAll("\\", "/")], {
+      input,
+      encoding: "utf8",
+      env: { PATH: dir },
+    });
+    return { ...run, marker: existsSync(marker) ? readFileSync(marker, "utf8") : "" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Runs a documented block in bash with `fly`, `vercel`, `gh`, `psql` and `cd` stubbed as functions:
+ * each call is printed as `CALL <command> <args> <stdin>`, and a call starting with `fail` exits 7.
+ * `failPrintf` makes the builtin `printf` fail instead, which only `set -o pipefail` turns into the
+ * pipeline's status. Every setting is written into the script, since no environment is passed on.
+ */
+function runSecretBlock(
+  block: string,
+  options: { fail?: string; failPrintf?: boolean; input?: string } = {},
+) {
+  const fail = (options.fail ?? "").replaceAll("'", "'\\''");
+  const stubs = [
+    `FAIL='${fail}'`,
+    // `read -d ''` takes all of stdin without an external `cat`, which the guard PATH lacks.
+    `stub() { local input=""; IFS= read -r -d '' input; while [[ $input == *$'\\n' ]]; do input=\${input%$'\\n'}; done; echo "CALL $* <$input>"; case "$*" in "$FAIL"*) [ -n "$FAIL" ] && return 7;; esac; return 0; }`,
+    ...GUARDED_CLIS.map((cli) => `${cli}() { stub ${cli} "$@"; }`),
+    'cd() { echo "CALL cd $*"; }',
+    options.failPrintf === true ? "printf() { return 5; }" : "",
+  ].join("\n");
+  const script = `${stubs}\n${block.replaceAll("<machine id>", "m1")}\necho "AFTER rc=$? urls=\${WORKER_URL-unset},\${WEB_URL-unset},\${DEPLOY_URL-unset}"\n`;
+  const run = runGuardedBash(script, options.input ?? `${SECRET_URL}\n`);
+  expect(run.marker, "a block reached a real CLI past its stub").toBe("");
+  return run;
+}
+
+function calls(stdout: string): string[] {
+  return stdout.split("\n").filter((line) => line.startsWith("CALL "));
+}
+
+const SECRET_UPDATES = [
+  {
+    name: "the worker's Fly secret",
+    update: "fly secrets import --stage --app ticketarena-worker",
+    stdin: `DATABASE_URL=${SECRET_URL}`,
+    next: [
+      "fly secrets deploy --app ticketarena-worker",
+      "fly machine start m1 --app ticketarena-worker",
+    ],
+    stopLine: "worker restart failed: stop and follow If you stop",
+  },
+  {
+    name: "the web app's Vercel variable",
+    update: "vercel env add DATABASE_URL production",
+    stdin: SECRET_URL,
+    next: [
+      "vercel pull --yes --environment=production",
+      "vercel build --prod",
+      "vercel deploy --prebuilt --prod",
+    ],
+    stopLine: "web deploy failed: stop and follow If you stop",
+  },
+  {
+    name: "the deploy workflow's GitHub secret",
+    update: "gh secret set DATABASE_URL_UNPOOLED",
+    stdin: SECRET_URL,
+    next: ["gh workflow enable Deploy"],
+    stopLine: "Deploy re-enable failed: stop and follow If you stop",
+  },
+] as const;
+
+describe("the logical restore's secret updates", () => {
+  for (const { name, update, stdin, next, stopLine } of SECRET_UPDATES) {
+    it(`passes ${name} on stdin, forgets it, then runs what follows in order`, () => {
+      const run = runSecretBlock(bashBlockWith(update));
+
+      expect(run.error).toBeUndefined();
+      const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
+      expect(made).toEqual([`CALL ${update} <${stdin}>`, ...next.map((call) => `CALL ${call} <>`)]);
+      expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+    });
+
+    it(`stops before anything that follows when ${name} fails, and still forgets the URL`, () => {
+      const run = runSecretBlock(bashBlockWith(update), {
+        fail: update.split(" ").slice(0, 3).join(" "),
+      });
+
+      expect(run.error).toBeUndefined();
+      const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
+      expect(made).toEqual([`CALL ${update} <${stdin}>`]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+      expect(run.stderr).toContain("secret update failed (exit 7): stop and follow If you stop");
+    });
+
+    it(`stops before anything that follows when printf fails for ${name}`, () => {
+      const run = runSecretBlock(bashBlockWith(update), { failPrintf: true });
+
+      expect(run.error).toBeUndefined();
+      const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
+      expect(made).toEqual([`CALL ${update} <>`]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+    });
+
+    for (const input of ["", "\n"]) {
+      it(`runs no CLI for ${name} when it reads no URL (${JSON.stringify(input)} on stdin)`, () => {
+        const run = runSecretBlock(bashBlockWith(update), { input });
+
+        expect(run.error).toBeUndefined();
+        expect(calls(run.stdout).filter((line) => !line.startsWith("CALL cd "))).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain("no URL read: stop");
+      });
+    }
+
+    next.forEach((failing, index) => {
+      it(`prints the stop line and runs nothing after it when ${failing} fails`, () => {
+        const run = runSecretBlock(bashBlockWith(update), { fail: failing });
+
+        expect(run.error).toBeUndefined();
+        const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
+        expect(made).toEqual([
+          `CALL ${update} <${stdin}>`,
+          ...next.slice(0, index + 1).map((call) => `CALL ${call} <>`),
+        ]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain(stopLine);
+      });
+    });
+  }
+
+  for (const input of ["", "\n"]) {
+    it(`runs no psql for the old-password check when it reads no password (${JSON.stringify(input)} on stdin)`, () => {
+      const run = runSecretBlock(bashBlockWith("read -rs OLD_PGPASSWORD"), { input });
+
+      expect(run.error).toBeUndefined();
+      expect(calls(run.stdout)).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain("no password read: stop");
+    });
+  }
+
+  it("runs the blocks with a guard PATH on which any real CLI call is recorded and fails", () => {
+    const run = runGuardedBash(
+      GUARDED_CLIS.map((cli) => `command ${cli} probe || echo "${cli} refused"`).join("\n"),
+      "",
+    );
+
+    expect(run.error).toBeUndefined();
+    expect(run.marker.trim().split("\n")).toEqual(GUARDED_CLIS.map((cli) => `${cli} probe`));
+    for (const cli of GUARDED_CLIS) {
+      expect(run.stdout).toContain(`${cli} refused`);
+    }
+  });
+
+  it("says any non-zero exit from a block means stop", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    expect(section).toContain(
+      "Any non-zero exit from a block means stop: do not go on to the next block, and follow **If you stop** below.",
+    );
+  });
+
+  it("says each update must succeed first, and to stop and follow If you stop when one fails", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    for (const step of [
+      "If a secret update fails, stop: do not restart the worker, deploy the web app or re-enable Deploy, and follow **If you stop** below.",
+      "Paste each block whole: its parentheses make the shell read all of it before `read -rs` waits for the URL, so no later line is taken as the URL, and run it in a subshell, so neither the URL nor `set -o pipefail` stays in your shell.",
+      "set -o pipefail",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    for (const stale of ["; unset WORKER_URL", "; unset WEB_URL", "; unset DEPLOY_URL"]) {
+      expect(section, stale).not.toContain(stale);
+    }
+  });
+
+  it("checks that the started worker reaches the database it was given, not only that its process serves /health", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    for (const step of [
+      "The worker's start does not wait for the database: its loops connect when they first use it, and the outbox relays start before the consumers subscribe, so they may query Postgres, and fail, before `worker listening` is logged.",
+      "read from the machine's start, not from `worker listening`, and for at least 2 minutes after the start",
+      "the worker logs a cause's first failure at once, then at most once every 60 s",
+      "`outbox relay tick failed`",
+      '`/health`\'s `outbox` field is an object (`alert`, `services`), not `"unavailable"`',
+      `fly ssh console --app ticketarena-worker --command "node -e \\"fetch('http://127.0.0.1:8080/health').then((r) => r.text()).then(console.log)\\""`,
+      "SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND pid <> pg_backend_pid();",
+      "The worker sets no `application_name`",
+      "bring the worker back before the web app",
+      "run only `fly machine start <machine id> --app ticketarena-worker`",
+      "The session count applies only when the web app is really off",
+      "its sessions of the same role are expected and the count proves nothing, so rely on the log and `/health` checks there",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    for (const stale of [
+      "The worker opens no database connection",
+      "for a minute after it",
+      "only start the machine",
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+  });
+});
+
+describe("the logical restore's proof that pooled clients are gone", () => {
+  it("restarts the Neon compute after the password reset, refuses the old password on both endpoints and counts sessions after the restart", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    for (const step of [
+      "Once every role's password is reset, restart the old cluster's compute",
+      "(https://neon.com/docs/manage/roles#reset-a-password)",
+      "(https://neon.com/docs/connect/connection-pooling#connection-pooling-in-transaction-mode)",
+      "an idle client holds no Postgres backend at all and gets one back for its next transaction",
+      "POST /projects/{project_id}/endpoints/{endpoint_id}/restart",
+      "Check that the old password is refused on both endpoints, the direct host and the `-pooler` host.",
+      "With the **new** password, after the restart, list every role that has a session again",
+      "a count of 0 says nothing about pooled clients without the compute restart",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    // The restart comes before the old-password check and the counts, which must see its result.
+    const restart = section.indexOf("restart the old cluster's compute");
+    expect(restart).toBeGreaterThan(-1);
+    expect(section.indexOf('psql "<password-free pooled URL>"')).toBeGreaterThan(restart);
+    expect(section.indexOf("SELECT pg_terminate_backend(pid)")).toBeGreaterThan(restart);
+  });
+
+  it("states the compute restart in the short summaries of the proof", () => {
+    for (const doc of [...DOCS]) {
+      expect(docText(doc), doc).toContain(
+        "each app role's password rotated, the Neon compute restarted so that no client that authenticated before stays connected, directly or through the pooler, the old password refused on the direct and the pooled endpoint, and no other session of it left",
+      );
+    }
+    expect(docText(LEARNING_NOTE)).toContain("a Neon compute újraindítása");
   });
 });
 

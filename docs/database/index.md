@@ -581,8 +581,9 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   1. **Stop both apps** before the dump is taken and restored, as
      [Taking the apps off the database for a logical restore](../operations/deployment.md#taking-the-apps-off-the-database-for-a-logical-restore)
      describes: deploys frozen, the worker stopped, the web app deployed again without
-     `DATABASE_URL`, and every app writer proven stopped: each app role's password rotated, the old
-     one refused and no other session of it left; without that proof no dump is taken.
+     `DATABASE_URL`, and every app writer proven stopped: each app role's password rotated, the Neon compute restarted so that no client that
+     authenticated before stays connected, directly or through the pooler, the old password refused on
+     the direct and the pooled endpoint, and no other session of it left; without that proof no dump is taken.
   2. **Run the logical-restore runbook**
      [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
      exactly as

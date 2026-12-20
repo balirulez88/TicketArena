@@ -603,6 +603,9 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   4. **Start the worker, then the web app**, pointed at the new cluster (the worker with the
      direct URL, the web app with the pooled one, `DATABASE_URL_UNPOOLED` in GitHub), then unfreeze
      deploys, with the same section's bring-back steps and its cleanup.
+     The worker's first `fly secrets deploy` with the new cluster's URL is the point of no
+     return: a step that fails before it goes back to the old cluster, and one that fails after
+     it is fixed and re-run on the new cluster, never on the old one.
 
   In one transaction the runbook takes
   `LOCK TABLE "identity"."users", "identity"."outbox_events" IN EXCLUSIVE MODE` (a guard against a

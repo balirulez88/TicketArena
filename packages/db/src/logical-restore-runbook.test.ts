@@ -1,16 +1,20 @@
 import { spawnSync } from "node:child_process";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { parse } from "pg-connection-string";
@@ -966,12 +970,37 @@ function bashBlockWith(command: string): string {
 const GUARDED_CLIS = ["fly", "vercel", "gh", "psql"] as const;
 
 /**
- * The bash the blocks run in. On Windows `bash` on PATH may be WSL's, which neither forwards the
- * environment nor reads Windows paths, so Git Bash is resolved explicitly there.
+ * The first executable `bash` file in the `searchPath` entries, as an absolute path. Resolved in
+ * this process because the block's own PATH is narrowed to the CLI stubs, on which spawnSync would
+ * look a bare `bash` up and find none.
+ */
+function findBashOnPath(searchPath: string): string {
+  // A relative entry would resolve against this process's cwd, not a fixed place, so it is skipped.
+  const entries = searchPath.split(delimiter).filter((entry) => isAbsolute(entry));
+  for (const entry of entries) {
+    const candidate = join(entry, "bash");
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Not there or not executable: try the next entry.
+    }
+  }
+  throw new Error(
+    `no executable bash found on PATH (searched ${entries.join(", ") || "no absolute entry"}): the documented blocks need bash`,
+  );
+}
+
+/**
+ * The bash the blocks run in, always an absolute path. On Windows `bash` on PATH may be WSL's,
+ * which neither forwards the environment nor reads Windows paths, so Git Bash is resolved
+ * explicitly there.
  */
 function resolveBash(): string {
   if (process.platform !== "win32") {
-    return "bash";
+    return findBashOnPath(process.env["PATH"] ?? "");
   }
   const candidates: string[] = [];
   const execPath = spawnSync("git", ["--exec-path"], { encoding: "utf8" });
@@ -1027,11 +1056,18 @@ function runGuardedBash(script: string, input: string) {
  * Runs a documented block in bash with `fly`, `vercel`, `gh`, `psql` and `cd` stubbed as functions:
  * each call is printed as `CALL <command> <args> <stdin>`, and a call starting with `fail` exits 7.
  * `failPrintf` makes the builtin `printf` fail instead, which only `set -o pipefail` turns into the
- * pipeline's status. Every setting is written into the script, since no environment is passed on.
+ * pipeline's status. `pastNoReturn` is what the operator writes over step 1's `<no or yes>`
+ * placeholder (default `no`, its first run); `null` leaves the placeholder as documented. Every
+ * setting is written into the script, since no environment is passed on.
  */
 function runSecretBlock(
   block: string,
-  options: { fail?: string; failPrintf?: boolean; input?: string } = {},
+  options: {
+    fail?: string;
+    failPrintf?: boolean;
+    input?: string;
+    pastNoReturn?: string | null;
+  } = {},
 ) {
   const fail = (options.fail ?? "").replaceAll("'", "'\\''");
   const stubs = [
@@ -1042,7 +1078,10 @@ function runSecretBlock(
     'cd() { echo "CALL cd $*"; }',
     options.failPrintf === true ? "printf() { return 5; }" : "",
   ].join("\n");
-  const script = `${stubs}\n${block.replaceAll("<machine id>", "m1")}\necho "AFTER rc=$? urls=\${WORKER_URL-unset},\${WEB_URL-unset},\${DEPLOY_URL-unset}"\n`;
+  const pastNoReturn = options.pastNoReturn === undefined ? "no" : options.pastNoReturn;
+  const filled = block.replaceAll("<machine id>", "m1");
+  const withRun = pastNoReturn === null ? filled : filled.replaceAll(PLACEHOLDER, pastNoReturn);
+  const script = `${stubs}\n${withRun}\necho "AFTER rc=$? urls=\${WORKER_URL-unset},\${WEB_URL-unset},\${DEPLOY_URL-unset}"\n`;
   const run = runGuardedBash(script, options.input ?? `${SECRET_URL}\n`);
   expect(run.marker, "a block reached a real CLI past its stub").toBe("");
   return run;
@@ -1052,49 +1091,101 @@ function calls(stdout: string): string[] {
   return stdout.split("\n").filter((line) => line.startsWith("CALL "));
 }
 
+/** Step 1's placeholder for whether its first `fly secrets deploy` with the new URL has run. */
+const PLACEHOLDER = "<no, yes or back>";
+/** Printed only on step 1's first run, when its update fails before that deploy: back to the old one. */
+const GO_BACK = "stop and follow If you stop";
+/** Printed by a block that fails past that deploy, the point of no return: forward only. */
+const RE_RUN = "fix and re-run this step on the new database";
+/** Printed by step 1 run from "If you stop" (`back`): only the old cluster, never the new one. */
+const OLD_CLUSTER = "fix and re-run this block with the old cluster's URL";
+/** Printed by steps 2 and 3, which run toward either cluster; the prose names the target. */
+const NEUTRAL = "fix and re-run this step";
+
 const SECRET_UPDATES = [
   {
     name: "the worker's Fly secret",
     update: "fly secrets import --stage --app ticketarena-worker",
     stdin: `DATABASE_URL=${SECRET_URL}`,
+    updateStop: GO_BACK,
     next: [
-      "fly secrets deploy --app ticketarena-worker",
-      "fly machine start m1 --app ticketarena-worker",
+      {
+        call: "fly secrets deploy --app ticketarena-worker",
+        stopLine: `worker secret deploy failed: ${RE_RUN}`,
+      },
+      {
+        call: "fly machine start m1 --app ticketarena-worker",
+        stopLine: `worker start failed: ${RE_RUN}`,
+      },
     ],
-    stopLine: "worker restart failed: stop and follow If you stop",
   },
   {
     name: "the web app's Vercel variable",
-    update: "vercel env add DATABASE_URL production",
+    update: "vercel env add DATABASE_URL production --force",
     stdin: SECRET_URL,
+    updateStop: NEUTRAL,
     next: [
       "vercel pull --yes --environment=production",
       "vercel build --prod",
       "vercel deploy --prebuilt --prod",
-    ],
-    stopLine: "web deploy failed: stop and follow If you stop",
+    ].map((call) => ({ call, stopLine: `web deploy failed: ${NEUTRAL}` })),
   },
   {
     name: "the deploy workflow's GitHub secret",
     update: "gh secret set DATABASE_URL_UNPOOLED",
     stdin: SECRET_URL,
-    next: ["gh workflow enable Deploy"],
-    stopLine: "Deploy re-enable failed: stop and follow If you stop",
+    updateStop: NEUTRAL,
+    next: [{ call: "gh workflow enable Deploy", stopLine: `Deploy re-enable failed: ${NEUTRAL}` }],
   },
 ] as const;
 
+describe("the bash the documented blocks run in", () => {
+  it("is resolved to an absolute path that exists, so the guard PATH need not hold it", () => {
+    expect(isAbsolute(BASH), BASH).toBe(true);
+    expect(existsSync(BASH), BASH).toBe(true);
+  });
+
+  it("is found as an absolute path on a PATH that holds it, past entries that do not", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bash-path-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "bash"), "#!/bin/sh\n");
+      chmodSync(join(bin, "bash"), 0o755);
+
+      expect(findBashOnPath(["relative/bin", dir, bin].join(delimiter))).toBe(join(bin, "bash"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails naming the search when no bash is on the PATH", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bash-path-"));
+    try {
+      expect(() => findBashOnPath(dir)).toThrow(/no executable bash found on PATH \(searched /);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the logical restore's secret updates", () => {
-  for (const { name, update, stdin, next, stopLine } of SECRET_UPDATES) {
+  for (const { name, update, stdin, updateStop, next } of SECRET_UPDATES) {
+    const nextCalls = next.map((step) => step.call);
+
     it(`passes ${name} on stdin, forgets it, then runs what follows in order`, () => {
       const run = runSecretBlock(bashBlockWith(update));
 
       expect(run.error).toBeUndefined();
       const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
-      expect(made).toEqual([`CALL ${update} <${stdin}>`, ...next.map((call) => `CALL ${call} <>`)]);
+      expect(made).toEqual([
+        `CALL ${update} <${stdin}>`,
+        ...nextCalls.map((call) => `CALL ${call} <>`),
+      ]);
       expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
     });
 
-    it(`stops before anything that follows when ${name} fails, and still forgets the URL`, () => {
+    it(`stops before anything that follows when ${name} fails, says where to go, and still forgets the URL`, () => {
       const run = runSecretBlock(bashBlockWith(update), {
         fail: update.split(" ").slice(0, 3).join(" "),
       });
@@ -1103,7 +1194,13 @@ describe("the logical restore's secret updates", () => {
       const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
       expect(made).toEqual([`CALL ${update} <${stdin}>`]);
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
-      expect(run.stderr).toContain("secret update failed (exit 7): stop and follow If you stop");
+      expect(run.stderr).toContain(`secret update failed (exit 7): ${updateStop}`);
+      if (updateStop === NEUTRAL) {
+        expect(run.stderr).not.toContain("If you stop");
+        expect(run.stderr).not.toContain("new database");
+      } else {
+        expect(run.stderr).not.toContain(RE_RUN);
+      }
     });
 
     it(`stops before anything that follows when printf fails for ${name}`, () => {
@@ -1126,21 +1223,100 @@ describe("the logical restore's secret updates", () => {
       });
     }
 
-    next.forEach((failing, index) => {
-      it(`prints the stop line and runs nothing after it when ${failing} fails`, () => {
+    next.forEach(({ call: failing, stopLine }, index) => {
+      it(`prints "${stopLine}" and runs nothing after it when ${failing} fails`, () => {
         const run = runSecretBlock(bashBlockWith(update), { fail: failing });
 
         expect(run.error).toBeUndefined();
         const made = calls(run.stdout).filter((line) => !line.startsWith("CALL cd "));
         expect(made).toEqual([
           `CALL ${update} <${stdin}>`,
-          ...next.slice(0, index + 1).map((call) => `CALL ${call} <>`),
+          ...nextCalls.slice(0, index + 1).map((call) => `CALL ${call} <>`),
         ]);
         expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
         expect(run.stderr).toContain(stopLine);
+        // Past the worker's start nothing may send the operator back to the old cluster.
+        expect(run.stderr).not.toContain("If you stop");
+        // Steps 2 and 3 also run from "If you stop", so they name neither cluster.
+        if (stopLine.endsWith(NEUTRAL)) {
+          expect(run.stderr).not.toContain("new database");
+        }
       });
     });
   }
+
+  describe("step 1's block, which reads PAST_NO_RETURN to tell a re-run past the point of no return", () => {
+    const WORKER_UPDATE = "fly secrets import --stage --app ticketarena-worker";
+    const WORKER_CALLS = [
+      `CALL ${WORKER_UPDATE} <DATABASE_URL=${SECRET_URL}>`,
+      "CALL fly secrets deploy --app ticketarena-worker <>",
+      "CALL fly machine start m1 --app ticketarena-worker <>",
+    ];
+
+    it("runs the update, the secret deploy and the start in order on a re-run", () => {
+      const run = runSecretBlock(bashBlockWith(WORKER_UPDATE), { pastNoReturn: "yes" });
+
+      expect(run.error).toBeUndefined();
+      expect(calls(run.stdout)).toEqual(WORKER_CALLS);
+      expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+    });
+
+    const FAILURES = [
+      { failing: WORKER_UPDATE, options: { fail: "fly secrets import" }, made: 1 },
+      { failing: "printf", options: { failPrintf: true }, made: 1 },
+      { failing: "fly secrets deploy", options: { fail: "fly secrets deploy" }, made: 2 },
+      { failing: "fly machine start", options: { fail: "fly machine start" }, made: 3 },
+    ];
+    for (const { failing, options, made } of FAILURES) {
+      it(`never sends the operator back to the old cluster when ${failing} fails on a re-run`, () => {
+        const run = runSecretBlock(bashBlockWith(WORKER_UPDATE), {
+          ...options,
+          pastNoReturn: "yes",
+        });
+
+        expect(run.error).toBeUndefined();
+        expect(calls(run.stdout)).toHaveLength(made);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain(RE_RUN);
+        expect(run.stderr).not.toContain("If you stop");
+        expect(run.stderr).not.toContain(GO_BACK);
+      });
+
+      it(`only sends the operator to the old cluster's URL when ${failing} fails on a run from If you stop`, () => {
+        const run = runSecretBlock(bashBlockWith(WORKER_UPDATE), {
+          ...options,
+          pastNoReturn: "back",
+        });
+
+        expect(run.error).toBeUndefined();
+        expect(calls(run.stdout)).toHaveLength(made);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain(OLD_CLUSTER);
+        expect(run.stderr).not.toContain("If you stop");
+        expect(run.stderr).not.toContain("new database");
+      });
+    }
+
+    it("runs the update, the secret deploy and the start in order on a run from If you stop", () => {
+      const run = runSecretBlock(bashBlockWith(WORKER_UPDATE), { pastNoReturn: "back" });
+
+      expect(run.error).toBeUndefined();
+      expect(calls(run.stdout)).toEqual(WORKER_CALLS);
+      expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+    });
+
+    for (const value of [null, "", "maybe", "No", "Back", "back yes"]) {
+      it(`runs no CLI and reads no URL when PAST_NO_RETURN is ${value === null ? "left as the placeholder" : JSON.stringify(value)}`, () => {
+        const run = runSecretBlock(bashBlockWith(WORKER_UPDATE), { pastNoReturn: value });
+
+        expect(run.error).toBeUndefined();
+        expect(calls(run.stdout)).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain("PAST_NO_RETURN is neither no, yes nor back: stop");
+        expect(run.stderr).not.toContain("If you stop");
+      });
+    }
+  });
 
   for (const input of ["", "\n"]) {
     it(`runs no psql for the old-password check when it reads no password (${JSON.stringify(input)} on stdin)`, () => {
@@ -1166,17 +1342,85 @@ describe("the logical restore's secret updates", () => {
     }
   });
 
-  it("says any non-zero exit from a block means stop", () => {
+  it("says any non-zero exit from a block means stop, and which way the block's message points", () => {
     const section = logicalRestoreSection().replace(/\s+/g, " ");
-    expect(section).toContain(
-      "Any non-zero exit from a block means stop: do not go on to the next block, and follow **If you stop** below.",
+    for (const step of [
+      "Any non-zero exit from a block means stop: do not go on to the next block, and do what the block printed. On the first run of step 1, before any `fly secrets deploy` in it has run with the new cluster's URL, that can be **If you stop**; from then on it never is.",
+      `\`${GO_BACK}\` before the point of no return, \`${RE_RUN}\` after it.`,
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    expect(section).not.toContain(
+      "do not go on to the next block, and follow **If you stop** below.",
     );
   });
 
-  it("says each update must succeed first, and to stop and follow If you stop when one fails", () => {
+  it("marks the worker's first secret deploy with the new URL as the point of no return, after which a failed step is re-run on the new cluster", () => {
     const section = logicalRestoreSection().replace(/\s+/g, " ");
     for (const step of [
+      "**The worker's first `fly secrets deploy` with the new cluster's URL is the point of no return.**",
+      "It is the first command that can start the worker on the new cluster: `fly secrets deploy` on a stopped machine is expected to update it without starting it, but that is not verified, so it counts as a start.",
+      "if the secret update before it fails on the first run of step 1, stop: do not start the worker, deploy the web app or re-enable Deploy, and follow **If you stop** below.",
+      "`no` only on its first run, while no `fly secrets deploy` of step 1 has run with the new cluster's URL, `yes` on every run after that, and `back` only when **If you stop** runs it with the old cluster's URL.",
+      "If `fly secrets deploy` or `fly machine start` failed, you are past the point of no return",
+      "run the block again with the same URL and `PAST_NO_RETURN='yes'`",
+      "its secret update fails on the first run of step 1, before any `fly secrets deploy` in it has run with the new cluster's URL.",
+      "Once a `fly secrets deploy` of step 1 has run with the new cluster's URL, even one that failed, this section no longer applies",
+      "Step 1's point-of-no-return wording (its `PAST_NO_RETURN`, its database check's \"do not go back to the old cluster\") is about the new cluster and does not apply when step 1 is run from here",
+      "`vercel project ls` lists that project",
+      "`../ticketarena-production-web/.vercel/project.json` should name the same `projectId`",
+      "the worker may already have committed to the new cluster and acknowledged messages in the shared JetStream stream",
+      "going back to the old cluster would lose those results while the broker counts them as acknowledged",
+      "never follow **If you stop** and never give an app the old cluster's URL",
+      "**If you stop** applies only before the point of no return:",
+      "Past the point of no return there is no way back to the old cluster",
+      "vercel env add DATABASE_URL production --force",
+      "(https://vercel.com/docs/cli/env#force)",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    for (const stale of [
       "If a secret update fails, stop: do not restart the worker, deploy the web app or re-enable Deploy, and follow **If you stop** below.",
+      "If a secret update or `fly secrets deploy` in step 1 fails, stop",
+      "when its secret update or `fly secrets deploy` fails",
+      "worker secret deploy failed: stop and follow If you stop",
+      "**The worker's start on the new cluster is the point of no return.**",
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+    // The boundary is stated before the blocks it governs.
+    const boundary = section.indexOf(
+      "**The worker's first `fly secrets deploy` with the new cluster's URL is the point of no return.**",
+    );
+    expect(boundary).toBeGreaterThan(-1);
+    expect(boundary).toBeLessThan(section.indexOf("read -rs WORKER_URL"));
+  });
+
+  it("states the point of no return in the short summaries of the bring-back", () => {
+    for (const doc of [...DOCS]) {
+      expect(docText(doc), doc).toContain(
+        "The worker's first `fly secrets deploy` with the new cluster's URL is the point of no return: a step that fails before it goes back to the old cluster, and one that fails after it is fixed and re-run on the new cluster, never on the old one.",
+      );
+    }
+    const note = docText(LEARNING_NOTE);
+    expect(note).toContain(
+      "A visszaút határa a worker első `fly secrets deploy`-a az új cluster URL-jével",
+    );
+    expect(note).toContain("Csak az 1. lépés első futásán");
+    expect(note).toContain("PAST_NO_RETURN");
+    expect(note).toContain(RE_RUN);
+    expect(note).not.toContain("A visszaút határa a worker indítása");
+    expect(note).not.toContain(
+      "ha a frissítés elbukik, a lépés megáll, és a „If you stop” rész jön",
+    );
+    expect(note).toContain("`back` mellett az újrafuttatás a régi cluster URL-jével");
+    expect(note).toContain("Kétség esetén `yes` a biztonságos érték.");
+    expect(note).toContain("`fly releases --app ticketarena-worker`");
+  });
+
+  it("says each update must succeed first, and keeps each block whole in a subshell", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    for (const step of [
       "Paste each block whole: its parentheses make the shell read all of it before `read -rs` waits for the URL, so no later line is taken as the URL, and run it in a subshell, so neither the URL nor `set -o pipefail` stays in your shell.",
       "set -o pipefail",
     ]) {
@@ -1184,6 +1428,45 @@ describe("the logical restore's secret updates", () => {
     }
     for (const stale of ["; unset WORKER_URL", "; unset WEB_URL", "; unset DEPLOY_URL"]) {
       expect(section, stale).not.toContain(stale);
+    }
+  });
+
+  it("checks the worker's releases before going back from step 1, and runs step 1 from If you stop with back", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    const stopStep = section.indexOf(
+      "record the worker's latest release version from `fly releases --app ticketarena-worker`",
+    );
+    expect(stopStep).toBeGreaterThan(-1);
+    expect(stopStep).toBeLessThan(section.indexOf("**Bring them back**"));
+    for (const step of [
+      'Before following this section from step 1 of "Bring them back", do not rely on memory: check that `fly releases --app ticketarena-worker` shows no release newer than the version recorded when the worker was stopped.',
+      "(not verified)",
+      "If the check shows a newer release, or cannot confirm there is none, treat it as past the point of no return",
+      "`PAST_NO_RETURN='yes'`, the safe value whenever you are unsure.",
+      "set `PAST_NO_RETURN='back'`, and every failure it prints is `fix and re-run this block with the old cluster's URL`.",
+      "Steps 2 and 3 print only `fix and re-run this step`: here that means with the old cluster's URL",
+      "with `back`, every failure it prints is `fix and re-run this block with the old cluster's URL`",
+      "When unsure whether a `fly secrets deploy` of step 1 has run with the new cluster's URL, set `PAST_NO_RETURN='yes'`: it is the safe value",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    for (const stale of [
+      "set `PAST_NO_RETURN='yes'`, and a failure means only fix it and run the block again with the old cluster's URL",
+      'fix and re-run this step on the new database" >&2; false; }',
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+  });
+
+  it("says what the worker's session count proves on a re-run and how to tell its sessions from leftovers", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    for (const step of [
+      "the count after the start then needs the session query below",
+      "On a re-run, where the count before the start was skipped, or if that count was not 0, a count of at least 1 proves only that some session of the role is on this database, not that it is the worker's",
+      "Then run the `pid, application_name, client_addr` query of step 4 and tell them apart: a session with an empty `application_name` (the worker sets none; psql sets `psql`) from the worker machine's address is the worker's.",
+      "The check passes only when at least one session is the worker's.",
+    ]) {
+      expect(section, step).toContain(step);
     }
   });
 
@@ -1212,6 +1495,14 @@ describe("the logical restore's secret updates", () => {
     ]) {
       expect(section, stale).not.toContain(stale);
     }
+    const note = docText(LEARNING_NOTE).replace(/\s+/g, " ");
+    expect(note).toContain(
+      "A worker indulása nem vár az adatbázisra: a ciklusai első használatkor kapcsolódnak, és az outbox relayek a consumerek feliratkozása előtt indulnak, így a `worker listening` naplósor előtt is lekérdezhetik a Postgrest, és hibázhatnak.",
+    );
+    expect(note).toContain(
+      "a gép indulásától kell olvasni, nem a `worker listening` sortól, és az indulás után legalább 2 percig",
+    );
+    expect(note).not.toContain("a `worker listening` előtt nem nyit adatbázis-kapcsolatot");
   });
 });
 

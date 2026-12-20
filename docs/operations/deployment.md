@@ -322,7 +322,9 @@ reaches only deployments made after the change, so the web app is deployed again
 2. Stop the worker, keeping its machine. Record the id of its one machine (the setup runs exactly
    one) from `fly machine list --app ticketarena-worker --json`, then
    `fly machine stop <machine id> --app ticketarena-worker`, and check that
-   `fly machine status <machine id> --app ticketarena-worker` shows it `stopped`. Do not scale the
+   `fly machine status <machine id> --app ticketarena-worker` shows it `stopped`. Then record the
+   worker's latest release version from `fly releases --app ticketarena-worker` (the newest row);
+   **If you stop** compares against it. Do not scale the
    app to zero: that destroys the machine, and scaling back up has no machine left to clone
    ([Fly docs](https://fly.io/docs/launch/scale-count/#scale-to-zero-and-back-up)). The worker
    serves nothing public (no `[http_service]` in its `fly.toml`), so no request restarts a
@@ -429,38 +431,74 @@ reaches only deployments made after the change, so the web app is deployed again
 **Bring them back**, once the restore's runbooks and their checks have passed. Each URL goes back
 through a secret update, and each update must succeed before its own restart, web deploy or
 workflow re-enable runs: every block below runs the next step only when the update exited 0, and
-forgets the URL either way. If a secret update fails, stop: do not restart the worker, deploy the
-web app or re-enable Deploy, and follow **If you stop** below. Paste each block whole: its parentheses
-make the shell read all of it before `read -rs` waits for the URL, so no later line is taken as
-the URL, and run it in a subshell, so neither the URL nor `set -o pipefail` stays in your shell.
-`set -o pipefail` makes the pipeline fail when `printf` fails too, not only the update. A block
-that reads an empty URL stops before any CLI runs, and a block whose restart, deploy or re-enable
-fails prints which step failed. Any non-zero exit from a block means stop: do not go on to the next
-block, and follow **If you stop** below.
+forgets the URL either way. Paste each block whole: its parentheses make the shell read all of it
+before `read -rs` waits for the URL, so no later line is taken as the URL, and run it in a subshell,
+so neither the URL nor `set -o pipefail` stays in your shell. `set -o pipefail` makes the pipeline
+fail when `printf` fails too, not only the update. A block that reads an empty URL stops before any
+CLI runs, and a block whose update, restart, deploy or re-enable fails prints which step failed and
+where to go. Any non-zero exit from a block means stop: do not go on to the next block, and do what
+the block printed. On the first run of step 1, before any `fly secrets deploy` in it has run with
+the new cluster's URL, that can be **If you stop**; from then on it never is.
+
+**The worker's first `fly secrets deploy` with the new cluster's URL is the point of no return.**
+It is the first command that can start the worker on the new cluster: `fly secrets deploy` on a
+stopped machine is expected to update it without starting it, but that is not verified, so it
+counts as a start. Until it runs in step 1, no app has written to the new cluster: if the secret
+update before it fails on the first run of step 1, stop: do not start the worker, deploy the web app
+or re-enable Deploy, and follow **If you stop** below. Once it has run, even if it reported a
+failure, the worker may already have committed to the new cluster and acknowledged messages in the
+shared JetStream stream, and from step 2 on the web app may take writes there too: going back to the
+old cluster would lose those results while the broker counts them as acknowledged. From then on, any
+failed step is fixed and re-run on the new cluster: find the cause, fix it and run that step again
+with the new cluster's URL; never follow **If you stop** and never give an app the old cluster's
+URL. Step 1's messages say which applies:
+`stop and follow If you stop` before the point of no return, `fix and re-run this step on the new database` after it.
+Step 1's block cannot tell by itself which run it is, so it reads `PAST_NO_RETURN`, which you set in
+it: `no` only on its first run, while no `fly secrets deploy` of step 1 has run with the new
+cluster's URL, `yes` on every run after that, and `back` only when **If you stop** runs it with the
+old cluster's URL. With `yes`, every failure it prints is
+`fix and re-run this step on the new database`; with `back`, every failure it prints is
+`fix and re-run this block with the old cluster's URL`; any other value stops it before it reads the
+URL. When unsure whether a `fly secrets deploy` of step 1 has run with the new cluster's URL, set
+`PAST_NO_RETURN='yes'`: it is the safe value, since it never sends you back. Steps 2 and 3 can be run toward
+either cluster, so a failure there prints only `fix and re-run this step`: in this section that means
+on the new database, with the new cluster's URL; from **If you stop**, with the old cluster's URL.
 
 1. The worker, on the machine recorded in step 2: stage the new cluster's direct URL, apply it,
-   then start the machine. First, on the database the worker is given, as the operator, close
-   your other sessions of the worker's role and check that this returns 0:
+   then start the machine. First, on the first run only, on the database the worker is given, as
+   the operator, close your other sessions of the worker's role and check that this returns 0:
 
    ```sql
    SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND pid <> pg_backend_pid();
    ```
 
-   Then:
+   Then, with `<no, yes or back>` replaced as above:
 
    ```bash
    (
      set -o pipefail
+     PAST_NO_RETURN='<no, yes or back>'
+     case "$PAST_NO_RETURN" in
+       no) on_update_failure='stop and follow If you stop'
+         on_failure='fix and re-run this step on the new database' ;;
+       yes) on_update_failure='fix and re-run this step on the new database'
+         on_failure="$on_update_failure" ;;
+       back) on_update_failure="fix and re-run this block with the old cluster's URL"
+         on_failure="$on_update_failure" ;;
+       *) echo "PAST_NO_RETURN is neither no, yes nor back: stop" >&2; exit 1 ;;
+     esac
      read -rs WORKER_URL && [ -n "$WORKER_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
      printf 'DATABASE_URL=%s\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker
      rc=$?
      unset WORKER_URL
      if [ "$rc" -ne 0 ]; then
-       echo "secret update failed (exit $rc): stop and follow If you stop" >&2
+       echo "secret update failed (exit $rc): $on_update_failure" >&2
        false
      else
-       fly secrets deploy --app ticketarena-worker && fly machine start <machine id> --app ticketarena-worker ||
-         { echo "worker restart failed: stop and follow If you stop" >&2; false; }
+       fly secrets deploy --app ticketarena-worker ||
+         { echo "worker secret deploy failed: $on_failure" >&2; exit 1; }
+       fly machine start <machine id> --app ticketarena-worker ||
+         { echo "worker start failed: $on_failure" >&2; false; }
      fi
    )
    ```
@@ -469,8 +507,11 @@ block, and follow **If you stop** below.
    with its password reaches neither argv, the shell history nor the scrollback; `fly secrets import`
    reads it from standard input. Every URL with a password typed in this subsection is passed the
    same way.
-   `fly secrets deploy` on a stopped machine is expected to update it without starting it (not
-   verified); either way the secret is in place before the worker runs. Wait for a healthy start:
+   If `fly secrets deploy` or `fly machine start` failed, you are past the point of no return:
+   check `fly machine status <machine id> --app ticketarena-worker`; if it shows `started`, go on to
+   the checks below, otherwise fix the cause and run the block again with the same URL and
+   `PAST_NO_RETURN='yes'` (skip the session count before the start on that re-run: the worker may
+   have connected already; the count after the start then needs the session query below). Wait for a healthy start:
    `fly machine status <machine id> --app ticketarena-worker` shows it `started` and
    `fly checks list --app ticketarena-worker` shows `health` passing. That check only shows that
    the process serves `/health`, whose `status` is always `ok`. The worker's start does not wait
@@ -489,12 +530,20 @@ block, and follow **If you stop** below.
    - the count above, run again, returns at least 1. The worker sets no `application_name`, so the
      role and the database are the filter; here the web app and deploys are still off, so the
      session is the worker's, on this database. Its URL is the direct one, so each of its
-     connections is a backend here. If the count was not 0 before the start, find those sessions
-     with the `pid, application_name, client_addr` query of step 4 before going on.
+     connections is a backend here. On a re-run, where the count before the start was skipped, or
+     if that count was not 0, a count of at least 1 proves only that some session of the role is
+     on this database, not that it is the worker's: it may be a leftover, such as your own psql or
+     a session of an earlier run. Then run the `pid, application_name, client_addr` query of step 4
+     and tell them apart: a session with an empty `application_name` (the worker sets none; psql
+     sets `psql`) from the worker machine's address is the worker's. Neon may show its proxy's
+     address as `client_addr` instead (not verified); then only the empty `application_name`
+     tells, and any session you cannot place is a leftover to explain. The check passes only when
+     at least one session is the worker's.
 
    If any of these fails, the worker does not reach the database: stop it again
-   (`fly machine stop <machine id> --app ticketarena-worker`), do not bring back the web app, and
-   find why before going on.
+   (`fly machine stop <machine id> --app ticketarena-worker`), do not bring back the web app, find
+   why, fix it on the new cluster (for a wrong URL, run the block again with the right one and
+   `PAST_NO_RETURN='yes'`) and start the worker again. This is past the point of no return: do not go back to the old cluster.
 2. The web app, from the same worktree:
 
    ```bash
@@ -502,21 +551,32 @@ block, and follow **If you stop** below.
      set -o pipefail
      cd ../ticketarena-production-web || exit 1
      read -rs WEB_URL && [ -n "$WEB_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
-     printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production
+     printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production --force
      rc=$?
      unset WEB_URL
      if [ "$rc" -ne 0 ]; then
-       echo "secret update failed (exit $rc): stop and follow If you stop" >&2
+       echo "secret update failed (exit $rc): fix and re-run this step" >&2
        false
      else
        vercel pull --yes --environment=production && vercel build --prod && vercel deploy --prebuilt --prod ||
-         { echo "web deploy failed: stop and follow If you stop" >&2; false; }
+         { echo "web deploy failed: fix and re-run this step" >&2; false; }
      fi
    )
    ```
 
    `WEB_URL` is the new cluster's **pooled** URL; `vercel env add` reads the value from standard
-   input. Check that signing in works again.
+   input. `--force` overwrites the variable when it already exists
+   ([Vercel CLI docs](https://vercel.com/docs/cli/env#force); `vercel env add --help` of the pinned
+   66.6.0 lists it; not verified on a real project), so after a failed pull, build or deploy the
+   whole block can be run again: the update then overwrites the variable an earlier run added.
+   Running only
+   `vercel pull --yes --environment=production && vercel build --prod && vercel deploy --prebuilt --prod`
+   from the worktree does the same once the update has succeeded. Before running the block in a
+   worktree created afresh (after the cleanup below, for example), confirm that the CLI targets the
+   production project: `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID` are exported with the production
+   project's ids, as in step 3, and `vercel project ls` lists that project; once a `vercel pull` has
+   run there, `../ticketarena-production-web/.vercel/project.json` should name the same `projectId`
+   (not verified on a real project). Check that signing in works again.
 3. Deploys, with the new direct URL:
 
    ```bash
@@ -527,22 +587,38 @@ block, and follow **If you stop** below.
      rc=$?
      unset DEPLOY_URL
      if [ "$rc" -ne 0 ]; then
-       echo "secret update failed (exit $rc): stop and follow If you stop" >&2
+       echo "secret update failed (exit $rc): fix and re-run this step" >&2
        false
      else
-       gh workflow enable Deploy || { echo "Deploy re-enable failed: stop and follow If you stop" >&2; false; }
+       gh workflow enable Deploy || { echo "Deploy re-enable failed: fix and re-run this step" >&2; false; }
      fi
    )
    ```
 
-   `gh secret set` reads the value from standard input. If `main` moved meanwhile,
-   `gh workflow run Deploy --ref main`.
+   `gh secret set` reads the value from standard input and overwrites an existing secret, so the
+   block can be run again whole. If `main` moved meanwhile, `gh workflow run Deploy --ref main`.
 
-**If you stop** at any step of "Take the apps off" (a failed `vercel build` or deploy included) or
-before the switch, bring back whatever that step and the ones before it changed, on the old cluster.
+**If you stop** applies only before the point of no return: at any step of "Take the apps off" (a
+failed `vercel build` or deploy included), before the switch, or in step 1 of "Bring them back" when
+its secret update fails on the first run of step 1, before any `fly secrets deploy` in it has run
+with the new cluster's URL. Bring back whatever that step and the ones before it changed, on the
+old cluster. Once a `fly secrets deploy` of step 1 has run with the new cluster's URL, even one that
+failed, this section no longer applies: fix and re-run the failed step on the new cluster.
+Before following this section from step 1 of "Bring them back", do not rely on memory: check that
+`fly releases --app ticketarena-worker` shows no release newer than the version recorded when the
+worker was stopped. A `fly secrets deploy` is expected to add a release and `--stage` alone not to
+(not verified). If the check shows a newer release, or cannot confirm there is none, treat it as past
+the point of no return: do not follow this section, and re-run step 1 on the new cluster with
+`PAST_NO_RETURN='yes'`, the safe value whenever you are unsure.
 If step 4 reset a role's password, every URL given back below carries the password step 4 set;
 the old one is refused now. A secret update that fails here too is not retried blindly: find why
-before going on.
+before going on. The blocks run here are those of "Bring them back" with the old cluster's URLs.
+Step 1's point-of-no-return wording (its `PAST_NO_RETURN`, its database check's "do not go back to
+the old cluster") is about the new cluster and does not apply when step 1 is run from here: set
+`PAST_NO_RETURN='back'`, and every failure it prints is
+`fix and re-run this block with the old cluster's URL`. Steps 2 and 3 print only
+`fix and re-run this step`: here that means with the old cluster's URL; none of them sends you to
+the new cluster.
 
 - the worker, if it was stopped: as in step 1 of "Bring them back" (the same `read -rs WORKER_URL`
   and `printf` form), on the machine recorded in step 2, with the old cluster's direct URL with the
@@ -592,6 +668,9 @@ on `--force`.
 - The worker's database check rests on its outbox relays' log, its `/health` `outbox` field and a
   session of its role; it proves a connection and a working query, not that every consumer is
   healthy.
+- Past the point of no return there is no way back to the old cluster: a step that cannot be fixed
+  leaves the apps it has not brought back off, on the new cluster, until it is. Its results are
+  kept, not undone.
 
 #### Passing the database password to psql
 

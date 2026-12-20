@@ -555,7 +555,7 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
   its decision, token, mail and `processed_messages` receipt gone while the broker keeps its ack,
   and the restore brings back reset tokens' `usedAt` and `invalidatedAt`, sessions' `revokedAt`
   and password hashes as of the restore point. The two tested runbooks that end revived links and
-  sessions are described here. They are supported as step 3 of the logical restore below; only a
+  sessions are described here. They are supported as step 4 of the logical restore below; only a
   point-in-time restore is unsupported:
   [`packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`](../../packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql)
   sets `invalidatedAt` on every token not used, not invalidated and not expired on Postgres's
@@ -584,23 +584,33 @@ days after it was published, long past the request's 30 minutes (ADR 0033).
      `DATABASE_URL`, and every app writer proven stopped: each app role's password rotated, the Neon compute restarted so that no client that
      authenticated before stays connected, directly or through the pooler, the old password refused on
      the direct and the pooled endpoint, and no other session of it left; without that proof no dump is taken.
-  2. **Run the logical-restore runbook**
-     [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
-     exactly as
+  2. **Load the dump into the new cluster** with `pg_restore`, on a password-free URL of the
+     database you created for this restore (the password in `PGPASSWORD`, as below). Write down the
+     **target record** when the dump is loaded, from the connection that loaded it: the host of the
+     URL you give `pg_restore` and what `SELECT current_database();` returns on that same URL, run
+     right after the load. Check that the recorded host is the endpoint host of the Neon project or
+     branch you created for this restore, as the Neon console shows it where you created it (not
+     verified); on any difference, stop. The worker's session check after its start and the checks
+     of the URLs the apps are given are built from this record, never from those URLs.
+  3. **Run the logical-restore runbook**
+     [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql).
+     Before running this runbook, compare the host and the database of the URL you give psql here
+     with the record, character by character, and stop on any difference; run its check and those
+     of 4 on that URL too. Then run it exactly as
      `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql`
-     (no `-1`: the file has its own `BEGIN`/`COMMIT`; without `ON_ERROR_STOP` psql reads on after a
-     failed statement, the `COMMIT` only rolls back, and psql still exits 0). Go on only when psql
-     exited 0 and this query returns 0 for both counts; that result proves the database is in
-     the state the runbook commits, which is safe to restart on:
+     on the restored database (no `-1`: the file has its own `BEGIN`/`COMMIT`; without
+     `ON_ERROR_STOP` psql reads on after a failed statement, the `COMMIT` only rolls back, and psql
+     still exits 0). Go on only when psql exited 0 and this query returns 0 for both counts; that
+     result proves the database is in the state the runbook commits, which is safe to restart on:
 
      ```sql
      SELECT (SELECT count(*) FROM "identity"."users" WHERE "createdXid" <> '2'::xid8 OR "passwordChangedXid" <> '2'::xid8) AS unfrozen_accounts, (SELECT count(*) FROM "identity"."outbox_events" e WHERE e."eventType" = 'user.password_reset_request_received' AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_request_decisions" d WHERE d."requestId" = e."id") AND NOT EXISTS (SELECT 1 FROM "identity"."password_reset_tokens" t WHERE t."id" = e."id")) AS undecided_requests;
      ```
 
-  3. **Run the reset-token and the session runbooks** with the commands and checks above (each
+  4. **Run the reset-token and the session runbooks** with the commands and checks above (each
      check returning 0): a dump older than the last redemptions and sign-outs brings back
      `usedAt`, `invalidatedAt` and `revokedAt` as they were when it was taken.
-  4. **Start the worker, then the web app**, pointed at the new cluster (the worker with the
+  5. **Start the worker, then the web app**, pointed at the new cluster (the worker with the
      direct URL, the web app with the pooled one, `DATABASE_URL_UNPOOLED` in GitHub), then unfreeze
      deploys, with the same section's bring-back steps and its cleanup.
      The worker's first `fly secrets deploy` with the new cluster's URL is the point of no

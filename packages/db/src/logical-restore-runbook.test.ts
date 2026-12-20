@@ -1058,8 +1058,10 @@ function runGuardedBash(script: string, input: string) {
  * each call is printed as `CALL <command> <args> <stdin>`, and a call starting with `fail` exits 7.
  * `failPrintf` makes the builtin `printf` fail instead, which only `set -o pipefail` turns into the
  * pipeline's status. `pastNoReturn` is what the operator writes over step 1's `<no or yes>`
- * placeholder (default `no`, its first run); `null` leaves the placeholder as documented. Every
- * setting is written into the script, since no environment is passed on.
+ * placeholder (default `no`, its first run); `null` leaves the placeholder as documented.
+ * `recordHost` and `recordDb` are what the operator writes over the target record's placeholders
+ * (default the host and database of `SECRET_URL`); `null` leaves a placeholder. Every setting is
+ * written into the script, since no environment is passed on.
  */
 function runSecretBlock(
   block: string,
@@ -1068,6 +1070,8 @@ function runSecretBlock(
     failPrintf?: boolean;
     input?: string;
     pastNoReturn?: string | null;
+    recordHost?: string | null;
+    recordDb?: string | null;
   } = {},
 ) {
   const fail = (options.fail ?? "").replaceAll("'", "'\\''");
@@ -1082,7 +1086,12 @@ function runSecretBlock(
   const pastNoReturn = options.pastNoReturn === undefined ? "no" : options.pastNoReturn;
   const filled = block.replaceAll("<machine id>", "m1");
   const withRun = pastNoReturn === null ? filled : filled.replaceAll(PLACEHOLDER, pastNoReturn);
-  const script = `${stubs}\n${withRun}\necho "AFTER rc=$? urls=\${WORKER_URL-unset},\${WEB_URL-unset},\${DEPLOY_URL-unset}"\n`;
+  const [hostPlaceholder, dbPlaceholder] = RECORD_PLACEHOLDERS;
+  const recordHost = options.recordHost === undefined ? RECORD_HOST : options.recordHost;
+  const recordDb = options.recordDb === undefined ? RECORD_DB : options.recordDb;
+  const withHost = recordHost === null ? withRun : withRun.replaceAll(hostPlaceholder, recordHost);
+  const withRecord = recordDb === null ? withHost : withHost.replaceAll(dbPlaceholder, recordDb);
+  const script = `${stubs}\n${withRecord}\necho "AFTER rc=$? urls=\${WORKER_URL-unset},\${WEB_URL-unset},\${DEPLOY_URL-unset}"\n`;
   const run = runGuardedBash(script, options.input ?? `${SECRET_URL}\n`);
   expect(run.marker, "a block reached a real CLI past its stub").toBe("");
   return run;
@@ -1103,9 +1112,57 @@ const OLD_CLUSTER = "fix and re-run this block with the old cluster's URL";
 /** Printed by steps 2 and 3, which run toward either cluster; the prose names the target. */
 const NEUTRAL = "fix and re-run this step";
 
-/** Step 1's positive check: a session of the worker's role carrying this run's name, on this database. */
+/**
+ * The target record: the database the dump was loaded into, written down from the connection that
+ * loaded it, so that no later typed URL can define it. The docs' step 2 loads the dump and writes
+ * it; step 3 compares the runbook's URL with it before the psql command. ADR 0033 mirrors the
+ * database docs.
+ */
+const TARGET_RECORD =
+  "Write down the **target record** when the dump is loaded, from the connection that loaded it: the host of the URL you give `pg_restore` and what `SELECT current_database();` returns on that same URL, run right after the load.";
+const CONSOLE_ANCHOR =
+  "Check that the recorded host is the endpoint host of the Neon project or branch you created for this restore, as the Neon console shows it where you created it (not verified); on any difference, stop.";
+const RUNBOOK_COMPARE =
+  "Before running this runbook, compare the host and the database of the URL you give psql here with the record, character by character, and stop on any difference;";
+const RECORD_USE =
+  "The worker's session check after its start and the checks of the URLs the apps are given are built from this record, never from those URLs.";
+/** The logical restore's steps, in this order, in the database docs and ADR 0033. */
+const RESTORE_STEPS = [
+  "1. **Stop both apps",
+  "2. **Load the dump into the new cluster**",
+  "3. **Run the logical-restore runbook**",
+  "4. **Run the reset-token and the session runbooks**",
+  "5. **Start the worker, then the web app**",
+] as const;
+/** What each bring-back block reads, as the operator sets it at the block's top. */
+const RECORD_HOST = "new-cluster.example.test";
+const RECORD_DB = "ticketarena";
+const RECORD_PLACEHOLDERS = ["<recorded host>", "<recorded database>"] as const;
+const BLOCK_RECORD_CHECK =
+  "Each block below also reads the target record, which you set at its top as `RECORD_HOST` and `RECORD_DB`, as you set `PAST_NO_RETURN`: a placeholder left in or an empty value stops it before it reads the URL. After `read -rs` the block takes the URL's host and database with shell builtins, so the URL reaches no argv and is never printed, compares them with the record, and on any difference prints which one differs and stops before any secret update.";
+const WEB_POOLER_HOST =
+  "The block accepts as `WEB_URL`'s host the recorded host or its `-pooler` form, `<first label>-pooler.<rest>`.";
+const DUMP_RECORD =
+  "Write down the **old cluster's record** when you take the dump, from the connection `pg_dump` uses: the host of the URL you give `pg_dump` and what `SELECT current_database();` returns on that same URL, run right before `pg_dump`. Check that the recorded host is the endpoint host of the production project, as the Neon console shows it (not verified); on any difference, stop.";
+const OLD_CLUSTER_RECORD =
+  "On this path the target record is the **old cluster's record**, written down at the dump in step 4 of \"Take the apps off\" from the connection `pg_dump` used and checked against the production project's endpoint host in the Neon console, never one built from a URL you type here.";
+const RECORD_LIMIT =
+  "The target record is only as good as the URL the restore step loaded the dump through: every later comparison is made against it, and it is itself checked only against the endpoint host the Neon console shows for the project or branch created for this restore (not verified), which covers the host, not the database name.";
+const NOTE_RECORD =
+  "A célfeljegyzés a dump visszatöltésekor készül, abból a kapcsolatból, amely a dumpot betöltötte: a `pg_restore`-nak adott URL hostja és ugyanazon az URL-en, közvetlenül a betöltés után futtatott `SELECT current_database();` eredménye.";
+const NOTE_RECORD_LIMIT =
+  "A célfeljegyzés csak annyira jó, amennyire a visszatöltés URL-je: minden későbbi összevetés ehhez mér, őt magát pedig csak a Neon konzolon, az erre a visszaállításra létrehozott projekt vagy branch végpontjánál látott hosthoz méri az operátor (nem ellenőrzött), ami a hostot fedi le, az adatbázisnevet nem.";
+const NOTE_BLOCK_RECORD =
+  "A worker, a web és a deploy blokkja maga veti össze a beírt URL hostját és adatbázisát a blokk tetején beállított `RECORD_HOST` és `RECORD_DB` értékkel, és bármilyen eltérésnél a titokfrissítés előtt megáll.";
+const NOTE_OLD_RECORD =
+  "A „If you stop” úton a régi cluster feljegyzése a dumpnál készül, abból a kapcsolatból, amelyet a `pg_dump` használt";
+
+/**
+ * Step 1's positive check: a session of the worker's role carrying this run's name, on the database
+ * the operator's check URL reaches, which must be the one in the target record.
+ */
 const WORKER_SESSION_QUERY =
-  "SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND application_name = '<worker application_name>' AND pid <> pg_backend_pid();";
+  "SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND current_database() = '<recorded database>' AND application_name = '<worker application_name>' AND pid <> pg_backend_pid();";
 
 describe("the worker's session check after its start", () => {
   const RUN_NAME = "ticketarena-worker-20270106T101500Z";
@@ -1120,12 +1177,33 @@ describe("the worker's session check after its start", () => {
     return `${base}${base.includes("?") ? "&" : "?"}application_name=${name}`;
   }
 
-  /** Step 1's documented query, or the same without its database filter, run as the operator. */
-  async function workerSessions(name: string, query: string = WORKER_SESSION_QUERY) {
-    const { rows } = await client.query<{ current_user: string }>("SELECT current_user");
+  /** The database name a URL's path names, as the target record holds it. */
+  function databaseName(url: string): string {
+    return parse(url).database ?? "";
+  }
+
+  /**
+   * Step 1's documented query, or a variant of it, run as the operator on `on` (the fixture's
+   * client by default), with `recorded` as the target record's database name (the fixture's own
+   * database by default).
+   */
+  async function workerSessions(
+    name: string,
+    query: string = WORKER_SESSION_QUERY,
+    options: { on?: pg.Client; recorded?: string } = {},
+  ) {
+    const on = options.on ?? client;
+    const recorded = options.recorded ?? databaseName(database.url);
+    const { rows } = await on.query<{ current_user: string }>("SELECT current_user");
     const role = rows[0]?.current_user ?? "";
-    const sql = query.replace("'<role>'", "$1").replace("'<worker application_name>'", "$2");
-    return (await client.query<{ application_name: string }>(sql, [role, name])).rows;
+    const sql = query
+      .replace("'<role>'", "$1")
+      .replace("'<worker application_name>'", "$2")
+      .replace("'<recorded database>'", "$3");
+    expect(sql).not.toContain("'<");
+    // A variant without the record's check binds no third parameter, which Postgres would refuse.
+    const params = sql.includes("$3") ? [role, name, recorded] : [role, name];
+    return (await on.query<{ application_name: string }>(sql, params)).rows;
   }
 
   async function ownName(url: string): Promise<string[]> {
@@ -1195,108 +1273,435 @@ describe("the worker's session check after its start", () => {
       await elsewhere.$disconnect();
     }
   });
+
+  it("finds no row when the check URL reaches another database than the recorded one, even where the worker's named session is", async () => {
+    // The worker and the operator both started from the same wrong but working URL: `other`.
+    const name = "ticketarena-worker-20270106T101700Z";
+    const recorded = databaseName(database.url);
+    expect(databaseName(other.url)).not.toBe(recorded);
+    const worker = createPrismaClient({
+      connectionString: workerUrl(other.url, name),
+      driver: "pg",
+    });
+    const operator = new pg.Client({ connectionString: other.url });
+    await operator.connect();
+    try {
+      await worker.$queryRaw`SELECT 1`;
+      const recordFilter = " AND current_database() = '<recorded database>'";
+      expect(WORKER_SESSION_QUERY).toContain(recordFilter);
+      // The positive control: without the record's check, the worker's own name passes there.
+      const unrecorded = WORKER_SESSION_QUERY.replace(recordFilter, "");
+      expect(
+        (await workerSessions(name, unrecorded, { on: operator })).length,
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        (
+          await workerSessions(name, WORKER_SESSION_QUERY, {
+            on: operator,
+            recorded: databaseName(other.url),
+          })
+        ).length,
+      ).toBeGreaterThanOrEqual(1);
+
+      expect(await workerSessions(name, WORKER_SESSION_QUERY, { on: operator, recorded })).toEqual(
+        [],
+      );
+    } finally {
+      await operator.end();
+      await worker.$disconnect();
+    }
+  });
 });
 
-/** The unfinished statuses the deploy-freeze check queries one by one. */
-const UNFINISHED_STATUSES = [
-  "queued",
-  "in_progress",
-  "waiting",
-  "requested",
-  "pending",
-  "action_required",
-] as const;
-const DEPLOY_RUN_QUERY = "gh run list --workflow Deploy --all";
+describe("the logical restore's target record", () => {
+  it("is written by a step of its own that loads the dump, between stopping the apps and the runbook, in every doc of the steps", () => {
+    for (const doc of DOCS) {
+      const text = docText(doc);
+      const at = RESTORE_STEPS.map((step) => text.indexOf(step));
+      for (const [index, step] of RESTORE_STEPS.entries()) {
+        expect(at[index], `${doc}: ${step}`).toBeGreaterThan(-1);
+        expect(at[index], `${doc}: ${step} in order`).toBeGreaterThan(at[index - 1] ?? -1);
+      }
+      const [, load = -1, runbookStep = -1, tokenStep = -1] = at;
+      for (const step of [TARGET_RECORD, CONSOLE_ANCHOR, RECORD_USE]) {
+        expect(text.indexOf(step), `${doc}: ${step}`).toBeGreaterThan(load);
+        expect(text.indexOf(step), `${doc}: ${step}`).toBeLessThan(runbookStep);
+      }
+      // Step 3 compares the URL with the record first, and only then gives the command to run.
+      const compare = text.indexOf(RUNBOOK_COMPARE);
+      const command = text.indexOf(PSQL_COMMAND, runbookStep);
+      expect(compare, `${doc}: ${RUNBOOK_COMPARE}`).toBeGreaterThan(runbookStep);
+      expect(command, `${doc}: ${PSQL_COMMAND}`).toBeGreaterThan(compare);
+      expect(command, `${doc}: ${PSQL_COMMAND}`).toBeLessThan(tokenStep);
+      expect(text, doc).toContain("run its check and those of 4 on that URL too.");
+      expect(text, doc).not.toContain("those of 3 on that URL");
+      expect(text, doc).not.toContain(
+        "write down the **target record**: the host of the new cluster's direct URL you pass to psql here",
+      );
+    }
+  });
+
+  it("cites the token and session runbooks as step 4 wherever a step number is given", () => {
+    expect(docText(DOCS[1] ?? "")).toContain(
+      "They are supported as step 4 of the logical restore below;",
+    );
+    expect(tokenRunbook).toContain("-- Run once after a logical restore, as its step 4,");
+    expect(sessionRunbook).toContain("-- Run once after a logical restore, as its step 4 with");
+    const note = docText(LEARNING_NOTE);
+    expect(note).toContain("a logikai visszaállítás 4. lépése");
+    expect(note).not.toContain("a logikai visszaállítás 3. lépése");
+  });
+
+  it("is enforced by the worker's, the web app's and the deploy block, which say so in short", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    expect(section).toContain(BLOCK_RECORD_CHECK);
+    expect(section.indexOf(BLOCK_RECORD_CHECK)).toBeLessThan(
+      section.indexOf("read -rs WORKER_URL"),
+    );
+    expect(section).toContain(WEB_POOLER_HOST);
+    for (const stale of [
+      "Before typing `WEB_URL` into the block, compare",
+      "Before typing `DEPLOY_URL` into the block, compare",
+      "Before typing the worker's URL into the block, compare",
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+    // The comparison runs after the URL is read and before the first secret update.
+    for (const [read, update] of [
+      ["read -rs WORKER_URL", "fly secrets import"],
+      ["read -rs WEB_URL", "vercel env add"],
+      ["read -rs DEPLOY_URL", "gh secret set"],
+    ] as const) {
+      const block = bashBlockWith(read);
+      const compare = block.indexOf('"$RECORD_HOST"', block.indexOf(read));
+      expect(block.indexOf(read), read).toBeGreaterThan(-1);
+      expect(compare, read).toBeGreaterThan(block.indexOf(read));
+      expect(compare, read).toBeLessThan(block.indexOf(update));
+      for (const placeholder of RECORD_PLACEHOLDERS) {
+        expect(block, `${read}: ${placeholder}`).toContain(`'${placeholder}'`);
+      }
+    }
+  });
+
+  it("is written for the old cluster at the dump, from the connection pg_dump uses, and stated once before If you stop's bring-backs", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    const dumpRecord = section.indexOf(DUMP_RECORD);
+    expect(dumpRecord).toBeGreaterThan(
+      section.indexOf("4. Prove that every app writer has stopped."),
+    );
+    expect(dumpRecord).toBeLessThan(section.indexOf("**Bring them back**"));
+    const stop = section.indexOf("**If you stop** applies only before the point of no return:");
+    const oldRecord = section.indexOf(OLD_CLUSTER_RECORD);
+    expect(oldRecord).toBeGreaterThan(stop);
+    expect(oldRecord).toBeLessThan(section.indexOf("- the worker, if it was stopped:"));
+    expect(section.indexOf(OLD_CLUSTER_RECORD, oldRecord + 1)).toBe(-1);
+    for (const stale of [
+      "read from the Neon console's connection details before the block runs",
+      "Here the target record is the old cluster's, built the same way as at the restore: the host of its direct URL",
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+    const limits = section.slice(section.indexOf("**Limits, stated plainly:**"));
+    expect(limits).toContain(RECORD_LIMIT);
+    const note = docText(LEARNING_NOTE);
+    for (const step of [NOTE_RECORD, NOTE_RECORD_LIMIT, NOTE_BLOCK_RECORD, NOTE_OLD_RECORD]) {
+      expect(note, step).toContain(step);
+    }
+    expect(note).not.toContain("a worker URL-jét beírás előtt összeveti vele");
+  });
+});
+
+/** Statuses of a Deploy run that has not completed; GitHub's `action_required` is a conclusion. */
+const UNFINISHED_STATUSES = ["queued", "in_progress", "waiting", "requested", "pending"] as const;
+/** The one unfiltered, paginated listing of the Deploy workflow's runs the freeze check makes. */
+const DEPLOY_RUN_JQ = '"total \\(.total_count)", (.workflow_runs[] | "run \\(.id) \\(.status)")';
+/** The repository the listing names explicitly: this repository's `origin`. */
+const REPOSITORY = "balirulez88/TicketArena";
+const DEPLOY_RUN_QUERY = `gh api --paginate repos/${REPOSITORY}/actions/workflows/deploy.yml/runs?per_page=100 --jq ${DEPLOY_RUN_JQ}`;
 
 /**
  * Runs the deploy-freeze check as documented, with `gh` stubbed: each call goes to stderr as
- * `CALL gh <args>`, and the stub answers the count `answers` gives for the call's `--status`
- * (default `0`), or fails with exit 7 for `fail`.
+ * `CALL gh <args>`, and the stub prints `answer` as the listing's output (each page as gh's `--jq`
+ * renders it), or fails with exit 7 after printing it when `fail` is set, as gh does on an HTTP
+ * error.
  */
-function runDeployRunCheck(answers: Partial<Record<string, string>> = {}) {
-  const cases = Object.entries(answers)
-    .map(([status, answer]) =>
-      answer === "fail"
-        ? `*"--status ${status} "*) return 7 ;;`
-        : `*"--status ${status} "*) echo '${answer ?? ""}' ;;`,
-    )
-    .join(" ");
-  const stub = `gh() { echo "CALL gh $*" >&2; case "$*" in ${cases} *) echo 0 ;; esac; }`;
-  const script = `${stub}\n${bashBlockWith(DEPLOY_RUN_QUERY)}\necho "AFTER rc=$?"\n`;
+function runDeployRunCheck(answer: string, fail = false) {
+  const lines =
+    answer === ""
+      ? ""
+      : `printf '%s\\n' ${answer
+          .split("\n")
+          .map((line) => `'${line}'`)
+          .join(" ")}`;
+  const stub = `gh() { echo "CALL gh $*" >&2; ${lines}${lines === "" ? "" : ";"} ${fail ? "return 7" : "return 0"}; }`;
+  const script = `${stub}\n${bashBlockWith("gh api --paginate")}\necho "AFTER rc=$?"\n`;
   const run = runGuardedBash(script, "");
   expect(run.marker, "the check reached a real CLI past its stub").toBe("");
   return { ...run, calls: run.stderr.split("\n").filter((line) => line.startsWith("CALL ")) };
 }
 
-describe("the logical restore's deploy freeze", () => {
-  const callFor = (status: string) =>
-    `CALL ${DEPLOY_RUN_QUERY} --status ${status} --limit 100 --json databaseId --jq length`;
+/** One page of GitHub's "list workflow runs" answer, with a few of a run's real fields. */
+type RunsPage = readonly [
+  total: number,
+  runs: ReadonlyArray<readonly [id: number, status: string]>,
+];
 
-  it("queries every unfinished status, disabled workflow included, and exits 0 when none has a run", () => {
-    const run = runDeployRunCheck();
+function workflowRunsPage([total, runs]: RunsPage): string {
+  return JSON.stringify({
+    total_count: total,
+    workflow_runs: runs.map(([id, status]) => ({
+      id,
+      name: "Deploy",
+      head_branch: "main",
+      event: "push",
+      status,
+      conclusion: status === "completed" ? "success" : null,
+      workflow_id: 98765432,
+    })),
+  });
+}
+
+/**
+ * The documented `--jq` expression, as the freeze block passes it to `gh api`, applied to each page
+ * as gh does with `--paginate` (strings printed raw). A real jq runs it where one is on PATH, and
+ * its absence fails the test on every platform but Windows, which has none by default: there an
+ * evaluator of this one fixed expression stands in, and refuses any other expression.
+ */
+function documentedJqListing(pages: readonly RunsPage[]): string {
+  const expression = bashBlockWith("gh api --paginate").match(/--jq '([^']*)'/)?.[1] ?? "";
+  expect(expression).toBe(DEPLOY_RUN_JQ);
+  const dir = mkdtempSync(join(tmpdir(), "runbook-jq-"));
+  try {
+    const files = pages.map((page, index) => {
+      const file = join(dir, `page-${index + 1}.json`);
+      writeFileSync(file, workflowRunsPage(page));
+      return file;
+    });
+    const jq = spawnSync("jq", ["-r", expression, ...files], { encoding: "utf8" });
+    if (jq.error === undefined) {
+      expect(jq.stderr).toBe("");
+      expect(jq.status).toBe(0);
+      return jq.stdout.trimEnd();
+    }
+    // Only local Windows runs fall back, so they do not exercise jq's semantics; CI on Linux and
+    // every other platform run the real jq, and fail without it.
+    if (process.platform !== "win32") {
+      throw new Error(
+        `jq is not on PATH (${jq.error.message}): the deploy-freeze test runs the documented --jq expression with it; install jq`,
+      );
+    }
+    // The fixed expression, page by page from the files jq would read: `"total \(.total_count)"`,
+    // then `"run \(.id) \(.status)"` for each element of `.workflow_runs`.
+    return files
+      .flatMap((file) => {
+        const page: { total_count: number; workflow_runs: { id: number; status: string }[] } =
+          JSON.parse(readFileSync(file, "utf8"));
+        return [
+          `total ${page.total_count}`,
+          ...page.workflow_runs.map((run) => `run ${run.id} ${run.status}`),
+        ];
+      })
+      .join("\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Two pages of three runs, all completed, as the listing renders them. */
+const COMPLETED_LISTING = [
+  "total 3",
+  "run 103 completed",
+  "run 102 completed",
+  "total 3",
+  "run 101 completed",
+].join("\n");
+
+describe("the logical restore's deploy freeze", () => {
+  it("lists every run in one unfiltered, paginated query and exits 0 when every run completed", () => {
+    const run = runDeployRunCheck(COMPLETED_LISTING);
 
     expect(run.error).toBeUndefined();
-    expect(run.calls).toEqual(UNFINISHED_STATUSES.map(callFor));
+    expect(run.calls).toEqual([`CALL ${DEPLOY_RUN_QUERY}`]);
+    expect(run.calls.join("\n")).not.toContain("status=");
     expect(run.stdout).toContain("no unfinished Deploy run");
     expect(run.stdout).toContain("AFTER rc=0");
   });
 
   for (const status of UNFINISHED_STATUSES) {
-    it(`exits non-zero and says to wait when a run is ${status}`, () => {
-      const run = runDeployRunCheck({ [status]: "1" });
+    it(`exits non-zero and says to wait when one run is ${status}`, () => {
+      const run = runDeployRunCheck(
+        COMPLETED_LISTING.replace("run 102 completed", `run 102 ${status}`),
+      );
 
       expect(run.error).toBeUndefined();
       expect(run.stdout).not.toContain("no unfinished Deploy run");
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-      expect(run.stderr).toContain(`1 Deploy run(s) ${status}: wait`);
-      expect(run.calls.at(-1)).toBe(callFor(status));
+      expect(run.stderr).toContain(`Deploy run 102 is ${status}`);
+      expect(run.stderr).toContain(
+        "1 Deploy run(s) not completed: wait until they finish, then run this block again",
+      );
     });
   }
 
-  it("stops the restore when the query fails", () => {
-    const run = runDeployRunCheck({ in_progress: "fail" });
+  it("stops the restore when the query fails, even after printing a page", () => {
+    const run = runDeployRunCheck(COMPLETED_LISTING, true);
 
     expect(run.error).toBeUndefined();
     expect(run.stdout).not.toContain("no unfinished Deploy run");
     expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
     expect(run.stderr).toContain("Deploy run query failed: stop and follow If you stop");
-    expect(run.calls).toEqual([callFor("queued"), callFor("in_progress")]);
   });
 
-  for (const answer of ["", "null", "[]"]) {
-    it(`stops the restore when the query answers no count (${JSON.stringify(answer)})`, () => {
-      const run = runDeployRunCheck({ waiting: answer });
+  for (const [why, answer] of [
+    ["an empty answer", ""],
+    ["a listing of no run", "total 0"],
+    ["an error body", '{"message":"Not Found","status":"404"}'],
+    ["no total", "run 101 completed"],
+    ["a total that is not a number", "total x\nrun 101 completed"],
+    ["fewer runs than the total", "total 3\nrun 102 completed\nrun 101 completed"],
+    ["more runs than the total", "total 1\nrun 102 completed\nrun 101 completed"],
+    ["pages that disagree on the total", "total 2\nrun 102 completed\ntotal 3\nrun 101 completed"],
+    ["a run without a status", "total 1\nrun 101"],
+    ["a run id that is not a number", "total 1\nrun abc completed"],
+    ["a line of another form", "total 1\nrun 101 completed\nnull"],
+    ["a run listed twice", "total 2\nrun 101 completed\nrun 101 completed"],
+  ] as const) {
+    it(`stops the restore on ${why}`, () => {
+      const run = runDeployRunCheck(answer);
 
       expect(run.error).toBeUndefined();
       expect(run.stdout).not.toContain("no unfinished Deploy run");
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-      expect(run.stderr).toContain("Deploy run query gave no count: stop and follow If you stop");
+      expect(run.stderr).toContain(
+        "Deploy run query gave no complete listing: stop and follow If you stop",
+      );
     });
   }
 
-  it("states why the check lists disabled workflows and queries each status, and what a waiting run needs", () => {
+  it("states why the check takes one unfiltered listing and what an unfinished run needs", () => {
     const section = logicalRestoreSection().replace(/\s+/g, " ");
     for (const step of [
       "1. Freeze deploys: `gh workflow disable Deploy`",
-      "`gh run list` leaves a disabled workflow's runs out unless given `--all`",
-      "each unfinished status is queried on its own, so no run is missed however old it is",
+      "disabling the workflow does not cancel a run that started before it",
+      "in one listing with no status filter, so a run cannot slip between two queries by changing status",
+      "it passes only when every listed run has the status `completed`",
+      "a run can leave `pending` just after the `in_progress` query has run and then match no later filter",
+      "GitHub caps this list at 1,000 runs only when it is filtered, and this one is not",
       "Go on only when it prints `no unfinished Deploy run` and exits 0.",
       "gh run cancel <run id>",
-      "`action_required` is a run conclusion, not a status: such a run has already completed and runs nothing unless someone re-runs it, so it only blocks this check.",
-      "delete it with `gh run delete <run id>`",
-      "if it must be kept, write down why it cannot deploy during the restore",
+      "A run whose conclusion is `action_required` has the status `completed`, so it passes.",
     ]) {
       expect(section, step).toContain(step);
     }
-    expect(section).not.toContain("gh run list --workflow Deploy --limit 5");
-    expect(section).not.toContain(
-      "A run that waits for an approval or a concurrency slot does not finish by itself",
+    for (const stale of [
+      "gh run list --workflow Deploy",
+      "--status",
+      "gh run delete",
+      "each unfinished status is queried on its own",
+      "write down why it cannot deploy during the restore",
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+    const ticket94 = docText(`issues/${TICKET_94.replace("../../issues/", "")}`).replace(
+      /\s+/g,
+      " ",
     );
-    const ticket94 = docText(`issues/${TICKET_94.replace("../../issues/", "")}`);
     expect(ticket94).not.toContain("gh run list --workflow Deploy --limit 5");
+    expect(ticket94).not.toContain("queries each unfinished status");
     expect(ticket94).toContain(
       "with the deploy-freeze block of step 1 in `docs/operations/deployment.md`",
     );
+    expect(ticket94).toContain("in one paginated listing with no status filter");
+    const note = docText(LEARNING_NOTE).replace(/\s+/g, " ");
+    expect(note).toContain("egyetlen, státuszszűrő nélküli, lapozott listából");
+    expect(note).not.toContain("minden befejezetlen státuszt külön kérdez le");
+  });
+
+  it("names the repository in the listing's path and has the operator confirm the checkout's for the other gh commands", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    expect(bashBlockWith("gh api --paginate")).toContain(
+      `"repos/${REPOSITORY}/actions/workflows/deploy.yml/runs?per_page=100"`,
+    );
+    for (const step of [
+      `The path names the repository explicitly, \`${REPOSITORY}\` (this repository's \`origin\` remote), so the listing reads that repository's runs whatever checkout it runs from.`,
+      `check first that \`gh repo view --json nameWithOwner --jq .nameWithOwner\` prints \`${REPOSITORY}\``,
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    expect(section).not.toContain("{owner}/{repo}");
+  });
+
+  it("runs the freeze block again after the dump and before the bring-back, and says what the proof assumes", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    const afterDump =
+      "Then run the deploy-freeze block of step 1 again: it must print `no unfinished Deploy run`. If it does not, a Deploy run may have migrated the old cluster during the dump: treat the dump as invalid, find how the run started, and take a new dump only once the block passes again.";
+    const beforeBringBack =
+      'Before the first run of step 1, run the deploy-freeze block of step 1 of "Take the apps off" once more: go on only when it prints `no unfinished Deploy run`. Otherwise stop before any app is given a URL, and do what the block printed.';
+    for (const step of [
+      afterDump,
+      beforeBringBack,
+      "Whether a run of a disabled workflow can still be re-run (`gh run rerun` or Re-run in the web UI) is not verified from GitHub's docs, so re-run no Deploy run during the restore, and the block is run again after the dump and before the bring-back rather than trusted once.",
+      "The proof assumes the workflow was disabled first: the listing shows only that no run was unfinished when it was taken, and only the disable keeps a new run from starting after it.",
+      "when a run id is listed twice (a run that starts while the pages are fetched shifts them)",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    expect(section.indexOf(afterDump)).toBeGreaterThan(section.indexOf("When `pg_dump` finishes"));
+    expect(section.indexOf(afterDump)).toBeLessThan(section.indexOf("**Bring them back**"));
+    expect(section.indexOf(beforeBringBack)).toBeGreaterThan(
+      section.indexOf("**Bring them back**"),
+    );
+    expect(section.indexOf(beforeBringBack)).toBeLessThan(
+      section.indexOf("1. The worker, on the machine recorded in step 2"),
+    );
+  });
+
+  describe("with the documented --jq expression run on pages shaped like GitHub's", () => {
+    it("renders each page as the block reads it, and the block passes when every run completed", () => {
+      const listing = documentedJqListing([
+        [
+          3,
+          [
+            [12345678903, "completed"],
+            [12345678902, "completed"],
+          ],
+        ],
+        [3, [[12345678901, "completed"]]],
+      ]);
+      expect(listing).toBe(
+        [
+          "total 3",
+          "run 12345678903 completed",
+          "run 12345678902 completed",
+          "total 3",
+          "run 12345678901 completed",
+        ].join("\n"),
+      );
+
+      const run = runDeployRunCheck(listing);
+      expect(run.error).toBeUndefined();
+      expect(run.stdout).toContain("no unfinished Deploy run");
+      expect(run.stdout).toContain("AFTER rc=0");
+    });
+
+    it("stops the block on a page holding an unfinished run", () => {
+      const listing = documentedJqListing([
+        [
+          3,
+          [
+            [12345678903, "completed"],
+            [12345678902, "in_progress"],
+          ],
+        ],
+        [3, [[12345678901, "completed"]]],
+      ]);
+
+      const run = runDeployRunCheck(listing);
+      expect(run.error).toBeUndefined();
+      expect(run.stdout).not.toContain("no unfinished Deploy run");
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain("Deploy run 12345678902 is in_progress");
+    });
   });
 });
 
@@ -1664,8 +2069,12 @@ describe("the logical restore's secret updates", () => {
       "A new name on every run of the block, re-runs included",
       WORKER_SESSION_QUERY,
       "returns at least one row",
-      "The operator's own sessions, for this count and for the session query after the start, must not carry the run's name: open them with a URL without it, such as your usual password-free URL",
-      "which psql labels `psql`",
+      "The operator's own sessions, for this count and for the session query after the start, run on the **check URL**, built from the target record written down when the dump was loaded",
+      "never from the URL the worker is given: `postgresql://<role>@<recorded host>/<recorded database>?sslmode=require`",
+      "It carries no `application_name`, so psql labels its sessions `psql`, never the run's name.",
+      "The block compares the host and the database (the path after the host) of the URL you type with the target record and stops before any secret update on any difference: a worker URL that authenticates on the wrong database would otherwise pass every check below that it alone defines.",
+      "The query also returns no row when the check URL reaches another database than the recorded one, even one where the worker's session carries this run's name",
+      "`inet_server_addr()` is not compared: behind Neon's proxy it is expected to return the compute's internal address, which the record does not hold (not verified).",
       "As long as your own sessions are opened with a URL without the name (as above), a leftover session (your own psql, a session of an earlier run) carries another name or none, and a worker connected to another database does not show here, so a row is the worker this run started, on this database.",
       "On a re-run whose `fly secrets deploy` failed while the machine shows `started`, the worker carries the name of the last run whose `fly secrets deploy` succeeded, not this run's: run the session query below with that name, or run the block again with a new name and `PAST_NO_RETURN='yes'`.",
       "run the block again with the same cluster URL, a new `application_name` and `PAST_NO_RETURN='yes'`",
@@ -1673,7 +2082,13 @@ describe("the logical restore's secret updates", () => {
     ]) {
       expect(section, step).toContain(step);
     }
+    for (const doc of DOCS) {
+      expect(docText(doc), doc).toContain(TARGET_RECORD);
+    }
     const note = docText(LEARNING_NOTE);
+    expect(note.replace(/\s+/g, " ")).toContain(
+      "A céladatbázist nem a worker URL-je adja: a dump visszatöltésekor az operátor feljegyzi a cél hostját és adatbázisnevét",
+    );
     expect(note).toContain("egyedi `application_name`");
     expect(note).toContain("`ticketarena-worker-<UTC időbélyeg>`");
     expect(note).not.toContain("a worker nem állít `application_name`-et");
@@ -1729,6 +2144,112 @@ describe("the logical restore's secret updates", () => {
     );
     expect(note).not.toContain("a `worker listening` előtt nem nyit adatbázis-kapcsolatot");
   });
+});
+
+describe("the bring-back blocks' check of the URL against the target record", () => {
+  const SECRET = "s3cret";
+  /** The recorded host's `-pooler` form, as Neon names the pooled endpoint. */
+  const POOLER_HOST = "new-cluster-pooler.example.test";
+  const url = (host: string, rest = `/${RECORD_DB}`) => `postgresql://app:${SECRET}@${host}${rest}`;
+
+  /** The URL must reach neither a CLI's argv nor anything the block prints. */
+  function expectUrlKeptOut(run: { stdout: string; stderr: string }) {
+    expect(run.stdout).not.toContain(SECRET);
+    expect(run.stderr).not.toContain(SECRET);
+  }
+
+  for (const { name, update, stdin } of SECRET_UPDATES) {
+    const updateCall = (typed: string) => `CALL ${update} <${stdin.replace(SECRET_URL, typed)}>`;
+    const made = (stdout: string) => calls(stdout).filter((line) => !line.startsWith("CALL cd "));
+
+    it(`runs ${name}'s update for a URL with the recorded host and database, past a port, a query and a password holding @`, () => {
+      const typed = `postgresql://app:p@ss:${SECRET}@${RECORD_HOST}:5432/${RECORD_DB}?sslmode=require&application_name=ticketarena-worker-20270106T101500Z`;
+      const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+      expect(run.error).toBeUndefined();
+      expect(made(run.stdout)[0]).toBe(updateCall(typed));
+      expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+      expect(run.stderr).not.toContain(SECRET);
+    });
+
+    const wrongHost = update.startsWith("vercel")
+      ? "the URL's host is neither RECORD_HOST nor its -pooler form: stop"
+      : "the URL's host is not RECORD_HOST: stop";
+    for (const [why, typed, message] of [
+      ["another host", url("old-cluster.example.test"), wrongHost],
+      ["a host that only starts with the recorded one", url(`${RECORD_HOST}.evil.test`), wrongHost],
+      [
+        "another database",
+        url(RECORD_HOST, "/neondb?sslmode=require"),
+        "the URL's database is not RECORD_DB: stop",
+      ],
+      [
+        "no database",
+        url(RECORD_HOST, "?sslmode=require"),
+        "the URL's database is not RECORD_DB: stop",
+      ],
+    ] as const) {
+      it(`stops ${name}'s block before any CLI on ${why}, naming what differs and never the URL`, () => {
+        const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+        expect(run.error).toBeUndefined();
+        expect(made(run.stdout)).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain(message);
+        expect(run.stderr).toContain("nothing was changed");
+        expectUrlKeptOut(run);
+      });
+    }
+
+    for (const [why, record] of [
+      ["the host left as its placeholder", { recordHost: null }],
+      ["the database left as its placeholder", { recordDb: null }],
+      ["an empty host", { recordHost: "" }],
+      ["an empty database", { recordDb: "" }],
+    ] as const) {
+      it(`stops ${name}'s block before it reads the URL with ${why}`, () => {
+        const run = runSecretBlock(bashBlockWith(update), record);
+
+        expect(run.error).toBeUndefined();
+        expect(made(run.stdout)).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
+        expect(run.stderr).toContain("RECORD_HOST or RECORD_DB is empty or a placeholder: stop");
+        expect(run.stderr).not.toContain("no URL read");
+        expectUrlKeptOut(run);
+      });
+    }
+
+    if (update.startsWith("vercel")) {
+      it(`accepts the recorded host's -pooler form for ${name}`, () => {
+        const typed = url(POOLER_HOST, `/${RECORD_DB}?sslmode=require`);
+        const run = runSecretBlock(bashBlockWith(update), { input: `${typed}\n` });
+
+        expect(run.error).toBeUndefined();
+        expect(made(run.stdout)[0]).toBe(updateCall(typed));
+        expect(run.stdout).toContain("AFTER rc=0 urls=unset,unset,unset");
+      });
+
+      it(`still stops ${name}'s block on a -pooler host of another endpoint`, () => {
+        const run = runSecretBlock(bashBlockWith(update), {
+          input: `${url("other-pooler.example.test")}\n`,
+        });
+
+        expect(made(run.stdout)).toEqual([]);
+        expect(run.stderr).toContain(
+          "the URL's host is neither RECORD_HOST nor its -pooler form: stop",
+        );
+        expectUrlKeptOut(run);
+      });
+    } else {
+      it(`refuses the -pooler host for ${name}, which takes the direct URL`, () => {
+        const run = runSecretBlock(bashBlockWith(update), { input: `${url(POOLER_HOST)}\n` });
+
+        expect(made(run.stdout)).toEqual([]);
+        expect(run.stderr).toContain("the URL's host is not RECORD_HOST: stop");
+        expectUrlKeptOut(run);
+      });
+    }
+  }
 });
 
 describe("the logical restore's proof that pooled clients are gone", () => {

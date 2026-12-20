@@ -317,36 +317,69 @@ reaches only deployments made after the change, so the web app is deployed again
 **Take the apps off, before the dump:**
 
 1. Freeze deploys: `gh workflow disable Deploy` (the `name:` of `.github/workflows/deploy.yml`),
-   then prove that no Deploy run is unfinished. Otherwise a push to `main`, or a run started before
-   the freeze, would migrate and deploy in the middle of the restore. `gh run list` leaves a
-   disabled workflow's runs out unless given `--all`, and a list without a status filter shows only
-   the newest runs. Here each unfinished status is queried on its own, so no run is missed however
-   old it is:
+   then prove that every Deploy run has completed. Otherwise a push to `main`, or a run started
+   before the freeze, would migrate and deploy in the middle of the restore: disabling the workflow
+   does not cancel a run that started before it. The block lists every run of the workflow, disabled
+   or not, in one listing with no status filter, so a run cannot slip between two queries by
+   changing status, and it passes only when every listed run has the status `completed`. Queries per
+   status would race: a run can leave `pending` just after the `in_progress` query has run and then
+   match no later filter. `gh api --paginate` fetches every page of the workflow's runs (GitHub
+   caps this list at 1,000 runs only when it is filtered, and this one is not), and `--jq` turns
+   each page into a `total <total_count>` line and one `run <id> <status>` line per run (both
+   checked with gh 2.87.3). The path names the repository explicitly, `balirulez88/TicketArena`
+   (this repository's `origin` remote), so the listing reads that repository's runs whatever
+   checkout it runs from. The other `gh` commands of this section (`gh workflow disable`,
+   `gh run cancel`, `gh secret set`, `gh workflow enable`) act on the repository of the checkout
+   they run in: run them from the recovery checkout, and check first that
+   `gh repo view --json nameWithOwner --jq .nameWithOwner` prints `balirulez88/TicketArena`. The
+   block stops when the query fails, when a line is not one of these two forms, when the pages
+   disagree on the total, when a run id is listed twice (a run that starts while the pages are
+   fetched shifts them), or when the runs listed are not exactly that total, an empty answer
+   included:
 
    ```bash
    (
-     for status in queued in_progress waiting requested pending action_required; do
-       unfinished=$(gh run list --workflow Deploy --all --status "$status" --limit 100 --json databaseId --jq length) ||
-         { echo "Deploy run query failed: stop and follow If you stop" >&2; exit 1; }
-       case "$unfinished" in
-         0) ;;
-         [1-9]*) echo "$unfinished Deploy run(s) $status: wait until they finish, then run this block again" >&2; exit 1 ;;
-         *) echo "Deploy run query gave no count: stop and follow If you stop" >&2; exit 1 ;;
+     listing=$(gh api --paginate "repos/balirulez88/TicketArena/actions/workflows/deploy.yml/runs?per_page=100" --jq '"total \(.total_count)", (.workflow_runs[] | "run \(.id) \(.status)")') ||
+       { echo "Deploy run query failed: stop and follow If you stop" >&2; exit 1; }
+     total='' listed=0 unfinished=0 bad=0 seen=' '
+     while read -r kind first second rest; do
+       case "$kind" in
+         total)
+           case "$first" in ''|*[!0-9]*) bad=1 ;; esac
+           [ -z "$rest$second" ] && { [ -z "$total" ] || [ "$total" = "$first" ]; } || bad=1
+           total=$first ;;
+         run)
+           case "$first" in ''|*[!0-9]*) bad=1 ;; esac
+           case "$seen" in *" $first "*) bad=1 ;; esac
+           seen="$seen$first "
+           [ -n "$second" ] && [ -z "$rest" ] || bad=1
+           listed=$((listed + 1))
+           if [ "$second" != completed ]; then
+             unfinished=$((unfinished + 1))
+             echo "Deploy run $first is $second" >&2
+           fi ;;
+         *) bad=1 ;;
        esac
-     done
+     done <<< "$listing"
+     if [ "$bad" -ne 0 ] || [ -z "$total" ] || [ "$listed" -eq 0 ] || [ "$listed" -ne "$total" ]; then
+       echo "Deploy run query gave no complete listing: stop and follow If you stop" >&2; exit 1
+     fi
+     if [ "$unfinished" -ne 0 ]; then
+       echo "$unfinished Deploy run(s) not completed: wait until they finish, then run this block again" >&2; exit 1
+     fi
      echo "no unfinished Deploy run"
    )
    ```
 
    Go on only when it prints `no unfinished Deploy run` and exits 0. A run that waits for an
    approval or a concurrency slot (`waiting`, `requested`, `pending`) does not finish by itself:
-   find its id with
-   `gh run list --workflow Deploy --all --status <status> --json databaseId,createdAt` and cancel it
-   with `gh run cancel <run id>`, then run the block again. `action_required` is a run conclusion,
-   not a status: such a run has already completed and runs nothing unless someone re-runs it, so it
-   only blocks this check. Find its id the same way and delete it with `gh run delete <run id>`;
-   if it must be kept, write down why it cannot deploy during the restore, and go on only when the
-   block's only failure is the `action_required` line and its count equals the runs you explained.
+   cancel it with `gh run cancel <run id>`, with the id the block printed, then run the block again.
+   A run whose conclusion is `action_required` has the status `completed`, so it passes.
+   The proof assumes the workflow was disabled first: the listing shows only that no run was
+   unfinished when it was taken, and only the disable keeps a new run from starting after it.
+   Whether a run of a disabled workflow can still be re-run (`gh run rerun` or Re-run in the web
+   UI) is not verified from GitHub's docs, so re-run no Deploy run during the restore, and the block
+   is run again after the dump and before the bring-back rather than trusted once.
 2. Stop the worker, keeping its machine. Record the id of its one machine (the setup runs exactly
    one) from `fly machine list --app ticketarena-worker --json`, then
    `fly machine stop <machine id> --app ticketarena-worker`, and check that
@@ -452,9 +485,17 @@ reaches only deployments made after the change, so the web app is deployed again
    still holds it: find it before going on, with
    `SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`.
    If any of these checks cannot be shown, do not take the dump: stop here and follow **If you
-   stop** below. When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it
+   stop** below. Write down the **old cluster's record** when you take the dump, from the
+   connection `pg_dump` uses: the host of the URL you give `pg_dump` and what
+   `SELECT current_database();` returns on that same URL, run right before `pg_dump`. Check that the
+   recorded host is the endpoint host of the production project, as the Neon console shows it (not
+   verified); on any difference, stop. **If you stop** checks the URLs it gives back against this
+   record. When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it
    does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid
-   and repeat step 4 before taking a new one.
+   and repeat step 4 before taking a new one. Then run the deploy-freeze block of step 1 again: it
+   must print `no unfinished Deploy run`. If it does not, a Deploy run may have migrated the old
+   cluster during the dump: treat the dump as invalid, find how the run started, and take a new
+   dump only once the block passes again.
 
 **Bring them back**, once the restore's runbooks and their checks have passed. Each URL goes back
 through a secret update, and each update must succeed before its own restart, web deploy or
@@ -492,6 +533,19 @@ URL. When unsure whether a `fly secrets deploy` of step 1 has run with the new c
 either cluster, so a failure there prints only `fix and re-run this step`: in this section that means
 on the new database, with the new cluster's URL; from **If you stop**, with the old cluster's URL.
 
+Each block below also reads the target record, which you set at its top as `RECORD_HOST` and
+`RECORD_DB`, as you set `PAST_NO_RETURN`: a placeholder left in or an empty value stops it before it
+reads the URL. After `read -rs` the block takes the URL's host and database with shell builtins, so
+the URL reaches no argv and is never printed, compares them with the record, and on any difference
+prints which one differs and stops before any secret update. The host is what follows `scheme://`
+and any userinfo up to the last `@`, up to the port or the path; the database is the path up to `?`.
+Toward the new cluster the record is the target record written down when the dump was loaded; from
+**If you stop**, the old cluster's record.
+
+Before the first run of step 1, run the deploy-freeze block of step 1 of "Take the apps off" once
+more: go on only when it prints `no unfinished Deploy run`. Otherwise stop before any app is given a
+URL, and do what the block printed.
+
 1. The worker, on the machine recorded in step 2: stage the new cluster's direct URL, apply it,
    then start the machine. Each run of the block below gives the worker its own `application_name`,
    so the check after the start can tell the worker's sessions from any other: pick
@@ -502,21 +556,31 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
    worker's `pg` driver sends the URL's `application_name` to Postgres as the session's own
    (`packages/db/src/logical-restore-runbook.test.ts` shows it through the worker's own client on a
    local Postgres). The operator's own sessions, for this count and for the session query after
-   the start, must not carry the run's name: open them with a URL without it, such as your usual
-   password-free URL ([Passing the database password to psql](#passing-the-database-password-to-psql)),
-   which psql labels `psql`. First, on the first run only, on the database the worker is given, as
-   the operator, close your other sessions of the worker's role and check that this returns 0:
+   the start, run on the **check URL**, built from the target record written down when the
+   dump was loaded ([database docs](../database/index.md#identity-schema), step 2 of the logical
+   restore), never from the URL the worker is given:
+   `postgresql://<role>@<recorded host>/<recorded database>?sslmode=require`, password-free, with
+   the password in `PGPASSWORD` ([Passing the database password to psql](#passing-the-database-password-to-psql)).
+   It carries no `application_name`, so psql labels its sessions `psql`, never the run's name.
+   First, on the first run only, on the check URL, as the operator, close your other sessions of
+   the worker's role and check that this returns 0:
 
    ```sql
    SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND pid <> pg_backend_pid();
    ```
 
-   Then, with `<no, yes or back>` replaced as above:
+   The block compares the host and the database (the path after the host) of the URL you type with
+   the target record and stops before any secret update on any difference: a worker URL that
+   authenticates on the wrong database would otherwise pass every check below that it alone
+   defines. Then, with `<no, yes or back>` replaced as above and `<recorded host>` and
+   `<recorded database>` with the record:
 
    ```bash
    (
      set -o pipefail
      PAST_NO_RETURN='<no, yes or back>'
+     RECORD_HOST='<recorded host>'
+     RECORD_DB='<recorded database>'
      case "$PAST_NO_RETURN" in
        no) on_update_failure='stop and follow If you stop'
          on_failure='fix and re-run this step on the new database' ;;
@@ -526,7 +590,27 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
          on_failure="$on_update_failure" ;;
        *) echo "PAST_NO_RETURN is neither no, yes nor back: stop" >&2; exit 1 ;;
      esac
+     for recorded in "$RECORD_HOST" "$RECORD_DB"; do
+       case "$recorded" in
+         ''|*'<'*|*'>'*) echo "RECORD_HOST or RECORD_DB is empty or a placeholder: stop" >&2; exit 1 ;;
+       esac
+     done
      read -rs WORKER_URL && [ -n "$WORKER_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
+     rest=${WORKER_URL#*://}
+     rest=${rest##*@}
+     rest=${rest%%\?*}
+     host=${rest%%/*}
+     host=${host%%:*}
+     db=''
+     case "$rest" in */*) db=${rest#*/} ;; esac
+     if [ "$host" != "$RECORD_HOST" ]; then
+       unset WORKER_URL
+       echo "the URL's host is not RECORD_HOST: stop, nothing was changed" >&2; exit 1
+     fi
+     if [ "$db" != "$RECORD_DB" ]; then
+       unset WORKER_URL
+       echo "the URL's database is not RECORD_DB: stop, nothing was changed" >&2; exit 1
+     fi
      printf 'DATABASE_URL=%s\n' "$WORKER_URL" | fly secrets import --stage --app ticketarena-worker
      rc=$?
      unset WORKER_URL
@@ -569,11 +653,12 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
      result of the worker's own query of the outbox tables. `/health` is private, so read it on the
      machine (not verified):
      `fly ssh console --app ticketarena-worker --command "node -e \"fetch('http://127.0.0.1:8080/health').then((r) => r.text()).then(console.log)\""`;
-   - on the database the worker was given, as the operator, with `<worker application_name>` the
-     name of this run, this query returns at least one row:
+   - on the check URL, as the operator, with `<worker application_name>` the name of this run and
+     `<recorded database>` the database name of the target record, this query returns at least one
+     row:
 
      ```sql
-     SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND application_name = '<worker application_name>' AND pid <> pg_backend_pid();
+     SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND current_database() = '<recorded database>' AND application_name = '<worker application_name>' AND pid <> pg_backend_pid();
      ```
 
      Only the worker's URL carries this run's name, and its URL is the direct one, so each of its
@@ -582,20 +667,50 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
      another name or none, and a worker connected to another database does not show here, so a row
      is the worker this run started, on this database. This holds on a re-run too,
      and whether or not the count before the start was 0. No row means the check fails, even when
-     the log and `/health` checks pass.
+     the log and `/health` checks pass. The query also returns no row when the check URL reaches
+     another database than the recorded one, even one where the worker's session carries this
+     run's name: `current_database()` must equal the recorded name, which comes from the
+     connection that loaded the dump, not from the worker's URL. The host is checked by building the check URL from the
+     record and by the block's own comparison of the worker's URL with it; `inet_server_addr()` is not
+     compared: behind Neon's proxy it is expected to return the compute's internal address, which
+     the record does not hold (not verified).
 
    If any of these fails, the worker does not reach the database: stop it again
    (`fly machine stop <machine id> --app ticketarena-worker`), do not bring back the web app, find
    why, fix it on the new cluster (for a wrong URL, run the block again with the right one, a new
    `application_name` and `PAST_NO_RETURN='yes'`) and start the worker again. This is past the
    point of no return: do not go back to the old cluster.
-2. The web app, from the same worktree:
+2. The web app, from the same worktree, with the record set in the block as in step 1. The block
+   accepts as `WEB_URL`'s host the recorded host or its `-pooler` form, `<first label>-pooler.<rest>`.
 
    ```bash
    (
      set -o pipefail
+     RECORD_HOST='<recorded host>'
+     RECORD_DB='<recorded database>'
+     for recorded in "$RECORD_HOST" "$RECORD_DB"; do
+       case "$recorded" in
+         ''|*'<'*|*'>'*) echo "RECORD_HOST or RECORD_DB is empty or a placeholder: stop" >&2; exit 1 ;;
+       esac
+     done
      cd ../ticketarena-production-web || exit 1
      read -rs WEB_URL && [ -n "$WEB_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
+     rest=${WEB_URL#*://}
+     rest=${rest##*@}
+     rest=${rest%%\?*}
+     host=${rest%%/*}
+     host=${host%%:*}
+     db=''
+     case "$rest" in */*) db=${rest#*/} ;; esac
+     pooler_host="${RECORD_HOST%%.*}-pooler.${RECORD_HOST#*.}"
+     if [ "$host" != "$RECORD_HOST" ] && [ "$host" != "$pooler_host" ]; then
+       unset WEB_URL
+       echo "the URL's host is neither RECORD_HOST nor its -pooler form: stop, nothing was changed" >&2; exit 1
+     fi
+     if [ "$db" != "$RECORD_DB" ]; then
+       unset WEB_URL
+       echo "the URL's database is not RECORD_DB: stop, nothing was changed" >&2; exit 1
+     fi
      printf '%s' "$WEB_URL" | vercel env add DATABASE_URL production --force
      rc=$?
      unset WEB_URL
@@ -622,12 +737,35 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
    project's ids, as in step 3, and `vercel project ls` lists that project; once a `vercel pull` has
    run there, `../ticketarena-production-web/.vercel/project.json` should name the same `projectId`
    (not verified on a real project). Check that signing in works again.
-3. Deploys, with the new direct URL:
+3. Deploys, with the new direct URL, and the record set in the block as in step 1: its host and
+   its database must be the recorded ones.
 
    ```bash
    (
      set -o pipefail
+     RECORD_HOST='<recorded host>'
+     RECORD_DB='<recorded database>'
+     for recorded in "$RECORD_HOST" "$RECORD_DB"; do
+       case "$recorded" in
+         ''|*'<'*|*'>'*) echo "RECORD_HOST or RECORD_DB is empty or a placeholder: stop" >&2; exit 1 ;;
+       esac
+     done
      read -rs DEPLOY_URL && [ -n "$DEPLOY_URL" ] || { echo "no URL read: stop" >&2; exit 1; }
+     rest=${DEPLOY_URL#*://}
+     rest=${rest##*@}
+     rest=${rest%%\?*}
+     host=${rest%%/*}
+     host=${host%%:*}
+     db=''
+     case "$rest" in */*) db=${rest#*/} ;; esac
+     if [ "$host" != "$RECORD_HOST" ]; then
+       unset DEPLOY_URL
+       echo "the URL's host is not RECORD_HOST: stop, nothing was changed" >&2; exit 1
+     fi
+     if [ "$db" != "$RECORD_DB" ]; then
+       unset DEPLOY_URL
+       echo "the URL's database is not RECORD_DB: stop, nothing was changed" >&2; exit 1
+     fi
      printf '%s' "$DEPLOY_URL" | gh secret set DATABASE_URL_UNPOOLED
      rc=$?
      unset DEPLOY_URL
@@ -664,14 +802,20 @@ the old cluster") is about the new cluster and does not apply when step 1 is run
 `fix and re-run this block with the old cluster's URL`. Steps 2 and 3 print only
 `fix and re-run this step`: here that means with the old cluster's URL; none of them sends you to
 the new cluster.
+On this path the target record is the **old cluster's record**, written down at the dump in step 4
+of "Take the apps off" from the connection `pg_dump` used and checked against the production
+project's endpoint host in the Neon console, never one built from a URL you type here. If you stop
+before the dump was taken, write it down the same way now, on the URL you would have given
+`pg_dump`, before running any block. Each block below takes it as `RECORD_HOST` and `RECORD_DB`,
+and the check URL of step 1 is built from it.
 
 - the worker, if it was stopped: as in step 1 of "Bring them back" (the same `read -rs WORKER_URL`
   and `printf` form), on the machine recorded in step 2, with the old cluster's direct URL with the
   password step 4 set. If step 4 reset no password, its `DATABASE_URL` still authenticates: do not
   run that block, run only `fly machine start <machine id> --app ticketarena-worker`. Wait for the
   same healthy start and the same log, `/health` and session checks; when the block runs, it gives
-  the worker a new `application_name` as in step 1, and the session query looks for that name. If
-  the worker's `DATABASE_URL` is left as it was (only `fly machine start`), it carries no name of
+  the worker a new `application_name` as in step 1, and the session query looks for that name.
+  If the worker's `DATABASE_URL` is left as it was (only `fly machine start`), it carries no name of
   this run: rely on the log and `/health` checks there. The session count before the start applies
   only when the web app is really off: if you stopped at step 2, or at step 3 before its deploy
   finished (because `vercel env rm`, `vercel build` or the deploy failed), the current production
@@ -722,6 +866,10 @@ on `--force`.
   Postgres is not verified (the worker's client sends it, as shown on a local Postgres); if it does
   not, the query finds no row and the check fails, so it can stop a restore but not pass a wrong one.
   The name stays in the worker's `DATABASE_URL` secret after the restore; it is only a label.
+- The target record is only as good as the URL the restore step loaded the dump through: every
+  later comparison is made against it, and it is itself checked only against the endpoint host the
+  Neon console shows for the project or branch created for this restore (not verified), which
+  covers the host, not the database name.
 - Past the point of no return there is no way back to the old cluster: a step that cannot be fixed
   leaves the apps it has not brought back off, on the new cluster, until it is. Its results are
   kept, not undone.

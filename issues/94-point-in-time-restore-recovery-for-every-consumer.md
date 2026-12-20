@@ -142,7 +142,8 @@ so no secret went on a command line.
 
 - `gh workflow disable Deploy`, then prove that no Deploy run is unfinished with the deploy-freeze
   block of step 1 in `docs/operations/deployment.md` ("Taking the apps off the database for a
-  logical restore"), which queries each unfinished status of the disabled workflow on its own.
+  logical restore"), which lists every run of the disabled workflow in one paginated listing with
+  no status filter and passes only when every run has completed.
 - Worker: `fly scale count 0 --app ticketarena-worker`.
 - Web app (no maintenance mode, no scale-to-zero): from the commit of the current production
   deployment, checked out in a separate worktree (`git worktree add ../ticketarena-production-web

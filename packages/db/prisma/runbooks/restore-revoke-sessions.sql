@@ -1,4 +1,4 @@
--- Run once after a logical restore, as its step 3 with restore-invalidate-reset-tokens.sql, with
+-- Run once after a logical restore, as its step 4 with restore-invalidate-reset-tokens.sql, with
 -- the web app and the worker both stopped, before either starts again (ADR 0033,
 -- docs/database/index.md). Safe to run again: a second run changes nothing.
 -- Point-in-time restore of the identity database is not supported until ticket 94 is closed; do not

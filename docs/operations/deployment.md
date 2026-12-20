@@ -317,8 +317,36 @@ reaches only deployments made after the change, so the web app is deployed again
 **Take the apps off, before the dump:**
 
 1. Freeze deploys: `gh workflow disable Deploy` (the `name:` of `.github/workflows/deploy.yml`),
-   then wait until no Deploy run is in progress (`gh run list --workflow Deploy --limit 5`).
-   Otherwise a push to `main` would migrate and deploy in the middle of the restore.
+   then prove that no Deploy run is unfinished. Otherwise a push to `main`, or a run started before
+   the freeze, would migrate and deploy in the middle of the restore. `gh run list` leaves a
+   disabled workflow's runs out unless given `--all`, and a list without a status filter shows only
+   the newest runs. Here each unfinished status is queried on its own, so no run is missed however
+   old it is:
+
+   ```bash
+   (
+     for status in queued in_progress waiting requested pending action_required; do
+       unfinished=$(gh run list --workflow Deploy --all --status "$status" --limit 100 --json databaseId --jq length) ||
+         { echo "Deploy run query failed: stop and follow If you stop" >&2; exit 1; }
+       case "$unfinished" in
+         0) ;;
+         [1-9]*) echo "$unfinished Deploy run(s) $status: wait until they finish, then run this block again" >&2; exit 1 ;;
+         *) echo "Deploy run query gave no count: stop and follow If you stop" >&2; exit 1 ;;
+       esac
+     done
+     echo "no unfinished Deploy run"
+   )
+   ```
+
+   Go on only when it prints `no unfinished Deploy run` and exits 0. A run that waits for an
+   approval or a concurrency slot (`waiting`, `requested`, `pending`) does not finish by itself:
+   find its id with
+   `gh run list --workflow Deploy --all --status <status> --json databaseId,createdAt` and cancel it
+   with `gh run cancel <run id>`, then run the block again. `action_required` is a run conclusion,
+   not a status: such a run has already completed and runs nothing unless someone re-runs it, so it
+   only blocks this check. Find its id the same way and delete it with `gh run delete <run id>`;
+   if it must be kept, write down why it cannot deploy during the restore, and go on only when the
+   block's only failure is the `action_required` line and its count equals the runs you explained.
 2. Stop the worker, keeping its machine. Record the id of its one machine (the setup runs exactly
    one) from `fly machine list --app ticketarena-worker --json`, then
    `fly machine stop <machine id> --app ticketarena-worker`, and check that
@@ -465,7 +493,18 @@ either cluster, so a failure there prints only `fix and re-run this step`: in th
 on the new database, with the new cluster's URL; from **If you stop**, with the old cluster's URL.
 
 1. The worker, on the machine recorded in step 2: stage the new cluster's direct URL, apply it,
-   then start the machine. First, on the first run only, on the database the worker is given, as
+   then start the machine. Each run of the block below gives the worker its own `application_name`,
+   so the check after the start can tell the worker's sessions from any other: pick
+   `ticketarena-worker-<UTC timestamp>` (the timestamp from `date -u +%Y%m%dT%H%M%SZ`), write it
+   down, and append it to the URL you type as `application_name=ticketarena-worker-<UTC timestamp>`
+   (after `&`, or after `?` when the URL has no query yet). A new name on every run of the block,
+   re-runs included: a session carrying an earlier run's name says nothing about this start. The
+   worker's `pg` driver sends the URL's `application_name` to Postgres as the session's own
+   (`packages/db/src/logical-restore-runbook.test.ts` shows it through the worker's own client on a
+   local Postgres). The operator's own sessions, for this count and for the session query after
+   the start, must not carry the run's name: open them with a URL without it, such as your usual
+   password-free URL ([Passing the database password to psql](#passing-the-database-password-to-psql)),
+   which psql labels `psql`. First, on the first run only, on the database the worker is given, as
    the operator, close your other sessions of the worker's role and check that this returns 0:
 
    ```sql
@@ -509,9 +548,12 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
    same way.
    If `fly secrets deploy` or `fly machine start` failed, you are past the point of no return:
    check `fly machine status <machine id> --app ticketarena-worker`; if it shows `started`, go on to
-   the checks below, otherwise fix the cause and run the block again with the same URL and
-   `PAST_NO_RETURN='yes'` (skip the session count before the start on that re-run: the worker may
-   have connected already; the count after the start then needs the session query below). Wait for a healthy start:
+   the checks below, otherwise fix the cause and run the block again with the same cluster URL, a
+   new `application_name` and `PAST_NO_RETURN='yes'` (skip the session count before the start on
+   that re-run: the worker may have connected already). On a re-run whose `fly secrets deploy`
+   failed while the machine shows `started`, the worker carries the name of the last run whose
+   `fly secrets deploy` succeeded, not this run's: run the session query below with that name, or
+   run the block again with a new name and `PAST_NO_RETURN='yes'`. Wait for a healthy start:
    `fly machine status <machine id> --app ticketarena-worker` shows it `started` and
    `fly checks list --app ticketarena-worker` shows `health` passing. That check only shows that
    the process serves `/health`, whose `status` is always `ok`. The worker's start does not wait
@@ -527,23 +569,26 @@ on the new database, with the new cluster's URL; from **If you stop**, with the 
      result of the worker's own query of the outbox tables. `/health` is private, so read it on the
      machine (not verified):
      `fly ssh console --app ticketarena-worker --command "node -e \"fetch('http://127.0.0.1:8080/health').then((r) => r.text()).then(console.log)\""`;
-   - the count above, run again, returns at least 1. The worker sets no `application_name`, so the
-     role and the database are the filter; here the web app and deploys are still off, so the
-     session is the worker's, on this database. Its URL is the direct one, so each of its
-     connections is a backend here. On a re-run, where the count before the start was skipped, or
-     if that count was not 0, a count of at least 1 proves only that some session of the role is
-     on this database, not that it is the worker's: it may be a leftover, such as your own psql or
-     a session of an earlier run. Then run the `pid, application_name, client_addr` query of step 4
-     and tell them apart: a session with an empty `application_name` (the worker sets none; psql
-     sets `psql`) from the worker machine's address is the worker's. Neon may show its proxy's
-     address as `client_addr` instead (not verified); then only the empty `application_name`
-     tells, and any session you cannot place is a leftover to explain. The check passes only when
-     at least one session is the worker's.
+   - on the database the worker was given, as the operator, with `<worker application_name>` the
+     name of this run, this query returns at least one row:
+
+     ```sql
+     SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND application_name = '<worker application_name>' AND pid <> pg_backend_pid();
+     ```
+
+     Only the worker's URL carries this run's name, and its URL is the direct one, so each of its
+     connections is a backend here. As long as your own sessions are opened with a URL without the
+     name (as above), a leftover session (your own psql, a session of an earlier run) carries
+     another name or none, and a worker connected to another database does not show here, so a row
+     is the worker this run started, on this database. This holds on a re-run too,
+     and whether or not the count before the start was 0. No row means the check fails, even when
+     the log and `/health` checks pass.
 
    If any of these fails, the worker does not reach the database: stop it again
    (`fly machine stop <machine id> --app ticketarena-worker`), do not bring back the web app, find
-   why, fix it on the new cluster (for a wrong URL, run the block again with the right one and
-   `PAST_NO_RETURN='yes'`) and start the worker again. This is past the point of no return: do not go back to the old cluster.
+   why, fix it on the new cluster (for a wrong URL, run the block again with the right one, a new
+   `application_name` and `PAST_NO_RETURN='yes'`) and start the worker again. This is past the
+   point of no return: do not go back to the old cluster.
 2. The web app, from the same worktree:
 
    ```bash
@@ -624,12 +669,15 @@ the new cluster.
   and `printf` form), on the machine recorded in step 2, with the old cluster's direct URL with the
   password step 4 set. If step 4 reset no password, its `DATABASE_URL` still authenticates: do not
   run that block, run only `fly machine start <machine id> --app ticketarena-worker`. Wait for the
-  same healthy start and the same log and `/health` checks. The session count applies only when the
-  web app is really off: if you stopped at step 2, or at step 3 before its deploy finished (because
-  `vercel env rm`, `vercel build` or the deploy failed), the current production deployment still
-  has its `DATABASE_URL`, its sessions of the same role are expected and the count
-  proves nothing, so rely on the log and `/health` checks there. Otherwise bring the worker back
-  before the web app, so the session count sees only the worker;
+  same healthy start and the same log, `/health` and session checks; when the block runs, it gives
+  the worker a new `application_name` as in step 1, and the session query looks for that name. If
+  the worker's `DATABASE_URL` is left as it was (only `fly machine start`), it carries no name of
+  this run: rely on the log and `/health` checks there. The session count before the start applies
+  only when the web app is really off: if you stopped at step 2, or at step 3 before its deploy
+  finished (because `vercel env rm`, `vercel build` or the deploy failed), the current production
+  deployment still has its `DATABASE_URL`, its sessions of the same role are expected and that
+  count proves nothing, so skip it there. Otherwise bring the worker back before the web app, so
+  that the web app's sessions of the same role cannot spoil the session count before the start;
 - the web app: if `DATABASE_URL` was removed, add it again with the old cluster's pooled URL and
   deploy, as in step 2 of "Bring them back" (if the worktree was never created, create it as in
   step 3 above first). If removing it failed, you stopped at step 3, before step 4 could reset a
@@ -665,9 +713,15 @@ on `--force`.
 - On Neon's transaction-mode pooler an idle client holds no backend, so a count of 0 says nothing
   about pooled clients without the compute restart. The restart also drops every other connection
   to that compute, the operator's included. Its console labels and API call are not verified.
-- The worker's database check rests on its outbox relays' log, its `/health` `outbox` field and a
-  session of its role; it proves a connection and a working query, not that every consumer is
-  healthy.
+- The worker's database check rests on its outbox relays' log, its `/health` `outbox` field and
+  a session with this run's `application_name` on the database it was given; it proves a
+  connection and a working query, not that every consumer is healthy. Any process given the
+  worker's `DATABASE_URL` carries the same name, a recovery command run on the worker's machine
+  included, so run none before the check; a second terminal the operator opens with the worker's
+  named URL would match the query too. That Neon's endpoint passes `application_name` on to
+  Postgres is not verified (the worker's client sends it, as shown on a local Postgres); if it does
+  not, the query finds no row and the check fails, so it can stop a restore but not pass a wrong one.
+  The name stays in the worker's `DATABASE_URL` secret after the restore; it is only a label.
 - Past the point of no return there is no way back to the old cluster: a step that cannot be fixed
   leaves the apps it has not brought back off, on the new cluster, until it is. Its results are
   kept, not undone.

@@ -19,6 +19,7 @@ import { setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { parse } from "pg-connection-string";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createPrismaClient } from "./index";
 
 // The logical-restore runbook of ADR 0033, run exactly as the docs link it, on a migrated database
 // holding one request of each kind the runbook must tell apart.
@@ -1102,6 +1103,203 @@ const OLD_CLUSTER = "fix and re-run this block with the old cluster's URL";
 /** Printed by steps 2 and 3, which run toward either cluster; the prose names the target. */
 const NEUTRAL = "fix and re-run this step";
 
+/** Step 1's positive check: a session of the worker's role carrying this run's name, on this database. */
+const WORKER_SESSION_QUERY =
+  "SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND application_name = '<worker application_name>' AND pid <> pg_backend_pid();";
+
+describe("the worker's session check after its start", () => {
+  const RUN_NAME = "ticketarena-worker-20270106T101500Z";
+  /** A second database the fixture owns, standing for a database the worker was not given. */
+  const other = setupTestDatabase();
+
+  /**
+   * The worker's URL as step 1 has the operator type it: the name appended to the URL as typed,
+   * after `&` when it already has a query, after `?` otherwise.
+   */
+  function workerUrl(base: string, name: string): string {
+    return `${base}${base.includes("?") ? "&" : "?"}application_name=${name}`;
+  }
+
+  /** Step 1's documented query, or the same without its database filter, run as the operator. */
+  async function workerSessions(name: string, query: string = WORKER_SESSION_QUERY) {
+    const { rows } = await client.query<{ current_user: string }>("SELECT current_user");
+    const role = rows[0]?.current_user ?? "";
+    const sql = query.replace("'<role>'", "$1").replace("'<worker application_name>'", "$2");
+    return (await client.query<{ application_name: string }>(sql, [role, name])).rows;
+  }
+
+  async function ownName(url: string): Promise<string[]> {
+    // Built exactly as apps/worker/src/main.ts builds it: the pg driver, the URL as given.
+    const worker = createPrismaClient({ connectionString: url, driver: "pg" });
+    try {
+      const own = await worker.$queryRaw<{ application_name: string }[]>`
+        SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
+      return own.map((row) => row.application_name);
+    } finally {
+      await worker.$disconnect();
+    }
+  }
+
+  it("finds the worker by the application_name on its URL, which reaches Postgres through the worker's own client", async () => {
+    const worker = createPrismaClient({
+      connectionString: workerUrl(database.url, RUN_NAME),
+      driver: "pg",
+    });
+    try {
+      const own = await worker.$queryRaw<{ application_name: string }[]>`
+        SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
+      expect(own.map((row) => row.application_name)).toEqual([RUN_NAME]);
+
+      expect((await workerSessions(RUN_NAME)).length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await worker.$disconnect();
+    }
+  });
+
+  it("appends the name after & when the URL already has a query, and it still reaches Postgres", async () => {
+    const base = `${database.url}?sslmode=disable`;
+    const url = workerUrl(base, RUN_NAME);
+    expect(url).toBe(`${database.url}?sslmode=disable&application_name=${RUN_NAME}`);
+
+    expect(await ownName(url)).toEqual([RUN_NAME]);
+  });
+
+  it("finds no row for a leftover with an earlier run's name or none, nor for the named worker on another database", async () => {
+    // This run's name; the leftover carries the earlier run's, as the doc warns.
+    const name = "ticketarena-worker-20270106T101600Z";
+    const leftover = new pg.Client({ connectionString: workerUrl(database.url, RUN_NAME) });
+    const unnamed = new pg.Client({ connectionString: database.url, application_name: "" });
+    const elsewhere = createPrismaClient({
+      connectionString: workerUrl(other.url, name),
+      driver: "pg",
+    });
+    await leftover.connect();
+    await unnamed.connect();
+    try {
+      await elsewhere.$queryRaw`SELECT 1`;
+      const unnamedOwn = await unnamed.query<{ application_name: string }>(
+        "SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+      );
+      expect(unnamedOwn.rows).toEqual([{ application_name: "" }]);
+
+      const databaseFilter = " AND datname = current_database()";
+      expect(WORKER_SESSION_QUERY).toContain(databaseFilter);
+      const anyDatabase = WORKER_SESSION_QUERY.replace(databaseFilter, "");
+      // The positive control: the named session elsewhere is live, so only the filter hides it.
+      expect((await workerSessions(name, anyDatabase)).length).toBeGreaterThanOrEqual(1);
+
+      expect(await workerSessions(name)).toEqual([]);
+    } finally {
+      await leftover.end();
+      await unnamed.end();
+      await elsewhere.$disconnect();
+    }
+  });
+});
+
+/** The unfinished statuses the deploy-freeze check queries one by one. */
+const UNFINISHED_STATUSES = [
+  "queued",
+  "in_progress",
+  "waiting",
+  "requested",
+  "pending",
+  "action_required",
+] as const;
+const DEPLOY_RUN_QUERY = "gh run list --workflow Deploy --all";
+
+/**
+ * Runs the deploy-freeze check as documented, with `gh` stubbed: each call goes to stderr as
+ * `CALL gh <args>`, and the stub answers the count `answers` gives for the call's `--status`
+ * (default `0`), or fails with exit 7 for `fail`.
+ */
+function runDeployRunCheck(answers: Partial<Record<string, string>> = {}) {
+  const cases = Object.entries(answers)
+    .map(([status, answer]) =>
+      answer === "fail"
+        ? `*"--status ${status} "*) return 7 ;;`
+        : `*"--status ${status} "*) echo '${answer ?? ""}' ;;`,
+    )
+    .join(" ");
+  const stub = `gh() { echo "CALL gh $*" >&2; case "$*" in ${cases} *) echo 0 ;; esac; }`;
+  const script = `${stub}\n${bashBlockWith(DEPLOY_RUN_QUERY)}\necho "AFTER rc=$?"\n`;
+  const run = runGuardedBash(script, "");
+  expect(run.marker, "the check reached a real CLI past its stub").toBe("");
+  return { ...run, calls: run.stderr.split("\n").filter((line) => line.startsWith("CALL ")) };
+}
+
+describe("the logical restore's deploy freeze", () => {
+  const callFor = (status: string) =>
+    `CALL ${DEPLOY_RUN_QUERY} --status ${status} --limit 100 --json databaseId --jq length`;
+
+  it("queries every unfinished status, disabled workflow included, and exits 0 when none has a run", () => {
+    const run = runDeployRunCheck();
+
+    expect(run.error).toBeUndefined();
+    expect(run.calls).toEqual(UNFINISHED_STATUSES.map(callFor));
+    expect(run.stdout).toContain("no unfinished Deploy run");
+    expect(run.stdout).toContain("AFTER rc=0");
+  });
+
+  for (const status of UNFINISHED_STATUSES) {
+    it(`exits non-zero and says to wait when a run is ${status}`, () => {
+      const run = runDeployRunCheck({ [status]: "1" });
+
+      expect(run.error).toBeUndefined();
+      expect(run.stdout).not.toContain("no unfinished Deploy run");
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(`1 Deploy run(s) ${status}: wait`);
+      expect(run.calls.at(-1)).toBe(callFor(status));
+    });
+  }
+
+  it("stops the restore when the query fails", () => {
+    const run = runDeployRunCheck({ in_progress: "fail" });
+
+    expect(run.error).toBeUndefined();
+    expect(run.stdout).not.toContain("no unfinished Deploy run");
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain("Deploy run query failed: stop and follow If you stop");
+    expect(run.calls).toEqual([callFor("queued"), callFor("in_progress")]);
+  });
+
+  for (const answer of ["", "null", "[]"]) {
+    it(`stops the restore when the query answers no count (${JSON.stringify(answer)})`, () => {
+      const run = runDeployRunCheck({ waiting: answer });
+
+      expect(run.error).toBeUndefined();
+      expect(run.stdout).not.toContain("no unfinished Deploy run");
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain("Deploy run query gave no count: stop and follow If you stop");
+    });
+  }
+
+  it("states why the check lists disabled workflows and queries each status, and what a waiting run needs", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    for (const step of [
+      "1. Freeze deploys: `gh workflow disable Deploy`",
+      "`gh run list` leaves a disabled workflow's runs out unless given `--all`",
+      "each unfinished status is queried on its own, so no run is missed however old it is",
+      "Go on only when it prints `no unfinished Deploy run` and exits 0.",
+      "gh run cancel <run id>",
+      "`action_required` is a run conclusion, not a status: such a run has already completed and runs nothing unless someone re-runs it, so it only blocks this check.",
+      "delete it with `gh run delete <run id>`",
+      "if it must be kept, write down why it cannot deploy during the restore",
+    ]) {
+      expect(section, step).toContain(step);
+    }
+    expect(section).not.toContain("gh run list --workflow Deploy --limit 5");
+    expect(section).not.toContain(
+      "A run that waits for an approval or a concurrency slot does not finish by itself",
+    );
+    const ticket94 = docText(`issues/${TICKET_94.replace("../../issues/", "")}`);
+    expect(ticket94).not.toContain("gh run list --workflow Deploy --limit 5");
+    expect(ticket94).toContain(
+      "with the deploy-freeze block of step 1 in `docs/operations/deployment.md`",
+    );
+  });
+});
+
 const SECRET_UPDATES = [
   {
     name: "the worker's Fly secret",
@@ -1363,7 +1561,7 @@ describe("the logical restore's secret updates", () => {
       "if the secret update before it fails on the first run of step 1, stop: do not start the worker, deploy the web app or re-enable Deploy, and follow **If you stop** below.",
       "`no` only on its first run, while no `fly secrets deploy` of step 1 has run with the new cluster's URL, `yes` on every run after that, and `back` only when **If you stop** runs it with the old cluster's URL.",
       "If `fly secrets deploy` or `fly machine start` failed, you are past the point of no return",
-      "run the block again with the same URL and `PAST_NO_RETURN='yes'`",
+      "run the block again with the same cluster URL, a new `application_name` and `PAST_NO_RETURN='yes'`",
       "its secret update fails on the first run of step 1, before any `fly secrets deploy` in it has run with the new cluster's URL.",
       "Once a `fly secrets deploy` of step 1 has run with the new cluster's URL, even one that failed, this section no longer applies",
       "Step 1's point-of-no-return wording (its `PAST_NO_RETURN`, its database check's \"do not go back to the old cluster\") is about the new cluster and does not apply when step 1 is run from here",
@@ -1458,15 +1656,43 @@ describe("the logical restore's secret updates", () => {
     }
   });
 
-  it("says what the worker's session count proves on a re-run and how to tell its sessions from leftovers", () => {
+  it("identifies the started worker by its run's own application_name on the database it was given, on a re-run too", () => {
     const section = logicalRestoreSection().replace(/\s+/g, " ");
     for (const step of [
-      "the count after the start then needs the session query below",
-      "On a re-run, where the count before the start was skipped, or if that count was not 0, a count of at least 1 proves only that some session of the role is on this database, not that it is the worker's",
-      "Then run the `pid, application_name, client_addr` query of step 4 and tell them apart: a session with an empty `application_name` (the worker sets none; psql sets `psql`) from the worker machine's address is the worker's.",
-      "The check passes only when at least one session is the worker's.",
+      "Each run of the block below gives the worker its own `application_name`",
+      "pick `ticketarena-worker-<UTC timestamp>` (the timestamp from `date -u +%Y%m%dT%H%M%SZ`), write it down, and append it to the URL you type as `application_name=ticketarena-worker-<UTC timestamp>`",
+      "A new name on every run of the block, re-runs included",
+      WORKER_SESSION_QUERY,
+      "returns at least one row",
+      "The operator's own sessions, for this count and for the session query after the start, must not carry the run's name: open them with a URL without it, such as your usual password-free URL",
+      "which psql labels `psql`",
+      "As long as your own sessions are opened with a URL without the name (as above), a leftover session (your own psql, a session of an earlier run) carries another name or none, and a worker connected to another database does not show here, so a row is the worker this run started, on this database.",
+      "On a re-run whose `fly secrets deploy` failed while the machine shows `started`, the worker carries the name of the last run whose `fly secrets deploy` succeeded, not this run's: run the session query below with that name, or run the block again with a new name and `PAST_NO_RETURN='yes'`.",
+      "run the block again with the same cluster URL, a new `application_name` and `PAST_NO_RETURN='yes'`",
+      "If the worker's `DATABASE_URL` is left as it was (only `fly machine start`), it carries no name of this run: rely on the log and `/health` checks there.",
     ]) {
       expect(section, step).toContain(step);
+    }
+    const note = docText(LEARNING_NOTE);
+    expect(note).toContain("egyedi `application_name`");
+    expect(note).toContain("`ticketarena-worker-<UTC időbélyeg>`");
+    expect(note).not.toContain("a worker nem állít `application_name`-et");
+    for (const stale of [
+      "The worker sets no `application_name`",
+      "a session with an empty `application_name`",
+      "the count after the start then needs the session query below",
+      "run the block again with the same URL and",
+    ]) {
+      expect(section, stale).not.toContain(stale);
+    }
+    const limits = section.slice(section.indexOf("**Limits, stated plainly:**"));
+    for (const limit of [
+      "a session with this run's `application_name` on the database it was given",
+      "Any process given the worker's `DATABASE_URL` carries the same name",
+      "a second terminal the operator opens with the worker's named URL would match the query too",
+      "That Neon's endpoint passes `application_name` on to Postgres is not verified",
+    ]) {
+      expect(limits, limit).toContain(limit);
     }
   });
 
@@ -1480,11 +1706,10 @@ describe("the logical restore's secret updates", () => {
       '`/health`\'s `outbox` field is an object (`alert`, `services`), not `"unavailable"`',
       `fly ssh console --app ticketarena-worker --command "node -e \\"fetch('http://127.0.0.1:8080/health').then((r) => r.text()).then(console.log)\\""`,
       "SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND datname = current_database() AND pid <> pg_backend_pid();",
-      "The worker sets no `application_name`",
-      "bring the worker back before the web app",
+      "bring the worker back before the web app, so that the web app's sessions of the same role cannot spoil the session count before the start;",
       "run only `fly machine start <machine id> --app ticketarena-worker`",
-      "The session count applies only when the web app is really off",
-      "its sessions of the same role are expected and the count proves nothing, so rely on the log and `/health` checks there",
+      "The session count before the start applies only when the web app is really off",
+      "its sessions of the same role are expected and that count proves nothing",
     ]) {
       expect(section, step).toContain(step);
     }

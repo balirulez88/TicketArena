@@ -5,18 +5,22 @@ import {
   closeSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { setupEmptyTestDatabase, setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { parse } from "pg-connection-string";
@@ -864,9 +868,6 @@ describe("the point-in-time restore of the identity database", () => {
       "Skew Protection",
       "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
       "SELECT count(*) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();",
-      "read -rs OLD_PGPASSWORD",
-      `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free direct URL>" -X -c 'SELECT 1'`,
-      `PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free pooled URL>" -X -c 'SELECT 1'`,
       'at any step of "Take the apps off" (a failed `vercel build` or deploy included)',
       "Not verified on a real deployment",
     ]) {
@@ -881,7 +882,10 @@ describe("the point-in-time restore of the identity database", () => {
       "the web app's pooled `DATABASE_URL`, the worker's direct `DATABASE_URL` and the deploy workflow's `DATABASE_URL_UNPOOLED`",
       "If they name different roles, do 1 and 3 to 6 below for each of them, 2 once, after all the resets,",
       "Reset the role's password (Neon console → Roles → Reset password).",
-      "Each psql must fail with a password authentication error.",
+      "with the record-bound block and `STEP='old-password'`",
+      'it passes only when the old password is refused on both with the server\'s refusal for the role, `password authentication failed for user "<role>"`, in English,',
+      "Copy the old password from the apps' current `DATABASE_URL` secrets, the values the writers use (the part between `:` and `@` of the URL, percent-decoded), never type it from memory:",
+      "The check proves only that the string you type is refused, not that it is the password every writer holds.",
       "Take the dump only when, for every role, the compute has restarted after its password reset, the old password is refused on the direct and on the pooled endpoint, and the count of 6 returns 0.",
       "If any of these checks cannot be shown, do not take the dump: stop here and follow **If you stop** below.",
       "A write through such a deployment after the dump would land on the old cluster and be lost; step 4 is what proves none can happen",
@@ -903,6 +907,12 @@ describe("the point-in-time restore of the identity database", () => {
       "do 1 to 4 below for each of them",
       "If either check cannot be shown",
       "the old password is refused and this returns 0",
+      "read -rs OLD_PGPASSWORD",
+      "<password-free direct URL>",
+      "<password-free pooled URL>",
+      "Each psql must fail with a password authentication error.",
+      "a password authentication error (SQLSTATE `28P01`)",
+      "a TLS error, a missing role)",
     ]) {
       expect(deployment, stale).not.toContain(stale);
     }
@@ -1070,7 +1080,7 @@ function bashPath(path: string): string {
  * inherited (no BASH_ENV, no tokens). A block that ever bypassed the function stubs would leave
  * its call in `marker` instead of reaching a real CLI.
  */
-function runGuardedBash(script: string, input: string) {
+function runGuardedBash(script: string, input: string, cwd?: string) {
   const dir = mkdtempSync(join(tmpdir(), "runbook-bash-"));
   try {
     const marker = join(dir, "real-cli-called").replaceAll("\\", "/");
@@ -1084,6 +1094,7 @@ function runGuardedBash(script: string, input: string) {
     const run = spawnWithStdin(BASH, [scriptPath.replaceAll("\\", "/")], input, {
       encoding: "utf8",
       env: { PATH: dir },
+      ...(cwd === undefined ? {} : { cwd }),
     });
     return { ...run, marker: existsSync(marker) ? readFileSync(marker, "utf8") : "" };
   } finally {
@@ -1098,7 +1109,8 @@ function runGuardedBash(script: string, input: string) {
  * pipeline's status. `pastNoReturn` is what the operator writes over step 1's `<no or yes>`
  * placeholder (default `no`, its first run); `null` leaves the placeholder as documented.
  * `recordHost` and `recordDb` are what the operator writes over the target record's placeholders
- * (default the host and database of `SECRET_URL`); `null` leaves a placeholder. Every setting is
+ * (default the host and database of `SECRET_URL`); `null` leaves a placeholder. `xtrace` turns on
+ * `set -x` in the shell that runs the block, as an operator's shell might have it. Every setting is
  * written into the script, since no environment is passed on.
  */
 function runSecretBlock(
@@ -1110,6 +1122,7 @@ function runSecretBlock(
     pastNoReturn?: string | null;
     recordHost?: string | null;
     recordDb?: string | null;
+    xtrace?: boolean;
   } = {},
 ) {
   const fail = (options.fail ?? "").replaceAll("'", "'\\''");
@@ -1120,6 +1133,7 @@ function runSecretBlock(
     ...GUARDED_CLIS.map((cli) => `${cli}() { stub ${cli} "$@"; }`),
     'cd() { echo "CALL cd $*"; }',
     options.failPrintf === true ? "printf() { return 5; }" : "",
+    options.xtrace === true ? "set -x" : "",
   ].join("\n");
   const pastNoReturn = options.pastNoReturn === undefined ? "no" : options.pastNoReturn;
   const filled = block.replaceAll("<machine id>", "m1");
@@ -1205,20 +1219,38 @@ const NOTE_BLOCK_QUERY =
   "A blokkok az URL lekérdezésében csak az `sslmode`, `channel_binding`, `application_name` és `connect_timeout` paramétert engedik, mindegyiket egyszer";
 const NOTE_RECORD_PSQL =
   "A runbookok és az operátor ellenőrzései a feljegyzéshez kötött psql blokkban futnak";
-/** Step 4's old-password check only has to fail, so it runs on typed URLs, not the block. */
-const NOTE_OLD_PASSWORD_TYPED =
-  "Ez alól egy kivétel van: a 4. lépés 3. alpontja, a régi jelszó elutasításának ellenőrzése szándékosan beírt URL-eken fut (a direkt és a `-pooler` végponton), mert ott a psql-nek csak el kell buknia.";
+/** Step 4's old-password check runs through the block too: nothing in step 4 runs on a typed URL. */
+const NOTE_OLD_PASSWORD_BLOCK =
+  "Kivétel nincs: a 4. lépés 3. alpontja, a régi jelszó elutasításának ellenőrzése is ebben a blokkban fut (`STEP='old-password'`), a direkt és a `-pooler` végponton.";
 /** The dump runs through the record-bound block, on the old cluster's record. */
 const DUMP_TAKE =
-  "Take the dump with that block, `STEP='dump'` and `DUMP_FILE` set to a path outside the checkout: it runs `pg_dump` on the connection built from the old cluster's record, and only once `SELECT current_database()` returns the recorded database. **If you stop** checks the URLs it gives back against this record.";
+  "Take the dump with that block, `STEP='dump'` and `DUMP_DIR` set to an existing directory outside the checkout: it runs `pg_dump` on the connection built from the old cluster's record, and only once `SELECT current_database()` returns the recorded database, into a new private directory it creates under `DUMP_DIR`, and prints the dump's path, which `STEP='restore'` takes as `DUMP_FILE`. **If you stop** checks the URLs it gives back against this record.";
 const NOTE_DUMP_RESTORE =
   "A dump (`STEP='dump'`, a régi cluster feljegyzésén) és a visszatöltés (`STEP='restore'`, a célfeljegyzésen) is a feljegyzéshez kötött blokkban fut";
+/** The dump goes into a fresh private directory; its path is resolved physically, links included. */
+const NOTE_DUMP_DIR =
+  "A `dump` mód a `DUMP_DIR` alatt `mktemp -d`-vel új könyvtárat hoz létre `umask 077` mellett, abba írja az `identity.dump`-ot, és kiírja az útvonalát, amelyet a `restore` `DUMP_FILE`-ként kap; így semmit sem ír felül.";
+const NOTE_OLD_PASSWORD_CHECK =
+  'Előbb az új jelszóval kapcsolódik a feljegyzés direkt hostjára és annak `-pooler` alakjára, és mindkettőnek a feljegyzett adatbázist kell visszaadnia; csak ezután próbálja a régi jelszót, és csak akkor enged tovább, ha mindkét végpont a szerver pontos elutasításával (`password authentication failed for user "<role>"`, a blokk szerepkörével) utasítja el.';
+/** The old-password match is on the English server text, and a missing role is ruled out elsewhere. */
+const NOTE_OLD_PASSWORD_LIMITS = [
+  "A psql alapértelmezett hibaüzenete nem tartalmaz SQLSTATE-et, ezért a blokk a szerver angol üzenetére illeszt: a lokalizált szerverüzenet megállítja a blokkot, és az illesztés a Neon proxyján és poolerén nem ellenőrzött.",
+  "Jelszavas hitelesítésnél a nem létező szerepkör ugyanezt az üzenetet kapja, ezért a hiányzó szerepkört az új jelszó sikeres kapcsolódása zárja ki, nem az elutasítás.",
+  "A régi jelszót az appok jelenlegi `DATABASE_URL` titkaiból kell átmásolni (azt használják az írók), nem emlékezetből beírni; az ellenőrzés csak azt bizonyítja, hogy a beírt szöveget elutasítja a szerver.",
+] as const;
+/** The dump's own checks, its printed cleanup and the block's `set +x`, in the learning note. */
+const NOTE_DUMP_CHECKS = [
+  "A `dump` csak akkor olvassa be a jelszót, ha a `DUMP_DIR` az operátoré (`[ -O ]`), és sem a csoport, sem más nem írhatja (`find -perm`); Git Bash-en a jogosultságbitek szintetikusak, így ott ez az ellenőrzés semmit sem utasít el, csak Linuxon és macOS-en hat.",
+  "A `restore` megáll, ha a `DUMP_FILE` `/`-re végződik, szimbolikus link, vagy nem egy `ticketarena-dump.*` nevű, a `dump` által létrehozott könyvtárban van.",
+  "A dumpot és a könyvtárát a visszaállítás igazolása után a `dump` által kiírt paranccsal kell törölni (`rm -- '<dump fájl>' && rmdir -- '<könyvtára>'`, kiírt, bash számára idézett útvonalakkal), amely csak ezt a fájlt és az üres könyvtárát törli.",
+  "A blokk első parancsa `set +x`, ahogy a visszahozó blokkoké is, így egy örökölt `set -x` sem írja ki a jelszót vagy az URL-t.",
+] as const;
 const NOTE_IFS =
   "A blokk a `compgen -e` listáját soronként olvassa (`while IFS= read -r name`), a jelszót `IFS= read -rs`-sel, így sem a törlés, sem az újraellenőrzés, sem a jelszó nem függ a hívó `IFS`-étől.";
 const WEB_POOLER_HOST =
   "The block accepts as `WEB_URL`'s host the recorded host or its `-pooler` form, `<first label>-pooler.<rest>`.";
 const DUMP_RECORD =
-  "Choose the **old cluster's record** first, in the Neon console: the endpoint host of the production project (the direct host, not its `-pooler` form) and the name of the database the apps use, as the console shows them (not verified), never a host or a name read from a URL you type. Every query of this step but one, and the dump, run through the record-bound block on it ([Running psql on the recorded target](#running-psql-on-the-recorded-target)): `STEP='session'` for the queries, `STEP='dump'` for the dump. The one that does not is 3's check that the old password is refused: it deliberately runs psql on typed URLs, the direct and the `-pooler` one, because it only has to fail.";
+  "Choose the **old cluster's record** first, in the Neon console: the endpoint host of the production project (the direct host, not its `-pooler` form) and the name of the database the apps use, as the console shows them (not verified), never a host or a name read from a URL you type. Every query of this step, 3's check that the old password is refused, and the dump run through the record-bound block on it ([Running psql on the recorded target](#running-psql-on-the-recorded-target)): `STEP='session'` for the queries, `STEP='old-password'` for 3's check and `STEP='dump'` for the dump. Nothing in this step runs psql on a typed URL.";
 const OLD_CLUSTER_RECORD =
   'On this path the target record is the **old cluster\'s record**, chosen in the Neon console at the start of step 4 of "Take the apps off" and the one the dump was taken on, never one built from a URL you type here.';
 const RECORD_LIMIT =
@@ -1506,6 +1538,8 @@ describe("the logical restore's target record", () => {
       "written down when the dump was loaded",
       "comes from the connection that loaded the dump",
       "Every query of this step and the dump run through the record-bound block",
+      "Every query of this step but one",
+      "it deliberately runs psql on typed URLs",
     ]) {
       expect(section, stale).not.toContain(stale);
     }
@@ -1519,12 +1553,18 @@ describe("the logical restore's target record", () => {
       NOTE_OLD_RECORD,
       NOTE_BLOCK_QUERY,
       NOTE_RECORD_PSQL,
-      NOTE_OLD_PASSWORD_TYPED,
+      NOTE_OLD_PASSWORD_BLOCK,
       NOTE_DUMP_RESTORE,
+      NOTE_DUMP_DIR,
+      NOTE_OLD_PASSWORD_CHECK,
+      ...NOTE_OLD_PASSWORD_LIMITS,
+      ...NOTE_DUMP_CHECKS,
       NOTE_IFS,
     ]) {
       expect(note, step).toContain(step);
     }
+    expect(note).not.toContain("(`28P01`, `password authentication failed`)");
+    expect(note).not.toContain("hiányzó szerepkör, `28000`");
     for (const stale of [
       "A célfeljegyzés a dump visszatöltésekor készül",
       "abból a kapcsolatból, amelyet a `pg_dump` használt",
@@ -1533,6 +1573,11 @@ describe("the logical restore's target record", () => {
       expect(note, stale).not.toContain(stale);
     }
     expect(note).not.toContain("a worker URL-jét beírás előtt összeveti vele");
+    expect(note).not.toContain("szándékosan beírt URL-eken fut");
+    expect(note).not.toContain("A `dump` mód meglévő fájlt nem ír felül");
+    expect(note).not.toContain(
+      "nem az aktuális könyvtár (a recovery checkout) alatti útvonal lehet",
+    );
     expect(note).not.toContain("A runbook-lépés psql URL-jét az operátor a futtatás előtt");
   });
 });
@@ -1950,6 +1995,17 @@ describe("the logical restore's secret updates", () => {
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d* urls=unset,unset,unset/);
     });
 
+    // An inherited `set -x` would trace `printf 'DATABASE_URL=%s\n' "$WORKER_URL"` with the URL and
+    // its password expanded; the block turns it off before it reads the URL.
+    it(`prints no part of the URL to stderr for ${name} when the parent shell set -x`, () => {
+      const run = runSecretBlock(bashBlockWith(update), { xtrace: true });
+
+      expect(run.error).toBeUndefined();
+      expect(calls(run.stdout)).toContain(`CALL ${update} <${stdin}>`);
+      expect(run.stderr).toContain("+ set +x");
+      expect(run.stderr).not.toContain("s3cret");
+    });
+
     for (const input of ["", "\n"]) {
       it(`runs no CLI for ${name} when it reads no URL (${JSON.stringify(input)} on stdin)`, () => {
         const run = runSecretBlock(bashBlockWith(update), { input });
@@ -2055,17 +2111,6 @@ describe("the logical restore's secret updates", () => {
       });
     }
   });
-
-  for (const input of ["", "\n"]) {
-    it(`runs no psql for the old-password check when it reads no password (${JSON.stringify(input)} on stdin)`, () => {
-      const run = runSecretBlock(bashBlockWith("read -rs OLD_PGPASSWORD"), { input });
-
-      expect(run.error).toBeUndefined();
-      expect(calls(run.stdout)).toEqual([]);
-      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-      expect(run.stderr).toContain("no password read: stop");
-    });
-  }
 
   it("runs the blocks with a guard PATH on which any real CLI call is recorded and fails", () => {
     const run = runGuardedBash(
@@ -2676,7 +2721,8 @@ const RECORD_PSQL_PLACEHOLDERS = {
   host: "<recorded host>",
   database: "<recorded database>",
   role: "<role>",
-  step: "<dump, restore, 3, 4 or session>",
+  step: "<dump, restore, 3, 4, session or old-password>",
+  dumpDir: "<dump directory>",
   dumpFile: "<dump file>",
 } as const;
 /** TLS that checks the server's certificate and name, not only encryption as `sslmode=require`. */
@@ -2721,11 +2767,12 @@ function fillRecordPsql(
     database?: string | null;
     role?: string | null;
     step?: string;
+    dumpDir?: string | null;
     dumpFile?: string | null;
   },
 ): string {
   let filled = block;
-  for (const key of ["host", "database", "role", "step", "dumpFile"] as const) {
+  for (const key of ["host", "database", "role", "step", "dumpDir", "dumpFile"] as const) {
     const value = values[key];
     if (value !== null && value !== undefined) {
       filled = filled.replaceAll(`'${RECORD_PSQL_PLACEHOLDERS[key]}'`, `'${value}'`);
@@ -2742,21 +2789,26 @@ const libpqExports = (env: Readonly<Record<string, string>>) =>
 /**
  * The record-bound block filled with the fixture's record. The fixture's Postgres has no TLS, so
  * the block's TLS settings become `sslmode=disable`; off the compose endpoint the record holds no
- * port, so the fixture's port is appended to the host in the URL the block builds. The dump file
- * is named as bash names it, since the block takes only a path starting with `/`.
+ * port, so the fixture's port is appended to the host in the URL the block builds. The dump's
+ * directory and file are named as bash names them, since the block takes only paths starting with
+ * `/`.
  */
 function fixtureRecordBlock(
   fixture: PgTarget,
   onCompose: boolean,
   step: string,
-  dumpFile?: string,
+  dumpPath?: string,
 ): string {
+  const path =
+    dumpPath === undefined
+      ? {}
+      : { [step === "dump" ? "dumpDir" : "dumpFile"]: bashPath(dumpPath) };
   const filled = fillRecordPsql(recordPsqlBlock(), {
     host: onCompose ? "localhost" : fixture.host,
     database: fixture.database,
     role: fixture.user,
     step,
-    ...(dumpFile === undefined ? {} : { dumpFile: bashPath(dumpFile) }),
+    ...path,
   }).replace(`?${RECORD_PSQL_TLS}`, "?sslmode=disable");
   return onCompose ? filled : filled.replace("@$RECORD_HOST/", `@$RECORD_HOST:${fixture.port}/`);
 }
@@ -2770,18 +2822,177 @@ function missingHostTools(step: string): string[] {
   return tools.filter((tool) => spawnSync(tool, ["--version"], { encoding: "utf8" }).status !== 0);
 }
 
+/**
+ * How the record-bound block's psql stub answers the old password on an endpoint, as psql's default
+ * error prints it: with no SQLSTATE. `refused` is the server's refusal of the password for the
+ * block's role `app` (Postgres gives the same text for a role that does not exist); every other
+ * answer must stop the block. `another FATAL error` is any server error other than the refusal,
+ * `a 28P01 inside a role name` a message holding the SQLSTATE's digits in a name, and
+ * `a localized refusal` the refusal in another language (`lc_messages`), which the block cannot
+ * tell from another error.
+ */
+const OLD_ANSWERS = {
+  refused:
+    'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: FATAL:  password authentication failed for user "app"',
+  "another FATAL error":
+    'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: FATAL:  role "app" does not exist',
+  "a 28P01 inside a role name":
+    'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: FATAL:  too many connections for role "app28P01"',
+  "a localized refusal":
+    'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: FATAL:  Passwort-Authentifizierung für Benutzer »app« fehlgeschlagen',
+  "a host name that does not resolve":
+    'psql: error: could not translate host name "endpoint" to address: Name or service not known',
+  "a TLS error":
+    'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: server certificate for "other.example.test" does not match host name "endpoint"',
+} as const;
+type OldAnswer = keyof typeof OLD_ANSWERS | "accept";
+const OTHER_FAILURES = (Object.keys(OLD_ANSWERS) as Array<keyof typeof OLD_ANSWERS>).filter(
+  (answer) => answer !== "refused",
+);
+
+/** The bash function `name` that answers a psql given the old password as `answer` says. */
+function oldAnswerStub(name: string, answer: OldAnswer): string {
+  return answer === "accept"
+    ? `${name}() { echo 1; return 0; }`
+    : `${name}() { echo '${OLD_ANSWERS[answer]}' >&2; return 2; }`;
+}
+
+/**
+ * Each endpoint of step 4's old-password check: the stub option that sets its answer to the old
+ * password, how many probes run before the block stops when the new password fails there, and
+ * what it prints then.
+ */
+const OLD_PASSWORD_ENDPOINTS = [
+  {
+    endpoint: "direct",
+    answer: "directOld",
+    probesBeforeStop: 1,
+    newFails: "psql could not reach the record: stop, nothing was changed",
+  },
+  {
+    endpoint: "pooled",
+    answer: "pooledOld",
+    probesBeforeStop: 2,
+    newFails: "the new password does not connect on the pooled endpoint: stop",
+  },
+] as const;
+
+/**
+ * The path each of `dump` and `restore` takes: the block's variable, the field of
+ * `fillRecordPsql`, what follows a directory to make the path, and the message for a directory
+ * that does not exist.
+ */
+const DUMP_PATH_MODES = [
+  {
+    mode: "dump",
+    name: "DUMP_DIR",
+    field: "dumpDir",
+    file: "",
+    missing: "is not an existing directory",
+  },
+  {
+    mode: "restore",
+    name: "DUMP_FILE",
+    field: "dumpFile",
+    file: "/identity.dump",
+    missing: "is not in an existing directory",
+  },
+] as const;
+
+/**
+ * A link at `link` to the directory `target`: a junction on Windows, which needs no privilege
+ * and which Git Bash's `pwd -P` resolves like a symlink.
+ */
+function linkDirectory(target: string, link: string): void {
+  symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+}
+
+/** Removes the link itself, never what it points to. */
+function unlinkDirectory(link: string): void {
+  if (process.platform === "win32") {
+    rmdirSync(link);
+  } else {
+    unlinkSync(link);
+  }
+}
+
+/**
+ * A link at `link` to the file `target` where the platform makes one without a privilege: a
+ * symbolic link on Linux and macOS, and on Windows, where a file symlink needs one, a junction to
+ * the file's directory, which Git Bash's `[ -L ]` also takes for a link.
+ */
+function linkFile(target: string, link: string): void {
+  if (process.platform === "win32") {
+    symlinkSync(join(target, ".."), link, "junction");
+  } else {
+    symlinkSync(target, link, "file");
+  }
+}
+
+/**
+ * What the record-bound block's pg_dump stub leaves at the path its `--file=` argument `arg` names:
+ * a file by default, a directory, or the link at `link`, moved there.
+ */
+function dumpWriteCommand(dumpAs: "directory" | { link: string } | undefined): string {
+  if (dumpAs === undefined) {
+    return `echo dumped > "\${arg#--file=}"`;
+  }
+  return dumpAs === "directory"
+    ? `/usr/bin/mkdir "\${arg#--file=}"`
+    : `/usr/bin/mv '${bashPath(dumpAs.link)}' "\${arg#--file=}"`;
+}
+
+/** Single-quotes `text` for bash, as the block quotes the cleanup command's paths. */
+const shellQuoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+
+/**
+ * The dump at `file` is readable by its owner alone, and so is its directory. Git Bash maps no
+ * POSIX mode onto NTFS, so the modes are checked where they exist; the umask the stubbed pg_dump
+ * reports is checked on every platform.
+ */
+function expectPrivateDump(file: string): void {
+  if (process.platform === "win32") {
+    return;
+  }
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(statSync(join(file, "..")).mode & 0o777).toBe(0o700);
+}
+
 describe("the record-bound psql block", () => {
   const PASSWORD = "s3cret-record";
   const PASSWORD_ENDING_IN_G = "s3cret-recordG";
+  const OLD_PASSWORD = "0ld-s3cret";
 
-  const DUMP_FILE = "/backups/identity.dump";
+  // A real directory outside the checkout: the block resolves the dump's directory physically, so
+  // `dump` and `restore` need one that exists. Named as bash names it.
+  const dumpRoot = mkdtempSync(join(tmpdir(), "record-psql-dumps-"));
+  // The checkout the stubbed block runs from: a directory of its own, so a link the tests point
+  // into it never reaches the repository.
+  const checkoutRoot = mkdtempSync(join(tmpdir(), "record-psql-checkout-"));
+  afterAll(() => {
+    rmSync(dumpRoot, { recursive: true, force: true });
+    rmSync(checkoutRoot, { recursive: true, force: true });
+  });
+  const DUMP_DIR = bashPath(dumpRoot);
+  // `restore` takes a dump only from a directory `dump` made, named by its mktemp template.
+  mkdirSync(join(dumpRoot, "ticketarena-dump.fixture"));
+  const DUMP_FILE = `${DUMP_DIR}/ticketarena-dump.fixture/identity.dump`;
+  /** `DUMP_DIR` as `pwd -P` names it in bash (Git Bash mounts the temp directory as `/tmp`). */
+  const physicalDumpDir = spawnSync(BASH, ["-c", 'cd -P -- "$1" && pwd -P', "bash", DUMP_DIR], {
+    encoding: "utf8",
+  }).stdout.trim();
 
   /**
    * Runs the block in the guard bash with `psql`, `pg_dump` and `pg_restore` stubbed: each call goes
-   * to stderr as `CALL <tool> <args> env:<exported PG* names> pw:<ok or wrong>`, `pw:ok` when the
-   * exported `PGPASSWORD` is the one typed (it is never printed), and the database probe prints
-   * `connected`. The stubs set their own IFS, so `ifs`, which the parent shell sets before the block
-   * as an operator's shell might, steers only the block.
+   * to stderr (through fd 3, so a block capturing psql's stderr does not swallow it) as
+   * `CALL <tool> <args> env:<exported PG* names> pw:<ok, old or wrong>`, `pw:ok` when the exported
+   * `PGPASSWORD` is the one typed, `pw:old` when it is `oldPassword` (neither is ever printed). A
+   * psql with the old password answers on its endpoint (direct, or `-pooler` host) as `directOld`
+   * or `pooledOld` say; any other probe prints `connected`, unless `failNewOn` names its endpoint.
+   * The stubbed pg_dump writes a file where `--file=` points, or, as `dumpAs` says, a directory
+   * there, or moves the link at `dumpAs.link` there. The stubs set their own IFS, so `ifs`, which
+   * the parent shell sets before the block as an operator's shell might, steers only the block;
+   * `xtrace` turns on `set -x` in that shell.
    */
   function runStubbed(
     values: Parameters<typeof fillRecordPsql>[1],
@@ -2791,45 +3002,92 @@ describe("the record-bound psql block", () => {
       fail?: string;
       input?: string;
       password?: string;
+      oldPassword?: string;
+      directOld?: OldAnswer;
+      pooledOld?: OldAnswer;
+      failNewOn?: "direct" | "pooled";
       readonlyPg?: string;
       ifs?: string;
+      xtrace?: boolean;
+      dumpAs?: "directory" | { link: string };
     } = {},
   ) {
     const password = options.password ?? PASSWORD;
+    const {
+      oldPassword = "",
+      failNewOn = "",
+      directOld = "refused",
+      pooledOld = "refused",
+    } = options;
+    const dumpWrite = dumpWriteCommand(options.dumpAs);
     const stub = [
+      "exec 3>&2",
       `CONNECTED='${options.connected ?? RECORD_DB}'`,
       `PROBE_RC=${options.failProbe === true ? 2 : 0}`,
       `FAIL='${options.fail ?? ""}'`,
       `TYPED='${password}'`,
-      `report() { local pg="" n pw=wrong; for n in $(compgen -e); do case "$n" in PG*) pg="$pg $n" ;; esac; done; [ "\${PGPASSWORD-}" = "$TYPED" ] && pw=ok; echo "CALL $* env:$pg pw:$pw" >&2; }`,
-      `psql() { local IFS=$' \\t\\n'; report psql "$@"; case "$*" in *current_database*) [ "$PROBE_RC" -eq 0 ] && echo "$CONNECTED"; return "$PROBE_RC" ;; esac; case "$*" in *"$FAIL"*) [ -n "$FAIL" ] && return 3 ;; esac; return 0; }`,
+      `OLD='${oldPassword}'`,
+      `NEW_FAIL='${failNewOn}'`,
+      oldAnswerStub("old_direct", directOld),
+      oldAnswerStub("old_pooled", pooledOld),
+      `report() { local pg="" n pw=wrong; for n in $(compgen -e); do case "$n" in PG*) pg="$pg $n" ;; esac; done; [ "\${PGPASSWORD-}" = "$TYPED" ] && pw=ok; [ -n "$OLD" ] && [ "\${PGPASSWORD-}" = "$OLD" ] && pw=old; echo "CALL $* env:$pg pw:$pw" >&3; }`,
+      [
+        "psql() {",
+        `  local IFS=$' \\t\\n' arg endpoint=direct`,
+        '  report psql "$@"',
+        '  for arg in "$@"; do case "$arg" in postgresql://*-pooler.*) endpoint=pooled ;; esac; done',
+        `  if [ -n "$OLD" ] && [ "\${PGPASSWORD-}" = "$OLD" ]; then "old_$endpoint"; return; fi`,
+        '  case "$*" in *current_database*) [ "$endpoint" = "$NEW_FAIL" ] && return 2; [ "$PROBE_RC" -eq 0 ] && echo "$CONNECTED"; return "$PROBE_RC" ;; esac',
+        '  case "$*" in *"$FAIL"*) [ -n "$FAIL" ] && return 3 ;; esac',
+        "  return 0",
+        "}",
+      ].join("\n"),
       ...["pg_dump", "pg_restore"].map(
         (tool) =>
-          `${tool}() { local IFS=$' \\t\\n'; report ${tool} "$@"; echo "UMASK $(umask)" >&2; [ "$FAIL" = ${tool} ] && return 3; return 0; }`,
+          `${tool}() { local IFS=$' \\t\\n' arg; report ${tool} "$@"; echo "UMASK $(umask)" >&3; for arg in "$@"; do case "$arg" in --file=*) ${dumpWrite} ;; esac; done; [ "$FAIL" = ${tool} ] && return 3; return 0; }`,
       ),
+      // mktemp and find are the externals the block runs itself; the guard PATH holds only the CLI
+      // stubs.
+      'mktemp() { /usr/bin/mktemp "$@"; }',
+      'find() { /usr/bin/find "$@"; }',
       libpqExports(MISLEADING_LIBPQ),
       options.readonlyPg === undefined ? "" : `readonly ${options.readonlyPg}`,
       options.ifs === undefined ? "" : `IFS='${options.ifs}'`,
+      options.xtrace === true ? "set -x" : "",
     ].join("\n");
     const script = `${stub}\n${fillRecordPsql(recordPsqlBlock(), {
       host: RECORD_HOST,
       database: RECORD_DB,
       role: "app",
+      dumpDir: DUMP_DIR,
       dumpFile: DUMP_FILE,
       ...values,
     })}\necho "AFTER rc=$?"\n`;
-    const run = runGuardedBash(script, options.input ?? `${password}\n`);
+    const run = runGuardedBash(script, options.input ?? `${password}\n`, checkoutRoot);
     expect(run.marker, "the block reached a real CLI past its stub").toBe("");
     const psqlCalls = run.stderr.split("\n").filter((line) => line.startsWith("CALL "));
     return { ...run, psqlCalls };
   }
 
   const recordUrl = `postgresql://app@${RECORD_HOST}/${RECORD_DB}?${RECORD_PSQL_TLS}`;
-  const probeCall = `CALL psql ${recordUrl} -X -A -t -v ON_ERROR_STOP=1 -c SELECT current_database() env: PGPASSWORD pw:ok`;
+  const pooledHost = RECORD_HOST.replace(/^([^.]*)\./, "$1-pooler.");
+  const pooledUrl = `postgresql://app@${pooledHost}/${RECORD_DB}?${RECORD_PSQL_TLS}`;
+  const probeOn = (url: string) =>
+    `CALL psql ${url} -X -A -t -v ON_ERROR_STOP=1 -c SELECT current_database() env: PGPASSWORD pw:ok`;
+  const probeCall = probeOn(recordUrl);
+  const oldTry = (url: string) =>
+    `CALL psql ${url} -X -v ON_ERROR_STOP=1 -c select 1 env: PGPASSWORD pw:old`;
   const runbookCall = (file: string) =>
     `CALL psql ${recordUrl} -X -v ON_ERROR_STOP=1 -f ${file} env: PGPASSWORD pw:ok`;
-  const dumpCall = `CALL pg_dump --format=custom --no-owner --no-privileges --file=${DUMP_FILE} --dbname=${recordUrl} env: PGPASSWORD pw:ok`;
+  const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  /** pg_dump writes into a fresh `ticketarena-dump.XXXXXXXX` directory the block made in DUMP_DIR. */
+  const dumpCallPattern = new RegExp(
+    `^CALL pg_dump --format=custom --no-owner --no-privileges --file=(${escaped(physicalDumpDir)}/ticketarena-dump\\.[^/ ]+/identity\\.dump) --dbname=${escaped(recordUrl)} env: PGPASSWORD pw:ok$`,
+  );
   const restoreCall = `CALL pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname=${recordUrl} -- ${DUMP_FILE} env: PGPASSWORD pw:ok`;
+  /** The path the dump was written to, as the block prints it for the restore's DUMP_FILE. */
+  const printedDump = (stdout: string) =>
+    /^the dump is (\S+): set it as DUMP_FILE for STEP='restore'$/m.exec(stdout)?.[1];
 
   for (const [step, files] of [
     ["3", [RUNBOOK]],
@@ -2879,20 +3137,164 @@ describe("the record-bound psql block", () => {
     expect(run.stderr).toContain("the reset-token runbook failed: stop");
   });
 
-  for (const [mode, tool, call, message] of [
-    ["dump", "pg_dump", () => dumpCall, "pg_dump failed: stop, this dump is not valid"],
-    ["restore", "pg_restore", () => restoreCall, "pg_restore failed: stop"],
-  ] as const) {
-    it(`runs ${tool} on the record's URL, after the database probe, with only PGPASSWORD of libpq's variables (STEP='${mode}')`, () => {
-      const run = runStubbed({ step: mode });
+  describe("STEP='old-password', step 4's check that the old password is refused", () => {
+    const PASSED = "the old password is refused on the direct and the pooled endpoint";
+    const both = `${OLD_PASSWORD}\n${PASSWORD}\n`;
+    const old = (options: Parameters<typeof runStubbed>[1] = {}) =>
+      runStubbed({ step: "old-password" }, { oldPassword: OLD_PASSWORD, input: both, ...options });
+
+    it("passes only after the new password reaches the record on the direct and the pooled endpoint, and the old one is refused for the role on both", () => {
+      const run = old();
 
       expect(run.error).toBeUndefined();
-      expect(run.psqlCalls).toEqual([probeCall, call()]);
+      expect(run.psqlCalls).toEqual([
+        probeCall,
+        probeOn(pooledUrl),
+        oldTry(recordUrl),
+        oldTry(pooledUrl),
+      ]);
+      expect(run.stdout).toContain(PASSED);
       expect(run.stdout).toContain("AFTER rc=0");
-      expect(run.stdout + run.stderr).not.toContain(PASSWORD);
-      expect(run.stdout + run.stderr).not.toContain(MISLEADING_LIBPQ.PGPASSWORD);
+      for (const secret of [PASSWORD, OLD_PASSWORD, MISLEADING_LIBPQ.PGPASSWORD]) {
+        expect(run.stdout + run.stderr).not.toContain(secret);
+      }
     });
 
+    it("uses the record's direct host and its -pooler form, <first label>-pooler.<rest>, and no other", () => {
+      const run = old();
+      const hosts = run.psqlCalls.map((call) => /postgresql:\/\/app@([^/]+)\//.exec(call)?.[1]);
+
+      expect(pooledHost).toBe("new-cluster-pooler.example.test");
+      expect(new Set(hosts)).toEqual(new Set([RECORD_HOST, pooledHost]));
+    });
+
+    it("lets psql see PGPASSWORD alone of libpq's variables, although the parent exported others", () => {
+      const run = old();
+
+      expect(run.psqlCalls).toHaveLength(4);
+      for (const call of run.psqlCalls) {
+        expect(call).toMatch(/ env: PGPASSWORD pw:(ok|old)$/);
+      }
+    });
+
+    for (const { endpoint, answer, probesBeforeStop, newFails } of OLD_PASSWORD_ENDPOINTS) {
+      it(`stops without trying the old password when the new one does not connect on the ${endpoint} endpoint`, () => {
+        const run = old({ failNewOn: endpoint });
+
+        expect(run.psqlCalls).toEqual([probeCall, probeOn(pooledUrl)].slice(0, probesBeforeStop));
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+        expect(run.stdout).not.toContain(PASSED);
+        expect(run.stderr).toContain(newFails);
+      });
+
+      for (const reason of OTHER_FAILURES) {
+        it(`stops, not passes, when the old password fails on the ${endpoint} endpoint for another reason (${reason})`, () => {
+          const run = old({ [answer]: reason });
+
+          expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+          expect(run.stdout).not.toContain(PASSED);
+          expect(run.stderr).toContain(
+            `the old password failed on the ${endpoint} endpoint for another reason than a refused password: stop`,
+          );
+        });
+      }
+
+      it(`stops with a clear message when the old password still connects on the ${endpoint} endpoint`, () => {
+        const run = old({ [answer]: "accept" });
+
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+        expect(run.stdout).not.toContain(PASSED);
+        expect(run.stderr).toContain(
+          `the old password still connects on the ${endpoint} endpoint: stop, an app writer may still be connected`,
+        );
+      });
+    }
+
+    it('keeps both passwords intact when the parent shell set IFS to "G" and they hold a G', () => {
+      const run = old({
+        ifs: "G",
+        password: PASSWORD_ENDING_IN_G,
+        oldPassword: "0ld-Gs3cretG",
+        input: `0ld-Gs3cretG\n${PASSWORD_ENDING_IN_G}\n`,
+      });
+
+      expect(run.psqlCalls).toEqual([
+        probeCall,
+        probeOn(pooledUrl),
+        oldTry(recordUrl),
+        oldTry(pooledUrl),
+      ]);
+      expect(run.stdout).toContain(PASSED);
+    });
+
+    // An inherited `set -x` would trace `PGPASSWORD="$OLD_PASSWORD" psql …` with the password
+    // expanded; the block turns it off first.
+    it("prints neither password to stderr when the parent shell set -x", () => {
+      const run = old({ xtrace: true });
+
+      expect(run.stdout).toContain(PASSED);
+      expect(run.stderr).toContain("+ set +x");
+      expect(run.stderr).not.toContain(OLD_PASSWORD);
+      expect(run.stderr).not.toContain(PASSWORD);
+    });
+
+    for (const input of ["", "\n"]) {
+      it(`runs no psql when it reads no old password (${JSON.stringify(input)} on stdin)`, () => {
+        const run = old({ input });
+
+        expect(run.psqlCalls).toEqual([]);
+        expect(run.stderr).toContain("no old password read: stop");
+      });
+    }
+
+    it("runs no psql when it reads the old password but no new one", () => {
+      const run = old({ input: `${OLD_PASSWORD}\n` });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stderr).toContain("no password read: stop");
+    });
+
+    it("runs no psql and reads no password with a RECORD_HOST that has no domain to derive the -pooler host from", () => {
+      const run = runStubbed(
+        { step: "old-password", host: "localhost" },
+        { oldPassword: OLD_PASSWORD, input: both },
+      );
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stderr).toContain(
+        "RECORD_HOST has no domain to derive its -pooler host from: stop",
+      );
+      expect(run.stderr).not.toContain("password read");
+    });
+  });
+
+  it("runs pg_dump on the record's URL, after the database probe, into a new private directory under DUMP_DIR, and prints the dump's path", () => {
+    const run = runStubbed({ step: "dump" });
+
+    expect(run.error).toBeUndefined();
+    expect(run.psqlCalls).toHaveLength(2);
+    expect(run.psqlCalls[0]).toBe(probeCall);
+    const written = dumpCallPattern.exec(run.psqlCalls[1] ?? "")?.[1];
+    expect(written, run.psqlCalls[1]).toBeDefined();
+    expect(printedDump(run.stdout)).toBe(written);
+    expect(run.stdout).toContain("AFTER rc=0");
+    expect(run.stdout + run.stderr).not.toContain(PASSWORD);
+    expect(run.stdout + run.stderr).not.toContain(MISLEADING_LIBPQ.PGPASSWORD);
+  });
+
+  it("runs pg_restore on the record's URL, after the database probe, with only PGPASSWORD of libpq's variables", () => {
+    const run = runStubbed({ step: "restore" });
+
+    expect(run.error).toBeUndefined();
+    expect(run.psqlCalls).toEqual([probeCall, restoreCall]);
+    expect(run.stdout).toContain("AFTER rc=0");
+    expect(run.stdout + run.stderr).not.toContain(PASSWORD);
+  });
+
+  for (const [mode, tool, message] of [
+    ["dump", "pg_dump", "pg_dump failed: stop, this dump is not valid"],
+    ["restore", "pg_restore", "pg_restore failed: stop"],
+  ] as const) {
     it(`runs no ${tool} when the probe reaches another database than the record (STEP='${mode}')`, () => {
       const run = runStubbed({ step: mode }, { connected: "neondb" });
 
@@ -2914,101 +3316,243 @@ describe("the record-bound psql block", () => {
     it(`stops with a non-zero exit when ${tool} fails (STEP='${mode}')`, () => {
       const run = runStubbed({ step: mode }, { fail: tool });
 
-      expect(run.psqlCalls).toEqual([probeCall, call()]);
+      expect(run.psqlCalls).toHaveLength(2);
+      expect(run.psqlCalls[1]).toContain(`CALL ${tool} `);
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
       expect(run.stderr).toContain(message);
     });
+  }
 
-    for (const [why, dumpFile] of [
+  for (const { mode, name, field } of DUMP_PATH_MODES) {
+    for (const [why, value] of [
       ["left as its placeholder", null],
       ["empty", ""],
     ] as const) {
-      it(`runs nothing and reads no password with DUMP_FILE ${why} (STEP='${mode}')`, () => {
-        const run = runStubbed({ step: mode, dumpFile });
+      it(`runs nothing and reads no password with ${name} ${why} (STEP='${mode}')`, () => {
+        const run = runStubbed({ step: mode, [field]: value });
 
         expect(run.psqlCalls).toEqual([]);
         expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-        expect(run.stderr).toContain("DUMP_FILE is empty or a placeholder: stop");
+        expect(run.stderr).toContain(`${name} is empty or a placeholder: stop`);
         expect(run.stderr).not.toContain("no password read");
       });
     }
   }
 
   // pg_restore reads an argument starting with `-` as an option: a later `--dbname=` would take
-  // the load away from the record. Only an absolute path, free of control characters and outside
-  // the checkout the block runs from, reaches pg_dump or pg_restore.
-  const cwdDumpFile = `${bashPath(process.cwd())}/identity.dump`;
-  for (const mode of ["dump", "restore"] as const) {
-    for (const [why, dumpFile, message] of [
-      [
-        "an option to pg_restore",
-        "--dbname=postgresql://other/x",
-        "DUMP_FILE is not an absolute path: stop",
-      ],
-      ["a short option", "-x", "DUMP_FILE is not an absolute path: stop"],
-      ["a relative path", "backups/identity.dump", "DUMP_FILE is not an absolute path: stop"],
+  // the load away from the record. Only an absolute path, free of control characters and `..`,
+  // whose directory exists and lies outside the checkout the block runs from once links are
+  // resolved, reaches pg_dump or pg_restore.
+  const checkout = bashPath(checkoutRoot);
+  const throughParent = `${DUMP_DIR}/../${basename(checkoutRoot)}`;
+  for (const { mode, name, field, file, missing } of DUMP_PATH_MODES) {
+    for (const [why, value, message] of [
+      ["an option to pg_restore", "--dbname=postgresql://other/x", "is not an absolute path"],
+      ["a short option", "-x", "is not an absolute path"],
+      ["a relative path", "backups/identity.dump", "is not an absolute path"],
       [
         "a path holding a newline",
-        "/backups/identity\n--dbname=postgresql://other/x",
-        "DUMP_FILE holds a control character: stop",
+        `${DUMP_DIR}/identity\n--dbname=postgresql://other/x`,
+        "holds a control character",
       ],
+      ["a path holding a tab", `${DUMP_DIR}/identity\t.dump`, "holds a control character"],
       [
-        "a path holding a tab",
-        "/backups/identity\t.dump",
-        "DUMP_FILE holds a control character: stop",
+        "a path in the checkout",
+        `${checkout}${file}`,
+        "lies in the checkout once links are resolved",
       ],
-      [
-        "a path under the current directory",
-        cwdDumpFile,
-        "DUMP_FILE is under the current directory, the checkout: stop",
-      ],
+      ["a path through .. into the checkout", `${throughParent}${file}`, "holds a .. component"],
+      ["a path whose directory does not exist", `${DUMP_DIR}/missing${file}`, missing],
     ] as const) {
-      it(`runs nothing and reads no password with DUMP_FILE ${why} (STEP='${mode}')`, () => {
-        const run = runStubbed({ step: mode, dumpFile });
+      it(`runs nothing and reads no password with ${name} ${why} (STEP='${mode}')`, () => {
+        const run = runStubbed({ step: mode, [field]: value });
 
         expect(run.psqlCalls).toEqual([]);
         expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-        expect(run.stderr).toContain(message);
+        expect(run.stderr).toContain(`${name} ${message}: stop`);
         expect(run.stderr).not.toContain("no password read");
       });
     }
+
+    // The assertion on the link proves that it exists on every platform, so no case is skipped.
+    it(`runs nothing and reads no password with ${name} under a linked directory pointing into the checkout (STEP='${mode}')`, () => {
+      const link = join(dumpRoot, `into-checkout-${mode}`);
+      linkDirectory(checkoutRoot, link);
+      try {
+        expect(lstatSync(link).isSymbolicLink()).toBe(true);
+        const linked = bashPath(link);
+        const run = runStubbed({
+          step: mode,
+          [field]: `${linked}${file}`,
+        });
+
+        expect(run.psqlCalls).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+        expect(run.stderr).toContain(`${name} lies in the checkout once links are resolved: stop`);
+        expect(run.stderr).not.toContain("no password read");
+      } finally {
+        unlinkDirectory(link);
+      }
+    });
   }
 
-  it("runs pg_dump with umask 077, so the dump it writes is readable by the operator's user alone", () => {
-    const run = runStubbed({ step: "dump" });
+  it("refuses a DUMP_DIR that is a file, not a directory", () => {
+    const file = join(dumpRoot, "a-file");
+    writeFileSync(file, "not a directory");
+    const run = runStubbed({ step: "dump", dumpDir: bashPath(file) });
 
-    expect(run.psqlCalls).toEqual([probeCall, dumpCall]);
-    expect(run.stderr).toContain("UMASK 0077");
+    expect(run.psqlCalls).toEqual([]);
+    expect(run.stderr).toContain("DUMP_DIR is not an existing directory: stop");
+    expect(readFileSync(file, "utf8")).toBe("not a directory");
   });
 
-  it("overwrites no file: dump stops when DUMP_FILE already exists, restore reads it", () => {
-    const dir = mkdtempSync(join(tmpdir(), "record-dump-exists-"));
+  it("prints a cleanup command that deletes the dump and its directory alone, quoted for bash", () => {
+    // A quote and a space in DUMP_DIR: a command pasted as printed must still name these paths.
+    const quoted = join(dumpRoot, "it's dumps");
+    mkdirSync(quoted);
+    const run = runStubbed({ step: "dump", dumpDir: bashPath(quoted).replaceAll("'", "'\\''") });
+
+    expect(run.stdout).toContain("AFTER rc=0");
+    const file = /^the dump is (.+): set it as DUMP_FILE for STEP='restore'$/m.exec(
+      run.stdout,
+    )?.[1];
+    expect(file, run.stdout).toBeDefined();
+    const dumpFile = file ?? "";
+    const dir = dumpFile.replace(/\/identity\.dump$/, "");
+    expect(dir).toMatch(/\/it's dumps\/ticketarena-dump\.[^/]+$/);
+    const cleanup = `rm -- ${shellQuoted(dumpFile)} && rmdir -- ${shellQuoted(dir)}`;
+    expect(run.stdout).toContain(`the dump's cleanup, once the restore is verified: ${cleanup}\n`);
+
+    const removed = spawnSync(BASH, ["-c", `PATH=/usr/bin:$PATH; ${cleanup}`], {
+      encoding: "utf8",
+    });
+    expect(removed.stderr).toBe("");
+    expect(removed.status).toBe(0);
+    expect(spawnSync(BASH, ["-c", 'test -e "$1"', "bash", dir]).status).not.toBe(0);
+    expect(existsSync(quoted)).toBe(true);
+    expect(existsSync(join(dumpRoot, "ticketarena-dump.fixture"))).toBe(true);
+  });
+
+  for (const [why, value, message] of [
+    [
+      "a file outside a directory dump made",
+      `${DUMP_DIR}/identity.dump`,
+      "is not in a ticketarena-dump.* directory dump made",
+    ],
+    ["a path ending in /", `${DUMP_DIR}/ticketarena-dump.fixture/`, "ends in /"],
+  ] as const) {
+    it(`runs nothing and reads no password with DUMP_FILE ${why} (STEP='restore')`, () => {
+      const run = runStubbed({ step: "restore", dumpFile: value });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(`DUMP_FILE ${message}: stop`);
+      expect(run.stderr).not.toContain("no password read");
+    });
+  }
+
+  // The assertion on the link proves that it exists on every platform, so no case is skipped.
+  it("runs nothing and reads no password with DUMP_FILE a link (STEP='restore')", () => {
+    const real = join(mkdtempSync(join(dumpRoot, "link-target-")), "real.dump");
+    writeFileSync(real, "dumped");
+    const link = join(dumpRoot, "ticketarena-dump.fixture", "linked.dump");
+    linkFile(real, link);
     try {
-      const existing = bashPath(join(dir, "identity.dump"));
-      writeFileSync(join(dir, "identity.dump"), "an earlier dump");
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      const run = runStubbed({ step: "restore", dumpFile: bashPath(link) });
 
-      const dump = runStubbed({ step: "dump", dumpFile: existing });
-
-      expect(dump.psqlCalls).toEqual([]);
-      expect(dump.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-      expect(dump.stderr).toContain("DUMP_FILE already exists, and dump overwrites nothing: stop");
-      expect(dump.stderr).not.toContain("no password read");
-      expect(readFileSync(join(dir, "identity.dump"), "utf8")).toBe("an earlier dump");
-
-      const load = runStubbed({ step: "restore", dumpFile: existing });
-
-      expect(load.psqlCalls).toEqual([
-        probeCall,
-        restoreCall.replace(` -- ${DUMP_FILE} `, ` -- ${existing} `),
-      ]);
-      expect(load.stdout).toContain("AFTER rc=0");
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain("DUMP_FILE is a symbolic link: stop");
+      expect(run.stderr).not.toContain("no password read");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      unlinkDirectory(link);
     }
   });
 
-  it("needs no DUMP_FILE for the runbooks and the operator's sessions", () => {
-    const run = runStubbed({ step: "3", dumpFile: null });
+  // Git Bash maps no POSIX mode onto NTFS: every directory reads as drwxr-xr-x there, so the check
+  // can refuse nothing on Windows. The test asserts that on Windows rather than skipping it.
+  for (const mode of [0o770, 0o707]) {
+    it(`refuses a DUMP_DIR with mode ${mode.toString(8)}, writable by group or others, where the platform has modes (STEP='dump')`, () => {
+      const open = join(dumpRoot, `open-${mode.toString(8)}`);
+      mkdirSync(open);
+      chmodSync(open, mode);
+      try {
+        const run = runStubbed({ step: "dump", dumpDir: bashPath(open) });
+
+        if (process.platform === "win32") {
+          expect(run.stdout).toContain("AFTER rc=0");
+        } else {
+          expect(run.psqlCalls).toEqual([]);
+          expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+          expect(run.stderr).toContain("DUMP_DIR is writable by group or others: stop");
+          expect(run.stderr).not.toContain("no password read");
+        }
+      } finally {
+        rmSync(open, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("stops when pg_dump left a directory, not a regular file, at the dump's path", () => {
+    const run = runStubbed({ step: "dump" }, { dumpAs: "directory" });
+
+    expect(run.psqlCalls).toHaveLength(2);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stdout).not.toContain("the dump is ");
+    expect(run.stderr).toContain("the dump is not a regular file: stop, this dump is not valid");
+  });
+
+  // On Linux the link points at a regular file, so only the link test refuses it; on Windows it is
+  // a junction to a directory, refused by both. The assertion on the link proves it exists.
+  it("stops when pg_dump left a link at the dump's path", () => {
+    const real = join(mkdtempSync(join(dumpRoot, "link-target-")), "elsewhere.dump");
+    writeFileSync(real, "dumped");
+    const link = join(dumpRoot, "planted-link");
+    linkFile(real, link);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    const run = runStubbed({ step: "dump" }, { dumpAs: { link } });
+
+    expect(existsSync(link)).toBe(false);
+    expect(run.psqlCalls).toHaveLength(2);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stdout).not.toContain("the dump is ");
+    expect(run.stderr).toContain("the dump is not a regular file: stop, this dump is not valid");
+  });
+
+  it("runs pg_dump with umask 077, so the dump and its directory are readable by the operator's user alone", () => {
+    const run = runStubbed({ step: "dump" });
+
+    expect(run.stderr).toContain("UMASK 0077");
+    const written = printedDump(run.stdout);
+    expect(written).toBeDefined();
+    expectPrivateDump(join(dumpRoot, ...(written ?? "").slice(physicalDumpDir.length).split("/")));
+  });
+
+  it("overwrites nothing: each dump goes into a directory of its own that did not exist, and restore reads it", () => {
+    const first = runStubbed({ step: "dump" });
+    const second = runStubbed({ step: "dump" });
+    const firstPath = printedDump(first.stdout);
+    const secondPath = printedDump(second.stdout);
+
+    expect(firstPath).toBeDefined();
+    expect(secondPath).toBeDefined();
+    expect(secondPath).not.toBe(firstPath);
+    expect(firstPath?.replace(/\/identity\.dump$/, "")).not.toBe(
+      secondPath?.replace(/\/identity\.dump$/, ""),
+    );
+
+    const load = runStubbed({ step: "restore", dumpFile: firstPath ?? "" });
+
+    expect(load.psqlCalls).toEqual([
+      probeCall,
+      restoreCall.replace(` -- ${DUMP_FILE} `, ` -- ${firstPath} `),
+    ]);
+    expect(load.stdout).toContain("AFTER rc=0");
+  });
+
+  it("needs no DUMP_DIR or DUMP_FILE for the runbooks and the operator's sessions", () => {
+    const run = runStubbed({ step: "3", dumpDir: null, dumpFile: null });
 
     expect(run.psqlCalls).toEqual([probeCall, runbookCall(RUNBOOK)]);
     expect(run.stdout).toContain("AFTER rc=0");
@@ -3050,9 +3594,13 @@ describe("the record-bound psql block", () => {
     [
       "the step left as its placeholder",
       {},
-      "STEP is neither dump, restore, 3, 4 nor session: stop",
+      "STEP is neither dump, restore, 3, 4, session nor old-password: stop",
     ],
-    ["an unknown step", { step: "5" }, "STEP is neither dump, restore, 3, 4 nor session: stop"],
+    [
+      "an unknown step",
+      { step: "5" },
+      "STEP is neither dump, restore, 3, 4, session nor old-password: stop",
+    ],
   ] as const) {
     it(`runs no psql, pg_dump or pg_restore and reads no password with ${why}`, () => {
       const run = runStubbed(values);
@@ -3071,7 +3619,7 @@ describe("the record-bound psql block", () => {
     it(`clears every inherited PG* variable and keeps the typed password when the parent shell set IFS to ${JSON.stringify(ifs)}`, () => {
       for (const [step, expected] of [
         ["3", [probeCall, runbookCall(RUNBOOK)]],
-        ["dump", [probeCall, dumpCall]],
+        ["dump", [probeCall, expect.stringMatching(dumpCallPattern)]],
       ] as const) {
         const run = runStubbed({ step }, { ifs, password: PASSWORD_ENDING_IN_G });
 
@@ -3132,13 +3680,34 @@ describe("the record-bound psql block", () => {
       RESTORE_COMMAND,
       "while IFS= read -r name; do",
       "IFS= read -rs PGPASSWORD",
+      "IFS= read -rs OLD_PASSWORD",
+      'resolved=$(cd -P -- "$parent" && pwd -P)',
+      'if [ "$dir" -ef . ]; then',
+      'mktemp -d "$resolved/ticketarena-dump.XXXXXXXX"',
+      '*"password authentication failed for user \\"$DB_ROLE\\""*) ;;',
+      '[ -O "$resolved" ] ||',
+      'writable=$(find "$resolved" -maxdepth 0 \\( -perm -020 -o -perm -002 \\)) ||',
+      "ticketarena-dump.*) ;;",
+      '[ ! -L "$path" ] ||',
+      '[ -f "$DUMP_FILE" ] && [ ! -L "$DUMP_FILE" ] ||',
+      `rm -- '\${DUMP_FILE//\\'/$quote}' && rmdir -- '\${dump_dir//\\'/$quote}'`,
     ]) {
       expect(block, line).toContain(line);
     }
+    // xtrace goes off before anything can expand a password or a URL.
+    expect(block.startsWith("(\n  set +x\n")).toBe(true);
+    expect(block).not.toContain("*28P01*");
+    expect(block).not.toContain("rm -r");
     expect(block).not.toContain("for name in $exported");
-    // The dump is written readable by the operator's user alone.
+    expect(block).not.toContain('"$PWD"/*');
+    // The old password is read before the new one, which the probe then uses.
+    expect(block.indexOf("IFS= read -rs OLD_PASSWORD")).toBeLessThan(
+      block.indexOf("IFS= read -rs PGPASSWORD"),
+    );
+    // The dump and its directory are created readable by the operator's user alone.
     expect(block.indexOf("umask 077")).toBeGreaterThan(-1);
-    expect(block.indexOf("umask 077")).toBeLessThan(block.indexOf(DUMP_COMMAND));
+    expect(block.indexOf("umask 077")).toBeLessThan(block.indexOf("mktemp -d"));
+    expect(block.indexOf("mktemp -d")).toBeLessThan(block.indexOf(DUMP_COMMAND));
     // The probe comes before every runbook, the dump and the load.
     for (const command of [
       PSQL_COMMAND,
@@ -3159,12 +3728,32 @@ describe("the record-bound psql block", () => {
       "These two command lines are conservative and not verified against Neon:",
       "The block reads the list of `compgen -e` one name per line (`while IFS= read -r name`) and the password with `IFS= read -rs`, so neither the clearing, its re-check nor the password depends on the caller's `IFS`.",
       "A record value or role holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the password.",
-      "`dump` and `restore` stop before they read the password unless `DUMP_FILE` starts with `/`, holds no control character and is not under the current directory, the recovery checkout's root:",
-      "`dump` also stops when `DUMP_FILE` already exists, so it overwrites nothing, and sets `umask 077` before `pg_dump`, so only your user can read the file it writes.",
-      'Delete the dump (`rm -- "$DUMP_FILE"`) once the restore is verified, when the apps run on the new cluster.',
+      "`dump` takes `DUMP_DIR`, an existing directory outside the checkout, and `restore` takes `DUMP_FILE`, the dump's path; each stops before it reads the password unless that path starts with `/`, holds no control character and no `..` component, names an existing directory (for `restore`, the file's directory) and, once `cd -P` and `pwd -P` have resolved every link in it, is neither the current directory, the recovery checkout's root, nor under it, compared by identity (`-ef`) on each directory up to `/`, so another name of the checkout does not hide it (the tests cover a symbolic link, a junction on Windows; another name such as a bind mount of the checkout is not tested):",
+      "`dump` sets `umask 077`, creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and has `pg_dump` write `identity.dump` into it, so it overwrites nothing and only your user can read the dump; it stops unless `pg_dump` left a regular file there, not a link, and then prints the dump's path, which `restore` takes as `DUMP_FILE`,",
+      "and the dump's cleanup command, `rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for bash.",
+      "Once the restore is verified, when the apps run on the new cluster, delete the dump with that printed command: it removes the one file and its then empty directory, and nothing else.",
+      "`dump` also stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can write there could swap the dump's directory for their own.",
+      "Git Bash on Windows maps no POSIX mode onto NTFS: every directory reads as owned by you and `drwxr-xr-x`, so there the check refuses nothing, and it holds on Linux and macOS only; the ownership half is not tested, since a test cannot make a directory another user owns.",
+      "`restore` also stops before it reads the password when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not match `ticketarena-dump.*`, the template of the directories `dump` makes.",
+      "Its first command is `set +x`, as in the bring-back blocks, so a shell that traces commands (`set -x`) does not print a password or a URL the block expands.",
+      'the session queries of step 4, the old-password check of step 4 and the operator\'s sessions of step 1 of "Bring them back" run only through this block',
+      "`old-password` reads the old password and then the new one, both with `IFS= read -rs`, and first connects with the new one on the record's direct host and on its `-pooler` host, `<first label>-pooler.<rest>`, as the web block derives it: each must return the recorded database.",
+      "Only then does it try the old password on each, with psql's error captured and never printed, and it passes only when both fail with the server's refusal for the block's role, `password authentication failed for user \"$DB_ROLE\"`; it stops when the old password connects and on any other failure, a host name that does not resolve, a TLS error or any other server error among them.",
+      "psql's error carries no SQLSTATE, so the block matches the English text of the server's message: a server that sends it localized makes the block stop, and the match is not verified against Neon's proxy or its pooler.",
+      "Under password authentication Postgres refuses a role that does not exist with the same message, so the refusal cannot rule out a wrong role: the new password's connection as that role on both endpoints is what does.",
+      "The check proves only that the string typed as the old password is refused; step 4 says where to copy it from.",
     ]) {
       expect(prose, sentence).toContain(sentence);
     }
+    for (const stale of [
+      "SQLSTATE `28P01`",
+      "a missing role (`28000`)",
+      `rm -r -- "\${DUMP_FILE%/*}"`,
+    ]) {
+      expect(prose, stale).not.toContain(stale);
+    }
+    const passing = raw.slice(raw.indexOf(PASSWORD_HEADING), raw.indexOf(RECORD_PSQL_HEADING));
+    expect(passing).not.toContain("the checks in step 4");
     expect(prose).not.toContain("?sslmode=require");
     expect(docText(RECOVERY_DOC).replace(/\s+/g, " ")).toContain(
       "On a logical restore these runbooks run only through the record-bound psql block, [Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target), never on a typed URL.",
@@ -3183,7 +3772,7 @@ describe("the record-bound psql block", () => {
   // endpoint, the port it appends to the host, since the record holds no port). `control` runs,
   // instead of the block, a psql on the same URL with the right password that keeps the inherited
   // variables: it must fail, or the test would prove nothing.
-  function realRun(url: string, step: string, input: string, dumpFile?: string) {
+  function realRun(url: string, step: string, input: string, dumpPath?: string) {
     const fixture = pgTarget(url);
     const onCompose = isComposeEndpoint(fixture.host, fixture.port);
     const missing = onCompose ? [] : missingHostTools(step);
@@ -3228,15 +3817,20 @@ describe("the record-bound psql block", () => {
     const body =
       step === "control"
         ? `read -rs PGPASSWORD; export PGPASSWORD\npsql "postgresql://${fixture.user}@${host}/${fixture.database}?sslmode=disable" -X -A -t -c 'SELECT current_database()'`
-        : fixtureRecordBlock(fixture, onCompose, step, dumpFile);
+        : fixtureRecordBlock(fixture, onCompose, step, dumpPath);
     const dir = mkdtempSync(join(tmpdir(), "record-psql-"));
     try {
       const scriptPath = join(dir, "block.sh");
       writeFileSync(scriptPath, `${onCompose ? wrapper : ""}\n${body}\n`);
+      // Git Bash turns a `/c/…` argument into `C:/…` for a native Windows program, as a host
+      // pg_dump.exe or pg_restore.exe needs, unless MSYS_NO_PATHCONV is set: only the compose
+      // wrapper, which hands docker its arguments verbatim, turns the conversion off.
+      const env: NodeJS.ProcessEnv = { ...process.env, ...MISLEADING_LIBPQ };
+      delete env["MSYS_NO_PATHCONV"];
       return spawnWithStdin(BASH, [scriptPath.replaceAll("\\", "/")], input, {
         encoding: "utf8",
         cwd: repoRoot,
-        env: { ...process.env, ...MISLEADING_LIBPQ, MSYS_NO_PATHCONV: "1" },
+        env: onCompose ? { ...env, MSYS_NO_PATHCONV: "1" } : env,
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -3315,14 +3909,21 @@ describe("the record-bound psql block", () => {
     }
     const dir = mkdtempSync(join(tmpdir(), "record-dump-"));
     try {
-      const dumpFile = join(dir, "identity.dump");
-
-      const dump = realRun(source.url, "dump", `${pgTarget(source.url).password}\n`, dumpFile);
+      const dump = realRun(source.url, "dump", `${pgTarget(source.url).password}\n`, dir);
       expect(dump.error).toBeUndefined();
       expect(dump.stderr).toBe("");
       expect(dump.status).toBe(0);
+      const dumpFile = /^the dump is (\S+): set it as DUMP_FILE for STEP='restore'$/m.exec(
+        dump.stdout,
+      )?.[1];
+      expect(dumpFile, dump.stdout).toBeDefined();
 
-      const load = realRun(target.url, "restore", `${pgTarget(target.url).password}\n`, dumpFile);
+      const load = realRun(
+        target.url,
+        "restore",
+        `${pgTarget(target.url).password}\n`,
+        dumpFile ?? "",
+      );
       expect(load.error).toBeUndefined();
       expect(load.stderr).toBe("");
       expect(load.status).toBe(0);
@@ -3350,7 +3951,7 @@ describe("the logical restore's proof that pooled clients are gone", () => {
       "(https://neon.com/docs/connect/connection-pooling#connection-pooling-in-transaction-mode)",
       "an idle client holds no Postgres backend at all and gets one back for its next transaction",
       "POST /projects/{project_id}/endpoints/{endpoint_id}/restart",
-      "Check that the old password is refused on both endpoints, the direct host and the `-pooler` host.",
+      "Check that the old password is refused on both endpoints, the direct host and the `-pooler` host, with the record-bound block and `STEP='old-password'`, on the old cluster's record and the role.",
       "With the **new** password, after the restart, list every role that has a session again",
       "a count of 0 says nothing about pooled clients without the compute restart",
     ]) {
@@ -3359,7 +3960,7 @@ describe("the logical restore's proof that pooled clients are gone", () => {
     // The restart comes before the old-password check and the counts, which must see its result.
     const restart = section.indexOf("restart the old cluster's compute");
     expect(restart).toBeGreaterThan(-1);
-    expect(section.indexOf('psql "<password-free pooled URL>"')).toBeGreaterThan(restart);
+    expect(section.indexOf("`STEP='old-password'`", restart)).toBeGreaterThan(restart);
     expect(section.indexOf("SELECT pg_terminate_backend(pid)")).toBeGreaterThan(restart);
   });
 

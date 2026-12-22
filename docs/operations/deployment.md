@@ -429,11 +429,11 @@ reaches only deployments made after the change, so the web app is deployed again
    Choose the **old cluster's record** first, in the Neon console: the endpoint host of the
    production project (the direct host, not its `-pooler` form) and the name of the database the
    apps use, as the console shows them (not verified), never a host or a name read from a URL you
-   type. Every query of this step but one, and the dump, run through the record-bound block on it
+   type. Every query of this step, 3's check that the old password is refused, and the dump run
+   through the record-bound block on it
    ([Running psql on the recorded target](#running-psql-on-the-recorded-target)): `STEP='session'`
-   for the queries, `STEP='dump'` for the dump. The one that does not is 3's check that the old
-   password is refused: it deliberately runs psql on typed URLs, the direct and the `-pooler` one,
-   because it only has to fail.
+   for the queries, `STEP='old-password'` for 3's check and `STEP='dump'` for the dump. Nothing in
+   this step runs psql on a typed URL.
 
    Before 1, list every role that has a session, as the operator's role:
 
@@ -459,20 +459,23 @@ reaches only deployments made after the change, so the web app is deployed again
       an idle client holds no Postgres backend at all and gets one back for its next transaction,
       so no count of backends can show it gone; the restart drops direct and pooled clients alike.
    3. Check that the old password is refused on both endpoints, the direct host and the `-pooler`
-      host. Enter it without it reaching argv or the shell history; `<password-free direct URL>` and
-      `<password-free pooled URL>` are the old cluster's direct and pooled URLs without their
-      password:
-
-      ```bash
-      (
-        read -rs OLD_PGPASSWORD && [ -n "$OLD_PGPASSWORD" ] || { echo "no password read: stop" >&2; exit 1; }
-        PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free direct URL>" -X -c 'SELECT 1'
-        PGPASSWORD="$OLD_PGPASSWORD" psql "<password-free pooled URL>" -X -c 'SELECT 1'
-        unset OLD_PGPASSWORD
-      )
-      ```
-
-      Each psql must fail with a password authentication error.
+      host, with the record-bound block and `STEP='old-password'`, on the old cluster's record and
+      the role. Copy the old password from the apps' current `DATABASE_URL` secrets, the values the
+      writers use (the part between `:` and `@` of the URL, percent-decoded), never type it from
+      memory: Vercel shows the web app's value unless it is marked sensitive (not verified), and
+      Fly and GitHub secrets cannot be read back, so take theirs from the record they were set
+      from. The check proves only that the string you type is refused, not that it is the password
+      every writer holds. Type the old password first, then the new one: neither reaches argv, the
+      shell history or the output. The block derives the pooled host from `RECORD_HOST` as
+      `<first label>-pooler.<rest>` and first connects with the **new** password on both
+      endpoints: each must reach the recorded database, since a refusal on an endpoint the role
+      cannot reach proves nothing. Then it tries the old password on each, and it passes only when
+      the old password is refused on both with the server's refusal for the role,
+      `password authentication failed for user "<role>"`, in English, printing
+      `the old password is refused on the direct and the pooled endpoint`. It stops when the old
+      password connects, and on any other failure (a host name that does not resolve, a TLS error,
+      any other server error, the refusal in another language): such a failure says nothing about
+      the password.
    4. With the **new** password, after the restart, list every role that has a session again
       (in the record-bound block with `STEP='session'`, the password typed into it), with the query
       above: the same rule applies to its result.
@@ -494,9 +497,11 @@ reaches only deployments made after the change, so the web app is deployed again
    still holds it: find it before going on, with
    `SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`.
    If any of these checks cannot be shown, do not take the dump: stop here and follow **If you
-   stop** below. Take the dump with that block, `STEP='dump'` and `DUMP_FILE` set to a path
-   outside the checkout: it runs `pg_dump` on the connection built from the old cluster's record,
-   and only once `SELECT current_database()` returns the recorded database. **If you stop** checks
+   stop** below. Take the dump with that block, `STEP='dump'` and `DUMP_DIR` set to an
+   existing directory outside the checkout: it runs `pg_dump` on the connection built from the old
+   cluster's record, and only once `SELECT current_database()` returns the recorded database, into
+   a new private directory it creates under `DUMP_DIR`, and prints the dump's path, which
+   `STEP='restore'` takes as `DUMP_FILE`. **If you stop** checks
    the URLs it gives back against this record. When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it
    does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid
    and repeat step 4 before taking a new one. Then run the deploy-freeze block of step 1 again: it
@@ -608,6 +613,7 @@ URL, and do what the block printed.
 
    ```bash
    (
+     set +x
      set -o pipefail
      PAST_NO_RETURN='<no, yes or back>'
      RECORD_HOST='<recorded host>'
@@ -740,6 +746,7 @@ URL, and do what the block printed.
 
    ```bash
    (
+     set +x
      set -o pipefail
      RECORD_HOST='<recorded host>'
      RECORD_DB='<recorded database>'
@@ -822,6 +829,7 @@ URL, and do what the block printed.
 
    ```bash
    (
+     set +x
      set -o pipefail
      RECORD_HOST='<recorded host>'
      RECORD_DB='<recorded database>'
@@ -978,8 +986,8 @@ on `--force`.
 
 #### Passing the database password to psql
 
-The runbooks' commands (`psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f …`) and the checks in step 4
-above take a **password-free** `DATABASE_URL` (no `:password@` in it). A password inside the URL is
+The runbooks' commands (`psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f …`) take a
+**password-free** `DATABASE_URL` (no `:password@` in it). A password inside the URL is
 part of psql's argv and shows in `ps` for as long as psql runs. Put it in `PGPASSWORD` instead,
 typed so that it reaches neither argv nor the shell history, and unset it when done:
 
@@ -996,8 +1004,8 @@ block below, which also fixes where they connect.
 
 The logical restore's dump (step 4 of "Take the apps off", on the old cluster's record), its load,
 its runbooks (steps 2 to 4 of the [database docs](../database/index.md#identity-schema)), their
-checks, the session queries of step 4 and the operator's sessions of step 1 of "Bring them back" run
-only through this block, never on a typed URL; the same holds for `pg_dump` and `pg_restore`. libpq takes a
+checks, the session queries of step 4, the old-password check of step 4 and the operator's sessions
+of step 1 of "Bring them back" run only through this block, never on a typed URL; the same holds for `pg_dump` and `pg_restore`. libpq takes a
 connection setting from the URL first and, where the URL leaves one out, from a `PG*` variable
 (`PGPORT`, `PGHOSTADDR`, `PGSERVICE`, `PGOPTIONS`, …), and a query parameter of a typed URL can
 override its host and database. So the block builds the URL from the record alone,
@@ -1019,38 +1027,78 @@ system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/c
 on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL. The limit:
 the check proves that the server holds a certificate for the recorded host; that the recorded host
 is the right one rests on the record's own check against the Neon console. Set at its top the record, as the
-bring-back blocks take it, the role you connect as, `STEP` and, for the dump and the load,
-`DUMP_FILE`: `dump` writes the dump to `DUMP_FILE`, `restore` loads it from there, `3` runs the
-logical-restore runbook, `4` the reset-token runbook and then the session runbook, stopping at the
-first that fails, and `session` opens an interactive psql for the queries of step 4, the checks of 3
-and 4 and the session counts of step 1. `dump` runs
+bring-back blocks take it, the role you connect as, `STEP`, `DUMP_DIR` for the dump and `DUMP_FILE`
+for the load: `dump` writes the dump under `DUMP_DIR`, `restore` loads it from `DUMP_FILE`, `3`
+runs the logical-restore runbook, `4` the reset-token runbook and then the session runbook,
+stopping at the first that fails, `session` opens an interactive psql for the queries of step 4,
+the checks of 3 and 4 and the session counts of step 1, and `old-password` runs step 4's check
+that the old password is refused. `dump` runs
 `pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL"`
 and `restore` runs
 `pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE"`,
 each with the password in `PGPASSWORD`, never in argv. These two command lines are conservative and
 not verified against Neon: `--no-owner` and `--no-privileges` leave out the old cluster's owners and
 grants, which the new one need not have, and `--single-transaction` with `--exit-on-error` makes a
-load that fails leave nothing behind. `DUMP_FILE` is an absolute path outside the checkout: the dump
-holds every row, password hashes included. Only `dump` and `restore` read it. `dump` and `restore`
-stop before they read the password unless `DUMP_FILE` starts with `/`, holds no control character
-and is not under the current directory, the recovery checkout's root: a value starting with `-`
-would reach pg_restore as an option, where a later `--dbname=` would take the load away from the
-record, and the `--` before `"$DUMP_FILE"` ends pg_restore's options as well. `dump`
-also stops when `DUMP_FILE` already exists, so it overwrites nothing, and sets `umask 077` before
-`pg_dump`, so only your user can read the file it writes. Delete the dump (`rm -- "$DUMP_FILE"`)
-once the restore is verified, when the apps run on the new cluster.
+load that fails leave nothing behind. The dump holds every row, password hashes included, so it is
+kept outside the checkout. `dump` takes `DUMP_DIR`, an existing directory outside the checkout, and
+`restore` takes `DUMP_FILE`, the dump's path; each stops before it reads the password unless that
+path starts with `/`, holds no control character and no `..` component, names an existing
+directory (for `restore`, the file's directory) and, once `cd -P` and `pwd -P` have resolved
+every link in it, is neither the current directory, the recovery checkout's root, nor under it,
+compared by identity (`-ef`) on each directory up to `/`, so another name of the checkout does not
+hide it (the tests cover a symbolic link, a junction on Windows; another name such as a bind mount
+of the checkout is not tested): a value starting with `-` would reach pg_restore as an option, where a later `--dbname=`
+would take the load away from the record, and the `--` before `"$DUMP_FILE"` ends pg_restore's
+options as well; a path compared as typed could still reach the checkout through `..` or a
+symbolic link. `dump` also stops before it reads the password unless your user owns `DUMP_DIR`
+(`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can
+write there could swap the dump's directory for their own. Git Bash on Windows maps no POSIX mode
+onto NTFS: every directory reads as owned by you and `drwxr-xr-x`, so there the check refuses
+nothing, and it holds on Linux and macOS only; the ownership half is not tested, since a test
+cannot make a directory another user owns. `restore` also stops before it reads the password
+when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not
+match `ticketarena-dump.*`, the template of the directories `dump` makes. `dump` sets `umask 077`,
+creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and
+has `pg_dump` write `identity.dump` into it, so it overwrites nothing and only your user can read
+the dump; it stops unless `pg_dump` left a regular file there, not a link, and then prints the
+dump's path, which `restore` takes as `DUMP_FILE`, and the dump's cleanup command,
+`rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for
+bash. The directory is made only after the probe, right before `pg_dump` opens the file, so
+nothing can be put in its place between the check and the write. Once the restore is verified,
+when the apps run on the new cluster, delete the dump with that printed command: it removes the
+one file and its then empty directory, and nothing else.
+`old-password` reads the old password and then the new one, both with `IFS= read -rs`, and first
+connects with the new one on the record's direct host and on its `-pooler` host,
+`<first label>-pooler.<rest>`, as the web block derives it: each must return the recorded database.
+Only then does it try the old password on each, with psql's error captured and never printed, and
+it passes only when both fail with the server's refusal for the block's role,
+`password authentication failed for user "$DB_ROLE"`; it stops when the old password connects and
+on any other failure, a host name that does not resolve, a TLS error or any other server error among
+them. Such a failure says nothing about the password, and on an endpoint the new password cannot
+reach, a refusal would prove nothing either. psql's error carries no SQLSTATE, so the block matches
+the English text of the server's message: a server that sends it localized makes the block stop,
+and the match is not verified against Neon's proxy or its pooler. Under password authentication
+Postgres refuses a role that does not exist with the same message, so the refusal cannot rule out a
+wrong role: the new password's connection as that role on both endpoints is what does. The check
+proves only that the string typed as the old password is refused; step 4 says where to copy it
+from. It prints
+`the old password is refused on the direct and the pooled endpoint` when the check passes.
 A placeholder left in or an empty value stops it before it reads the password. A record value or role
 holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the
 password. Run it from the
 recovery checkout's root, so the runbooks' paths resolve; it runs in a subshell, so neither the
-password nor the dropped variables leave it.
+password nor the dropped variables leave it. Its first command is `set +x`, as in the bring-back
+blocks, so a shell that traces commands (`set -x`) does not print a password or a URL the block
+expands.
 
 ```bash
 (
+  set +x
   RECORD_HOST='<recorded host>'
   RECORD_DB='<recorded database>'
   DB_ROLE='<role>'
-  STEP='<dump, restore, 3, 4 or session>'
+  STEP='<dump, restore, 3, 4, session or old-password>'
+  DUMP_DIR='<dump directory>'
   DUMP_FILE='<dump file>'
   for value in "$RECORD_HOST" "$RECORD_DB" "$DB_ROLE"; do
     case "$value" in
@@ -1061,20 +1109,57 @@ password nor the dropped variables leave it.
   done
   case "$STEP" in
     dump|restore)
-      case "$DUMP_FILE" in
-        ''|*'<'*|*'>'*) echo "DUMP_FILE is empty or a placeholder: stop" >&2; exit 1 ;;
-        *[[:cntrl:]]*) echo "DUMP_FILE holds a control character: stop" >&2; exit 1 ;;
+      if [ "$STEP" = dump ]; then name=DUMP_DIR path=$DUMP_DIR; else name=DUMP_FILE path=$DUMP_FILE; fi
+      case "$path" in
+        ''|*'<'*|*'>'*) echo "$name is empty or a placeholder: stop" >&2; exit 1 ;;
+        *[[:cntrl:]]*) echo "$name holds a control character: stop" >&2; exit 1 ;;
         /*) ;;
-        *) echo "DUMP_FILE is not an absolute path: stop" >&2; exit 1 ;;
+        *) echo "$name is not an absolute path: stop" >&2; exit 1 ;;
       esac
-      case "$DUMP_FILE" in
-        "$PWD"/*) echo "DUMP_FILE is under the current directory, the checkout: stop" >&2; exit 1 ;;
+      case "/$path/" in
+        */../*) echo "$name holds a .. component: stop" >&2; exit 1 ;;
       esac
-      if [ "$STEP" = dump ] && { [ -e "$DUMP_FILE" ] || [ -L "$DUMP_FILE" ]; }; then
-        echo "DUMP_FILE already exists, and dump overwrites nothing: stop" >&2; exit 1
+      if [ "$STEP" = dump ]; then
+        parent=$path
+        [ -d "$parent" ] || { echo "DUMP_DIR is not an existing directory: stop" >&2; exit 1; }
+      else
+        case "$path" in */) echo "DUMP_FILE ends in /: stop" >&2; exit 1 ;; esac
+        parent=${path%/*}/
+        [ -d "$parent" ] || { echo "DUMP_FILE is not in an existing directory: stop" >&2; exit 1; }
+      fi
+      resolved=$(cd -P -- "$parent" && pwd -P) || { echo "$name cannot be resolved: stop" >&2; exit 1; }
+      # Typed text proves nothing about where a path lands, and one directory can have several
+      # names (a link, a mount): each directory up to / is compared with the checkout by identity.
+      dir=$resolved
+      while :; do
+        if [ "$dir" -ef . ]; then
+          echo "$name lies in the checkout once links are resolved: stop" >&2; exit 1
+        fi
+        [ "$dir" = / ] && break
+        dir=${dir%/*}
+        [ -n "$dir" ] || dir=/
+      done
+      if [ "$STEP" = dump ]; then
+        # Whoever else may write to DUMP_DIR could swap the dump's directory for their own. Git
+        # Bash's mode bits are synthetic (always drwxr-xr-x), so this holds on Linux and macOS only.
+        [ -O "$resolved" ] || { echo "DUMP_DIR is not owned by your user: stop" >&2; exit 1; }
+        writable=$(find "$resolved" -maxdepth 0 \( -perm -020 -o -perm -002 \)) ||
+          { echo "cannot read the mode of DUMP_DIR: stop" >&2; exit 1; }
+        [ -z "$writable" ] || { echo "DUMP_DIR is writable by group or others: stop" >&2; exit 1; }
+      else
+        case "${resolved##*/}" in
+          ticketarena-dump.*) ;;
+          *) echo "DUMP_FILE is not in a ticketarena-dump.* directory dump made: stop" >&2; exit 1 ;;
+        esac
+        [ ! -L "$path" ] || { echo "DUMP_FILE is a symbolic link: stop" >&2; exit 1; }
       fi ;;
     3|4|session) ;;
-    *) echo "STEP is neither dump, restore, 3, 4 nor session: stop" >&2; exit 1 ;;
+    old-password)
+      case "$RECORD_HOST" in
+        *.*) ;;
+        *) echo "RECORD_HOST has no domain to derive its -pooler host from: stop" >&2; exit 1 ;;
+      esac ;;
+    *) echo "STEP is neither dump, restore, 3, 4, session nor old-password: stop" >&2; exit 1 ;;
   esac
   exported=$(compgen -e) || { echo "cannot list the exported variables: stop" >&2; exit 1; }
   while IFS= read -r name; do
@@ -1084,6 +1169,9 @@ password nor the dropped variables leave it.
   while IFS= read -r name; do
     case "$name" in PG*) echo "$name is still exported, so it may be readonly: stop" >&2; exit 1 ;; esac
   done <<< "$exported"
+  if [ "$STEP" = old-password ]; then
+    IFS= read -rs OLD_PASSWORD && [ -n "$OLD_PASSWORD" ] || { echo "no old password read: stop" >&2; exit 1; }
+  fi
   IFS= read -rs PGPASSWORD && [ -n "$PGPASSWORD" ] || { echo "no password read: stop" >&2; exit 1; }
   export PGPASSWORD
   DATABASE_URL="postgresql://$DB_ROLE@$RECORD_HOST/$RECORD_DB?sslmode=verify-full&sslrootcert=system"
@@ -1095,8 +1183,16 @@ password nor the dropped variables leave it.
   case "$STEP" in
     dump)
       umask 077
+      dump_dir=$(mktemp -d "$resolved/ticketarena-dump.XXXXXXXX") ||
+        { echo "cannot create a new directory in DUMP_DIR: stop" >&2; exit 1; }
+      DUMP_FILE="$dump_dir/identity.dump"
       pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL" ||
-        { echo "pg_dump failed: stop, this dump is not valid" >&2; exit 1; } ;;
+        { echo "pg_dump failed: stop, this dump is not valid: delete $dump_dir" >&2; exit 1; }
+      [ -f "$DUMP_FILE" ] && [ ! -L "$DUMP_FILE" ] ||
+        { echo "the dump is not a regular file: stop, this dump is not valid: delete $dump_dir" >&2; exit 1; }
+      quote="'\\''"
+      echo "the dump is $DUMP_FILE: set it as DUMP_FILE for STEP='restore'"
+      echo "the dump's cleanup, once the restore is verified: rm -- '${DUMP_FILE//\'/$quote}' && rmdir -- '${dump_dir//\'/$quote}'" ;;
     restore)
       pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE" ||
         { echo "pg_restore failed: stop" >&2; exit 1; } ;;
@@ -1110,6 +1206,28 @@ password nor the dropped variables leave it.
         { echo "the session runbook failed: stop" >&2; exit 1; } ;;
     session)
       psql "$DATABASE_URL" -X ;;
+    old-password)
+      # A refusal counts only where the new password reaches the record: on an endpoint the role
+      # cannot reach at all, the old password's failure would prove nothing.
+      POOLED_URL="postgresql://$DB_ROLE@${RECORD_HOST%%.*}-pooler.${RECORD_HOST#*.}/$RECORD_DB?sslmode=verify-full&sslrootcert=system"
+      connected=$(psql "$POOLED_URL" -X -A -t -v ON_ERROR_STOP=1 -c 'SELECT current_database()') ||
+        { echo "the new password does not connect on the pooled endpoint: stop" >&2; exit 1; }
+      if [ "$connected" != "$RECORD_DB" ]; then
+        echo "the pooled endpoint reached another database than RECORD_DB: stop" >&2; exit 1
+      fi
+      for endpoint in direct pooled; do
+        if [ "$endpoint" = direct ]; then url=$DATABASE_URL; else url=$POOLED_URL; fi
+        # stderr only, into a variable: psql's message names the reason and never the password.
+        if refusal=$(PGPASSWORD="$OLD_PASSWORD" psql "$url" -X -v ON_ERROR_STOP=1 -c 'select 1' 2>&1 >/dev/null); then
+          echo "the old password still connects on the $endpoint endpoint: stop, an app writer may still be connected" >&2; exit 1
+        fi
+        # psql prints no SQLSTATE here: only the server's English refusal for this role counts.
+        case "$refusal" in
+          *"password authentication failed for user \"$DB_ROLE\""*) ;;
+          *) echo "the old password failed on the $endpoint endpoint for another reason than a refused password: stop" >&2; exit 1 ;;
+        esac
+      done
+      echo "the old password is refused on the direct and the pooled endpoint" ;;
   esac
 )
 ```
@@ -1124,6 +1242,20 @@ reaches the recorded database, and run `dump` and then `restore` through real `p
 `pg_restore` from one fixture database into an empty one (`the record-bound psql block`,
 `packages/db/src/logical-restore-runbook.test.ts`). The tests also run it with stubbed tools under a
 parent `IFS` of `G` and of the empty string. They run `dump` and `restore` with a
-`DUMP_FILE` of `--dbname=postgresql://other/x`, of `-x`, relative, holding a newline or a tab, or under
-the current directory, and `dump` with one that exists: each stops before psql, pg_dump or pg_restore
-runs, and the stubbed pg_dump sees `umask` 0077.
+`DUMP_DIR` or `DUMP_FILE` of `--dbname=postgresql://other/x`, of `-x`, relative, holding a newline
+or a tab, in the checkout, reaching it through `..` or through a linked directory (a junction on
+Windows), or in a directory that does not exist: each stops before psql, pg_dump or pg_restore runs.
+Two dumps into one `DUMP_DIR` land in two new directories, and the stubbed pg_dump sees `umask`
+0077. They run `restore` with a `DUMP_FILE` outside a `ticketarena-dump.*` directory, a symbolic
+link (a junction on Windows) or a path ending in `/`, and `dump` with a pg_dump stub that leaves a
+directory or a link where the dump should be: each stops. `dump` refuses a `DUMP_DIR` that its group
+or others may write to on Linux, and the test asserts that Git Bash accepts it; the cleanup command
+it prints, for a `DUMP_DIR` holding a quote and a space, removes the dump and its directory and
+nothing else. They run `old-password` with a psql stub that answers by password and endpoint, with
+psql's error text and no SQLSTATE: it passes only when the new password reaches the record on both
+endpoints and the old one is refused for the role on both, and stops when the new password fails
+on either, when the old one connects, and when the old one fails for a host name, a TLS error,
+another server error, a `28P01` inside a role name (`too many connections for role "app28P01"`) or
+the refusal in German; under a parent `IFS` of `G` both passwords keep their `G`. Under a parent
+`set -x`, neither the record-bound block nor a bring-back block prints a password or the URL to
+stderr.

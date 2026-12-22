@@ -111,24 +111,41 @@ goes into the chat, the repository or the record.
 3. **First pass: abandon it.** Take the apps off up to and including the old-password check, then
    follow "If you stop". Both apps must work again on the old cluster with the new password.
 4. **Second pass: complete it.**
-   1. Freeze deploys and stop the worker (steps 1 and 2 of "Take the apps off"). While the web app
-      still runs, request a password reset and note the id of its
-      `user.password_reset_request_received` event. It is made only now because the worker that the
-      first pass started again would have decided an earlier one. Then take the web app off and
-      prove that every writer has stopped.
-   2. Right before the dump, check that this id has no row in
+   1. Freeze deploys (step 1 of "Take the apps off"). Then make what the runbooks must change, after
+      every password change of this pass, since a change or a reset invalidates the user's links:
+      - keep one account signed in, and note the id of its session;
+      - with the worker still running, request a reset for the first account, read its link and do
+        **not** open it. Note its token's id, which is the id of its
+        `user.password_reset_request_received` event. The link expires 30 minutes after the request,
+        so have every later command ready before asking for it.
+   2. Stop the worker (step 2). While the web app still runs, request a reset for the second account
+      and note the id of its event. It is made only now because a running worker would decide it.
+      Then take the web app off and prove that every writer has stopped.
+   3. Right before the dump, check that the second account's id has no row in
       `identity.password_reset_request_decisions` and none in `identity.password_reset_tokens`, and
       record the row count of every table. Take the dump.
-   3. Right after `pg_restore`, before any runbook, count every table of the new cluster: each count
+   4. Right after `pg_restore`, before any runbook, count every table of the new cluster: each count
       must equal the recorded one.
-   4. Run the runbooks and their checks. The noted id must now have an `expired` decision and no
-      token. The logical-restore runbook adds exactly one decision per request that had neither, and
-      no table changes its row count otherwise.
-   5. Bring back the worker, the web app and Deploy.
-5. **Check.** Old sessions and old reset links are refused and the noted request sent no link;
-   sign-in, a password change, a new reset with its link, sign out everywhere and a purchase by a
-   confirmed account work; the old cluster receives no connection. Row counts are not compared here:
-   the running apps write rows of their own.
+   5. Run the logical-restore runbook (`STEP='3'`) and its check. The second account's id must now
+      have an `expired` decision and no token. The runbook adds exactly one decision per request that
+      had neither, and no table changes its row count otherwise.
+   6. Right before `STEP='4'`, check on the new cluster that both noted rows are still usable:
+
+      ```sql
+      SELECT (SELECT count(*) FROM "identity"."password_reset_tokens" WHERE "id" = '<token id>' AND "usedAt" IS NULL AND "invalidatedAt" IS NULL AND "expiresAt" > now()) AS usable_link, (SELECT count(*) FROM "identity"."user_sessions" WHERE "id" = '<session id>' AND "revokedAt" IS NULL AND "expiresAt" > now()) AS live_session;
+      ```
+
+      Both must be 1. If the link has expired by then, its invalidation was not tested and is not
+      recorded as passed: nothing has started on the new cluster yet, so follow "If you stop", empty
+      the new database and repeat this pass.
+   7. Run `STEP='4'` and its checks. The noted token's `invalidatedAt` and the noted session's
+      `revokedAt` must now be set, both `NULL` a moment before. These two values are the proof: once
+      the apps are back, the link may be refused only because its 30 minutes are over.
+   8. Bring back the worker, the web app and Deploy.
+5. **Check.** The noted link and the kept session are refused, and the second account's request sent
+   no link; sign-in, a password change, a new reset with its link, sign out everywhere and a purchase
+   by a confirmed account work; the old cluster receives no connection. Row counts are not compared
+   here: the running apps write rows of their own.
 6. **Tear down** on the same day: remove the GitHub secrets, then delete the Vercel project, both Fly
    apps with the volume, the Upstash database, both Neon projects, the dump and the Codespace. Check
    each provider's usage page.

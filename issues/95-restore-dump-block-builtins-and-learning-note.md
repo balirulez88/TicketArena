@@ -11,10 +11,10 @@ builtins through `builtin` and the programs through `command`, as it already doe
 **Status:** ready-for-agent
 
 - [ ] With shell functions named `cd`, `pwd` and `printf` exported into the block's shell, `dump` and
-      `restore` resolve `DUMP_DIR` and `DUMP_FILE` as they do without them and never call the functions
+  `restore` resolve `DUMP_DIR` and `DUMP_FILE` as they do without them and never call the functions
 - [ ] With shell functions named `find` and `mktemp` exported into the block's shell, `dump` still
-      refuses a directory that others can write to, and creates its private directory with the real
-      `mktemp`
+  refuses a directory that others can write to, and creates its private directory with the real
+  `mktemp`
 - [ ] A directory name that ends in a newline still stops `dump` and `restore`
 
 **Documentation deliverable (reviewed, not test-verified):** the learning note

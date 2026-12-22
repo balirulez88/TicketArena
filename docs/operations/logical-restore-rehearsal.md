@@ -31,25 +31,32 @@ and the runbook is corrected where it was wrong.
 | 11  | Whether a run of a disabled workflow can be re-run                                                                   | one `gh run rerun` before the freeze is relied on, while nothing is taken off |
 | 12  | argon2 loads on Vercel, and password reset, password change and sign out everywhere work before and after the switch | the test account, in a browser                                                |
 
-There is no mail provider and no deployment may enable the mock mailbox, so a reset mail cannot be
-read on staging. For row 12 the operator requests a reset and checks in the database that the
-request was decided; redeeming a link stays covered by the local tests.
+There is no mail provider, and no deployment may enable the mock mailbox. The operator reads the
+confirmation and reset links of the invented accounts from the staging database instead, through the
+record-bound block with `STEP='session'`:
+
+```sql
+SELECT "createdAt", "eventType", payload #>> '{payload,email}' AS email, payload #>> '{payload,link}' AS link FROM "identity"."outbox_events" WHERE "eventType" IN ('user.verification_requested', 'user.password_reset_requested') ORDER BY "createdAt" DESC LIMIT 10;
+```
+
+Each link is opened on the staging site as its recipient would open it. A link carries a usable
+token, so it goes into no record and no chat.
 
 ## Resources
 
 All of them are new, hold only the seeded demo catalog and invented accounts, and are deleted at the
 end. Region: Frankfurt.
 
-| Resource                                | Size                                              | Why this one                                                                                                                                                      |
-| --------------------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Neon project `ticketarena-staging`      | Free plan, Postgres 17, compute fixed at 0.25 CU  | the old cluster                                                                                                                                                   |
-| Neon project `ticketarena-staging-new`  | the same                                          | the new cluster. A second project rather than a branch: a branch starts as a copy of the old data and shares its project, so it would not show a move to a new cluster |
-| Upstash Redis database                  | Free plan                                         | the account may hold only one free database                                                                                                                       |
-| Fly app `ticketarena-nats`              | shared-cpu-1x 256 MB, 1 GB volume                 | as `infra/fly/nats/fly.toml`                                                                                                                                      |
-| Fly app `ticketarena-worker`            | shared-cpu-1x 512 MB                              | as `infra/fly/worker/fly.toml`                                                                                                                                    |
-| Vercel project `ticketarena-staging`    | Hobby plan                                        | its own **Production** environment is used, not a Preview: the runbook's commands are `--prod`, and a Preview would test other commands                           |
-| GitHub Codespace on this repository     | 2 cores                                           | the dump refuses Windows and WSL by design, and the maintainer's machine is Windows. If its kernel or ACLs make the block refuse, stop and choose another native Linux |
-| GitHub Actions secrets                  | the five of the [setup runbook](deployment.md#one-time-setup-runbook), step 7 | step 3 of "Bring them back" and the freeze need a Deploy workflow that really deploys                                                             |
+| Resource                               | Size                                                                          | Why this one                                                                                                                                                           |
+| -------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Neon project `ticketarena-staging`     | Free plan, Postgres 17, compute fixed at 0.25 CU                              | the old cluster                                                                                                                                                        |
+| Neon project `ticketarena-staging-new` | the same                                                                      | the new cluster. A second project rather than a branch: a branch starts as a copy of the old data and shares its project, so it would not show a move to a new cluster |
+| Upstash Redis database                 | Free plan                                                                     | the account may hold only one free database                                                                                                                            |
+| Fly app `ticketarena-nats`             | shared-cpu-1x 256 MB, 1 GB volume                                             | as `infra/fly/nats/fly.toml`                                                                                                                                           |
+| Fly app `ticketarena-worker`           | shared-cpu-1x 512 MB                                                          | as `infra/fly/worker/fly.toml`                                                                                                                                         |
+| Vercel project `ticketarena-staging`   | Hobby plan                                                                    | its own **Production** environment is used, not a Preview: the runbook's commands are `--prod`, and a Preview would test other commands                                |
+| GitHub Codespace on this repository    | 2 cores                                                                       | the dump refuses Windows and WSL by design, and the maintainer's machine is Windows. If its kernel or ACLs make the block refuse, stop and choose another native Linux |
+| GitHub Actions secrets                 | the five of the [setup runbook](deployment.md#one-time-setup-runbook), step 7 | step 3 of "Bring them back" and the freeze need a Deploy workflow that really deploys                                                                                  |
 
 The Fly apps keep the names in the repository because `deploy.yml` and the runbook's blocks use
 them; no production exists that they could collide with. **While the GitHub secrets are set, every
@@ -60,13 +67,13 @@ removed at the end.
 
 Prices as published on 2026-12-22.
 
-| Provider          | For one day                                                                                                                                        | Expected |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| Neon              | 0.25 CU for 24 h is 6 CU-hours per project; the Free plan includes 100 per project and needs no card                                               | $0       |
-| Upstash           | the Free plan includes 500,000 commands a month and blocks above it; without a card it cannot charge                                               | $0       |
-| Vercel            | Hobby has no paid overage: it stops at its limits                                                                                                | $0       |
-| GitHub Codespaces | the Free account's monthly quota is 120 hours of compute, counted per core on larger machines; without a payment method it blocks and never charges | $0       |
-| Fly.io            | both machines and the volume are about $6 a month at the listed US prices, somewhat more in Frankfurt, so about $0.25 a day                       | $0 within the monthly $5 allowance |
+| Provider          | For one day                                                                                                                                         | Expected                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| Neon              | 0.25 CU for 24 h is 6 CU-hours per project; the Free plan includes 100 per project and needs no card                                                | $0                                 |
+| Upstash           | the Free plan includes 500,000 commands a month and blocks above it; without a card it cannot charge                                                | $0                                 |
+| Vercel            | Hobby has no paid overage: it stops at its limits                                                                                                   | $0                                 |
+| GitHub Codespaces | the Free account's monthly quota is 120 hours of compute, counted per core on larger machines; without a payment method it blocks and never charges | $0                                 |
+| Fly.io            | both machines and the volume are about $6 a month at the listed US prices, somewhat more in Frankfurt, so about $0.25 a day                         | $0 within the monthly $5 allowance |
 
 **Upstash limits how long the worker may run.** Measured locally on 2026-12-22, an idle worker sends
 about 3 Lua script calls a second to Redis, and those scripts run about 17 more commands. Upstash's
@@ -98,16 +105,30 @@ goes into the chat, the repository or the record.
    the Codespace check that `uname -r` does not name Microsoft and that `psql`, `pg_dump` and
    `pg_restore` are version 17, and sign `gh` in as a maintainer: the Codespace's own token cannot
    disable a workflow or set a secret. Use a dump directory under the home directory.
-2. **Baseline.** Buy a ticket, register two accounts, change one password, request a reset, sign out
-   everywhere. Record the row count of every table, and leave one reset request undecided by sending
-   it while the worker is stopped, so the restore runbook has something to decide.
+2. **Baseline.** Register two accounts and confirm both with their links, so that a purchase works
+   whether or not the deployed commit already requires a confirmed account (ticket 89). Sign in, buy
+   a ticket, change one password, reset the other with its link, and sign out everywhere.
 3. **First pass: abandon it.** Take the apps off up to and including the old-password check, then
    follow "If you stop". Both apps must work again on the old cluster with the new password.
-4. **Second pass: complete it.** Take the apps off, dump, load into the new cluster, run the
-   runbooks and their checks, then bring back the worker, the web app and Deploy.
-5. **Check.** Row counts match the dump; the undecided request is `expired`; old sessions and old
-   reset links are refused; sign-in, password change, sign out everywhere and a purchase work; the
-   old cluster receives no connection.
+4. **Second pass: complete it.**
+   1. Freeze deploys and stop the worker (steps 1 and 2 of "Take the apps off"). While the web app
+      still runs, request a password reset and note the id of its
+      `user.password_reset_request_received` event. It is made only now because the worker that the
+      first pass started again would have decided an earlier one. Then take the web app off and
+      prove that every writer has stopped.
+   2. Right before the dump, check that this id has no row in
+      `identity.password_reset_request_decisions` and none in `identity.password_reset_tokens`, and
+      record the row count of every table. Take the dump.
+   3. Right after `pg_restore`, before any runbook, count every table of the new cluster: each count
+      must equal the recorded one.
+   4. Run the runbooks and their checks. The noted id must now have an `expired` decision and no
+      token. The logical-restore runbook adds exactly one decision per request that had neither, and
+      no table changes its row count otherwise.
+   5. Bring back the worker, the web app and Deploy.
+5. **Check.** Old sessions and old reset links are refused and the noted request sent no link;
+   sign-in, a password change, a new reset with its link, sign out everywhere and a purchase by a
+   confirmed account work; the old cluster receives no connection. Row counts are not compared here:
+   the running apps write rows of their own.
 6. **Tear down** on the same day: remove the GitHub secrets, then delete the Vercel project, both Fly
    apps with the volume, the Upstash database, both Neon projects, the dump and the Codespace. Check
    each provider's usage page.

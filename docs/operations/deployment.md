@@ -1016,111 +1016,124 @@ block below, which also fixes where they connect.
 The logical restore's dump (step 4 of "Take the apps off", on the old cluster's record), its load,
 its runbooks (steps 2 to 4 of the [database docs](../database/index.md#identity-schema)), their
 checks, the session queries of step 4, the old-password check of step 4 and the operator's sessions
-of step 1 of "Bring them back" run only through this block, never on a typed URL; the same holds for `pg_dump` and `pg_restore`. libpq takes a
-connection setting from the URL first and, where the URL leaves one out, from a `PG*` variable
-(`PGPORT`, `PGHOSTADDR`, `PGSERVICE`, `PGOPTIONS`, …), and a query parameter of a typed URL can
-override its host and database. So the block builds the URL from the record alone,
-`postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`, drops every exported
-`PG*` variable of the shell before it reads the password into `PGPASSWORD`, stops if `compgen -e`
-still lists a `PG*` name afterwards (`unset` cannot drop a readonly variable, and its failure does
-not stop the block), and asks psql for
-`SELECT current_database()` first: it runs anything else only when that returns the recorded
-database, and stops on any difference or failure. The block reads the list of `compgen -e` one name
-per line (`while IFS= read -r name`) and the password with `IFS= read -rs`, so neither the clearing,
-its re-check nor the password depends on the caller's `IFS`. psql's URL asks for
+of step 1 of "Bring them back" run only through this block, never on a typed URL; the same holds for
+`pg_dump` and `pg_restore`. libpq takes a connection setting from the URL first and, where the URL
+leaves one out, from a `PG*` variable (`PGPORT`, `PGHOSTADDR`, `PGSERVICE`, `PGOPTIONS`, …), and a
+query parameter of a typed URL can override its host and database. So the block builds the URL from
+the record alone, `postgresql://<role>@<recorded host>/<recorded
+database>?sslmode=verify-full&sslrootcert=system`, drops every exported `PG*` variable of the shell
+before it reads the password into `PGPASSWORD`, stops if `compgen -e` still lists a `PG*` name
+afterwards (`unset` cannot drop a readonly variable, and its failure does not stop the block), and
+asks psql for `SELECT current_database()` first: it runs anything else only when that returns the
+recorded database, and stops on any difference or failure. The block reads the list of `compgen -e`
+one name per line (`while IFS= read -r name`) and the password with `IFS= read -rs`, so neither the
+clearing, its re-check nor the password depends on the caller's `IFS`. psql's URL asks for
 `sslmode=verify-full&sslrootcert=system`: libpq then checks that the server's certificate is signed
 by a CA the system trusts and names the recorded host, where `sslmode=require` encrypts but accepts
-any certificate. `sslrootcert=system` needs psql, pg_dump, pg_restore and libpq 16 or newer
-(`psql --version`, `pg_dump --version`, `pg_restore --version`); an older libpq takes `system` for a
-file name, finds no such file and refuses to connect, so the block stops at the probe. With an older
-one, replace `sslrootcert=system` in the block with the path of the
-system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt`
-on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL. The limit:
-the check proves that the server holds a certificate for the recorded host; that the recorded host
-is the right one rests on the record's own check against the Neon console. Set at its top the record, as the
-bring-back blocks take it, the role you connect as, `STEP`, `DUMP_DIR` for the dump and `DUMP_FILE`
-for the load: `dump` writes the dump under `DUMP_DIR`, `restore` loads it from `DUMP_FILE`, `3`
-runs the logical-restore runbook, `4` the reset-token runbook and then the session runbook,
-stopping at the first that fails, `session` opens an interactive psql for the queries of step 4,
-the checks of 3 and 4 and the session counts of step 1, and `old-password` runs step 4's check
-that the old password is refused. `dump` runs
-`pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL"`
-and `restore` runs
-`pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE"`,
-each with the password in `PGPASSWORD`, never in argv. These two command lines are conservative and
-not verified against Neon: `--no-owner` and `--no-privileges` leave out the old cluster's owners and
-grants, which the new one need not have, and `--single-transaction` with `--exit-on-error` makes a
-load that fails leave nothing behind. The dump holds every row, password hashes included, so it is
-kept outside the checkout. `dump` takes `DUMP_DIR`, an existing directory outside the checkout, and
-`restore` takes `DUMP_FILE`, the dump's path; each stops before it reads the password unless that
-path starts with `/`, holds no control character and no `..` component, names an existing
-directory (for `restore`, the file's directory) and, once `cd -P` and `pwd -P` have resolved
-every link in it, is neither the current directory, the recovery checkout's root, nor under it,
-compared by identity (`-ef`) on each directory up to `/`, so another name of the checkout does not
-hide it (the tests cover a symbolic link, a junction on Windows; another name such as a bind mount
-of the checkout is not tested): a value starting with `-` would reach pg_restore as an option, where a later `--dbname=`
-would take the load away from the record, and the `--` before `"$DUMP_FILE"` ends pg_restore's
-options as well; a path compared as typed could still reach the checkout through `..` or a
-symbolic link. `dump` also stops before it reads the password unless your user owns `DUMP_DIR`
-(`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can
-write there could swap the dump's directory for their own. `dump` runs only where these checks and
-`umask 077` mean something: unless `command uname -s` prints `Linux` or `Darwin`, it stops before
-it reads the password, so a Windows shell (Git Bash, Cygwin, or MSYS2's `MINGW*`, `MSYS*`,
-`UCRT64*` and `CLANG*` shells), an empty answer and any other platform are refused. On Windows the
-owner and mode checks are synthetic, every directory reading as owned by you and `drwxr-xr-x`, and
-`umask 077` does not limit the NTFS permissions that the new directory and the file native
-`pg_dump.exe` creates inherit, so another local account could read the dump. Under WSL `uname -s`
-prints `Linux`, so when `command uname -r` holds `microsoft` or `Microsoft`, `WSL_DISTRO_NAME` is
-set, or `/proc/sys/fs/binfmt_misc/WSLInterop` exists, `dump` stops there too,
-before it reads the password, whatever `DUMP_DIR` is: a Windows drive can be mounted anywhere under
-WSL, not only under its automount root, and a resolved path does not show which filesystem lies
-under it, so the block cannot verify that the dump stays private there. The detection relies on
-these three signals only: on a custom kernel or setup that shows none of them, telling WSL apart is
-the operator's responsibility. Take the dump from native
-Linux or macOS. `command` keeps a shell function or alias
-named `uname` from changing the check. The block runs in a fork of your shell, so the functions and
-aliases it inherits for `psql`, `pg_dump` and the other tools are your own environment, not a trust
-boundary. `restore` and the other modes run on Windows and under WSL too: they only read. The ownership half of the check is not tested, since a test cannot
-make a directory another user owns. `restore` also stops before it reads the password
-when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not
-match `ticketarena-dump.*`, the template of the directories `dump` makes. `dump` sets `umask 077`,
-creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and
-has `pg_dump` write `identity.dump` into it, so it overwrites nothing and, on a local POSIX
-filesystem only, keeps the dump private to your user. `DUMP_DIR` must not be on a network share
-(SMB or NFS), a VM shared folder or a bind mount from another host: the block cannot detect these,
-since their mount options can make the owner and the mode look private. `dump` stops unless `pg_dump` left a regular file there, not a link, and then prints the
-dump's path, which `restore` takes as `DUMP_FILE`, and the dump's cleanup command,
-`rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for
-bash. The directory is made only after the probe, right before `pg_dump` opens the file, so
-nothing can be put in its place between the check and the write. Once the restore is verified,
-when the apps run on the new cluster, delete the dump with that printed command: it removes the
-one file and its then empty directory, and nothing else.
-`old-password` reads the old password and then the new one, both with `IFS= read -rs`, and first
-connects with the new one on the record's direct host and on its `-pooler` host,
-`<first label>-pooler.<rest>`, as the web block derives it: each must return the recorded database.
-Only then does it try the old password on each, with psql's error captured and never printed, and
-it passes only when both fail with a refusal of the password for the block's role, as Postgres
-words it, `password authentication failed for user "$DB_ROLE"`, or as Neon's TCP proxy words it for
-a wrong SCRAM password, `password authentication failed for user '$DB_ROLE'` (sent as an `ERROR`,
-`AuthError::PasswordFailed` in Neon's proxy source). The whole quoted role must match, so a refusal
-for `'app28P01'` is not one for `app`. If a host name resolves to several addresses, the check proves a
-refusal only on the address psql reached for the direct and for the pooled endpoint, not on every
-address the names resolve to: once libpq gets an authentication failure from one address, it does
-not try the others. It stops when the old password connects and on any other
-failure, a host name that does not resolve, a TLS error or any other server error among them. Such
-a failure says nothing about the password, and on an endpoint the new password cannot reach, a
-refusal would prove nothing either. psql's error carries no SQLSTATE, so the block matches the
-English text of the message: any other text stops it, a localized message included, and neither
-form is verified against a live Neon endpoint. Under password authentication
-Postgres refuses a role that does not exist with the same message, so the refusal cannot rule out a
-wrong role: the new password's connection as that role on both endpoints is what does. The check
-proves only that the string typed as the old password is refused; step 4 says where to copy it
-from. It prints
-`the old password is refused on the direct and the pooled endpoint` when the check passes.
-A placeholder left in or an empty value stops it before it reads the password. A record value or role
-holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the
-password. Run it from the
-recovery checkout's root, so the runbooks' paths resolve; it runs in a subshell, so neither the
+any certificate. `sslrootcert=system` needs psql, pg_dump, pg_restore and libpq 16 or newer (`psql
+--version`, `pg_dump --version`, `pg_restore --version`); an older libpq takes `system` for a file
+name, finds no such file and refuses to connect, so the block stops at the probe. With an older one,
+replace `sslrootcert=system` in the block with the path of the system's CA bundle, keeping
+`sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu,
+`sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL. The limit: the check proves that
+the server holds a certificate for the recorded host; that the recorded host is the right one rests
+on the record's own check against the Neon console. Set at its top the record, as the bring-back
+blocks take it, the role you connect as, `STEP`, `DUMP_DIR` for the dump and `DUMP_FILE` for the
+load: `dump` writes the dump under `DUMP_DIR`, `restore` loads it from `DUMP_FILE`, `3` runs the
+logical-restore runbook, `4` the reset-token runbook and then the session runbook, stopping at the
+first that fails, `session` opens an interactive psql for the queries of step 4, the checks of 3 and
+4 and the session counts of step 1, and `old-password` runs step 4's check that the old password is
+refused. `dump` runs `pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE"
+--dbname="$DATABASE_URL"` and `restore` runs `pg_restore --no-owner --no-privileges --exit-on-error
+--single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE"`, each with the password in
+`PGPASSWORD`, never in argv. These two command lines are conservative and not verified against Neon:
+`--no-owner` and `--no-privileges` leave out the old cluster's owners and grants, which the new one
+need not have, and `--single-transaction` with `--exit-on-error` makes a load that fails leave
+nothing behind. The dump holds every row, password hashes included, so it is kept outside the
+checkout. `dump` takes `DUMP_DIR`, an existing directory outside the checkout, and `restore` takes
+`DUMP_FILE`, the dump's path; each stops before it reads the password unless that path starts with
+`/`, holds no control character and no `..` component, names an existing directory (for `restore`,
+the file's directory) and, once `cd -P` and `pwd -P` have resolved every link in it, is neither the
+current directory, the recovery checkout's root, nor under it, compared by identity (`-ef`) on each
+directory up to `/`, so another name of the checkout does not hide it (the tests cover a symbolic
+link, a junction on Windows; another name such as a bind mount of the checkout is not tested): a
+value starting with `-` would reach pg_restore as an option, where a later `--dbname=` would take
+the load away from the record, and the `--` before `"$DUMP_FILE"` ends pg_restore's options as well;
+a path compared as typed could still reach the checkout through `..` or a symbolic link. `dump` also
+stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group
+nor others may write to it (`find -perm`), since whoever can write there could swap the dump's
+directory for their own. `dump` runs only where these checks and `umask 077` mean something: unless
+`command uname -s` prints `Linux` or `Darwin`, it stops before it reads the password, so a Windows
+shell (Git Bash, Cygwin, or MSYS2's `MINGW*`, `MSYS*`, `UCRT64*` and `CLANG*` shells), an empty
+answer and any other platform are refused. On Windows the owner and mode checks are synthetic, every
+directory reading as owned by you and `drwxr-xr-x`, and `umask 077` does not limit the NTFS
+permissions that the new directory and the file native `pg_dump.exe` creates inherit, so another
+local account could read the dump. Under WSL `uname -s` prints `Linux`, so when `command uname -r`
+holds `microsoft` or `Microsoft`, `WSL_DISTRO_NAME` is set, or `/proc/sys/fs/binfmt_misc/WSLInterop`
+exists, `dump` stops there too, before it reads the password, whatever `DUMP_DIR` is: a Windows
+drive can be mounted anywhere under WSL, not only under its automount root, and a resolved path does
+not show which filesystem lies under it, so the block cannot verify that the dump stays private
+there. The detection relies on these three signals only: on a custom kernel or setup that shows none
+of them, telling WSL apart is the operator's responsibility. Take the dump from native Linux or
+macOS. `command` keeps a shell function or alias named `uname` from changing the check. The block
+runs in a fork of your shell, so the functions and aliases it inherits for `psql`, `pg_dump` and the
+other tools are your own environment, not a trust boundary. `restore` and the other modes run on
+Windows and under WSL too: they only read. The ownership half of the check is not tested, since a
+test cannot make a directory another user owns. `restore` also stops before it reads the password
+when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not match
+`ticketarena-dump.*`, the template of the directories `dump` makes. `dump` sets `umask 077`, creates
+a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and has
+`pg_dump` write `identity.dump` into it, so it overwrites nothing and, on a local POSIX filesystem
+only, keeps the dump private to your user. `DUMP_DIR` must not be on a network share (SMB or NFS), a
+VM shared folder or a bind mount from another host: the block cannot detect these, since their mount
+options can make the owner and the mode look private. `dump` refuses ACLs as well: before it reads
+the password it stops when `DUMP_DIR` has one, after `mktemp -d` it stops when the new directory has
+one and removes that directory, and after `pg_dump` it stops when the dump has one and deletes the
+dump and its directory. An inherited ACL (macOS) or a default ACL (Linux) on `DUMP_DIR` passes to
+the new directory and the dump, and can give another local account access to them past the owner,
+mode and `umask 077` checks. On Linux the check needs GNU coreutils `ls` first on PATH, which marks
+an entry that has an ACL with a `+` after its mode: unless `command ls --version` names `GNU
+coreutils`, `dump` stops before it reads the password. BusyBox's `ls` marks no ACL, and how uutils'
+`ls`, the default `ls` of Ubuntu 25.10 and 26.04 (`ls (uutils coreutils) …`), marks one is not
+verified, so both are refused; on Ubuntu, install `coreutils-from-gnu` to put GNU's back. The check
+trusts GNU `ls` to be built with ACL support, as distributions build it: one built without it marks
+no ACL, and `dump` cannot tell. On macOS the check reads the ACL entries from `ls -lde`, which lists
+them on lines below the entry's own, because the `@` that `ls -l` prints for extended attributes
+hides the `+` of an ACL. There macOS's own `/bin/ls` must be first on PATH, since GNU `ls` from
+Homebrew has no `-e`: when `ls -lde` cannot list `DUMP_DIR`, `dump` says so and stops. Git Bash's
+`ls` is not involved: `dump` refuses Windows anyway. If it cannot remove the new directory it says
+to delete it. If it cannot delete the dump it prints the same quoted `rm -- '…' && rmdir -- '…'`
+command it prints after a dump, and if it deleted the dump but not its directory it prints only the
+quoted `rmdir -- '…'`. `dump` stops unless `pg_dump` left a regular file there, not a link, and then
+prints the dump's path, which `restore` takes as `DUMP_FILE`, and the dump's cleanup command, `rm --
+'<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for bash. The
+directory is made only after the probe, right before `pg_dump` opens the file, so nothing can be put
+in its place between the check and the write. Once the restore is verified, when the apps run on the
+new cluster, delete the dump with that printed command: it removes the one file and its then empty
+directory, and nothing else. `old-password` reads the old password and then the new one, both with
+`IFS= read -rs`, and first connects with the new one on the record's direct host and on its
+`-pooler` host, `<first label>-pooler.<rest>`, as the web block derives it: each must return the
+recorded database. Only then does it try the old password on each, with psql's error captured and
+never printed, and it passes only when both fail with a refusal of the password for the block's
+role, as Postgres words it, `password authentication failed for user "$DB_ROLE"`, or as Neon's TCP
+proxy words it for a wrong SCRAM password, `password authentication failed for user '$DB_ROLE'`
+(sent as an `ERROR`, `AuthError::PasswordFailed` in Neon's proxy source). The whole quoted role must
+match, so a refusal for `'app28P01'` is not one for `app`. If a host name resolves to several
+addresses, the check proves a refusal only on the address psql reached for the direct and for the
+pooled endpoint, not on every address the names resolve to: once libpq gets an authentication
+failure from one address, it does not try the others. It stops when the old password connects and on
+any other failure, a host name that does not resolve, a TLS error or any other server error among
+them. Such a failure says nothing about the password, and on an endpoint the new password cannot
+reach, a refusal would prove nothing either. psql's error carries no SQLSTATE, so the block matches
+the English text of the message: any other text stops it, a localized message included, and neither
+form is verified against a live Neon endpoint. Under password authentication Postgres refuses a role
+that does not exist with the same message, so the refusal cannot rule out a wrong role: the new
+password's connection as that role on both endpoints is what does. The check proves only that the
+string typed as the old password is refused; step 4 says where to copy it from. It prints `the old
+password is refused on the direct and the pooled endpoint` when the check passes. A placeholder left
+in or an empty value stops it before it reads the password. A record value or role holding `?`, `/`,
+`@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the password. Run it from
+the recovery checkout's root, so the runbooks' paths resolve; it runs in a subshell, so neither the
 password nor the dropped variables leave it. Its first command is `set +x`, as in the bring-back
 blocks, so a shell that traces commands (`set -x`) does not print a password or a URL the block
 expands.
@@ -1205,6 +1218,41 @@ expands.
         writable=$(find "$resolved" -maxdepth 0 \( -perm -020 -o -perm -002 \)) ||
           { echo "cannot read the mode of DUMP_DIR: stop" >&2; exit 1; }
         [ -z "$writable" ] || { echo "DUMP_DIR is writable by group or others: stop" >&2; exit 1; }
+        # An inherited (macOS) or default (Linux) ACL on DUMP_DIR passes to the new directory and
+        # the dump past the owner, mode and umask checks. GNU ls marks an ACL with a + after the
+        # mode; BusyBox's marks none, and how uutils' marks one is not verified, so both are
+        # refused. macOS ls -l shows @ for extended attributes in place of the +, so there the ACL
+        # entries ls -lde lists below the entry's own line are read instead.
+        if [ "$os" = Linux ]; then
+          ls_version=$(command ls --version 2>/dev/null) || ls_version=
+          case "$ls_version" in
+            *'GNU coreutils'*) ;;
+            *) echo "dump needs GNU coreutils ls first on PATH to see ACLs (BusyBox's and uutils' ls are not checked; on Ubuntu install coreutils-from-gnu): stop" >&2; exit 1 ;;
+          esac
+        fi
+        # Prints acl or none, and fails when the entry cannot be listed.
+        acl_state() {
+          local listing mode rest
+          if [ "$os" = Darwin ]; then
+            listing=$(command ls -lde -- "$1") || return 1
+            if [[ $listing == *$'\n'* ]]; then echo acl; else echo none; fi
+          else
+            listing=$(command ls -ld -- "$1") || return 1
+            IFS=' ' read -r mode rest <<< "$listing"
+            if [[ $mode == *+* ]]; then echo acl; else echo none; fi
+          fi
+        }
+        if ! state=$(acl_state "$resolved"); then
+          # GNU ls, from Homebrew say, has no -e, so on macOS a failure is most likely the wrong ls.
+          if [ "$os" = Darwin ]; then
+            echo "cannot list DUMP_DIR with ls -lde: macOS's own /bin/ls must be first on PATH (GNU ls from Homebrew has no -e): stop" >&2
+          else
+            echo "cannot list DUMP_DIR: stop" >&2
+          fi
+          exit 1
+        fi
+        [ "$state" = none ] ||
+          { echo "DUMP_DIR has an ACL, which may give others access to the dump: stop" >&2; exit 1; }
       else
         case "${resolved##*/}" in
           ticketarena-dump.*) ;;
@@ -1242,16 +1290,33 @@ expands.
   case "$STEP" in
     dump)
       umask 077
+      quote="'\\''"
       dump_dir=$(mktemp -d "$resolved/ticketarena-dump.XXXXXXXX") ||
         { echo "cannot create a new directory in DUMP_DIR: stop" >&2; exit 1; }
+      if ! state=$(acl_state "$dump_dir") || [ "$state" != none ]; then
+        left=
+        rmdir -- "$dump_dir" || left=": could not remove '${dump_dir//\'/$quote}': delete it"
+        echo "the dump's new directory has an ACL or cannot be listed, which may give others access to the dump: stop$left" >&2
+        exit 1
+      fi
       DUMP_FILE="$dump_dir/identity.dump"
       pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL" ||
         { echo "pg_dump failed: stop, this dump is not valid: delete $dump_dir" >&2; exit 1; }
       [ -f "$DUMP_FILE" ] && [ ! -L "$DUMP_FILE" ] ||
         { echo "the dump is not a regular file: stop, this dump is not valid: delete $dump_dir" >&2; exit 1; }
-      quote="'\\''"
+      cleanup="rm -- '${DUMP_FILE//\'/$quote}' && rmdir -- '${dump_dir//\'/$quote}'"
+      if ! state=$(acl_state "$DUMP_FILE") || [ "$state" != none ]; then
+        if rm -f -- "$DUMP_FILE" && rmdir -- "$dump_dir"; then
+          echo "the dump has an ACL or cannot be listed, which may give others access to it: stop, the dump was deleted" >&2
+        elif [ ! -e "$DUMP_FILE" ]; then
+          echo "the dump has an ACL or cannot be listed, which may give others access to it: stop, could not remove the dump's directory after deleting the dump: delete it with rmdir -- '${dump_dir//\'/$quote}'" >&2
+        else
+          echo "the dump has an ACL or cannot be listed, which may give others access to it: stop, could not delete the dump: delete it with $cleanup" >&2
+        fi
+        exit 1
+      fi
       echo "the dump is $DUMP_FILE: set it as DUMP_FILE for STEP='restore'"
-      echo "the dump's cleanup, once the restore is verified: rm -- '${DUMP_FILE//\'/$quote}' && rmdir -- '${dump_dir//\'/$quote}'" ;;
+      echo "the dump's cleanup, once the restore is verified: $cleanup" ;;
     restore)
       pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE" ||
         { echo "pg_restore failed: stop" >&2; exit 1; } ;;
@@ -1301,37 +1366,55 @@ not compared, for the reason given in step 1 of "Bring them back". The block's t
 reaches the recorded database, and run `dump` and then `restore` through real `pg_dump` and
 `pg_restore` from one fixture database into an empty one (`the record-bound psql block`,
 `packages/db/src/logical-restore-runbook.test.ts`). The tests also run it with stubbed tools under a
-parent `IFS` of `G` and of the empty string. They run `dump` and `restore` with a
-`DUMP_DIR` or `DUMP_FILE` of `--dbname=postgresql://other/x`, of `-x`, relative, holding a newline
-or a tab, in the checkout, reaching it through `..` or through a linked directory (a junction on
-Windows), or in a directory that does not exist: each stops before psql, pg_dump or pg_restore runs.
-Two dumps into one `DUMP_DIR` land in two new directories, and the stubbed pg_dump sees `umask`
-0077. They run `restore` with a `DUMP_FILE` outside a `ticketarena-dump.*` directory, a symbolic
-link (a junction on Windows) or a path ending in `/`, and `dump` with a pg_dump stub that leaves a
-directory or a link where the dump should be: each stops. `dump` refuses a `DUMP_DIR` that its group
-or others may write to on Linux; with `uname` answering Linux, the test asserts that Git Bash's
-synthetic modes accept it, which is why `dump` refuses Windows itself. `uname` is stubbed as a
-script on the guard PATH, since `command uname` skips shell functions. With `uname -s` stubbed as
-`MINGW64_NT-…`, `MSYS_NT-…`, `CYGWIN_NT-…`, `UCRT64_NT-…`, `CLANG64_NT-…`, `CLANGARM64_NT-…`,
-`FreeBSD` or nothing, or failing, or `uname -r` failing, `dump` stops before it reads the password
-and runs no `pg_dump`, while `restore` and step 3 still run; `Darwin` dumps, and a parent shell's
-function named `uname` changes nothing. With a WSL `uname -r` (`microsoft` or `Microsoft`), `dump`
-stops before it reads the password with a `DUMP_DIR` on the Linux filesystem, so the location does
-not matter, while `restore` still runs. With `WSL_DISTRO_NAME` set, or with the block's
-`WSLInterop` path pointed at an existing path, while `uname` says plain Linux, `dump` stops the same
-way and `restore` still runs; elsewhere the tests point that path at a file that does not exist and
-pass the guard bash no inherited `WSL_DISTRO_NAME`, so a WSL host does not decide them.
-With the system's own `uname`, the test asserts that `dump` stops on Windows and under WSL (there
-with the WSL message and no psql call) and runs elsewhere; the real `pg_dump` and `pg_restore` run
-puts a `uname` answering Linux on PATH on Windows and under WSL. A
-`DUMP_DIR` holding a space goes through `dump` and then `restore` with the printed path. The
-cleanup command it prints, for a `DUMP_DIR` holding a quote and a space, removes the dump and its
-directory and nothing else. They run `old-password` with a psql stub that answers by password and
-endpoint, with psql's error text and no SQLSTATE: it passes only when the new password reaches the
-record on both endpoints and the old one is refused for the role on both, and stops when the new password fails
-on either, when the old one connects, and when the old one fails for a host name, a TLS error,
-another server error, a `28P01` inside a role name (`too many connections for role "app28P01"`),
-the refusal in German, or Neon's single-quoted refusal for another role or for `'app28P01'`;
-Neon's single-quoted refusal for the role passes on either endpoint and on both. Under a parent
-`IFS` of `G` both passwords keep their `G`. Under a parent `set -x`, neither the record-bound block
-nor a bring-back block prints a password or the URL to stderr.
+parent `IFS` of `G` and of the empty string. They run `dump` and `restore` with a `DUMP_DIR` or
+`DUMP_FILE` of `--dbname=postgresql://other/x`, of `-x`, relative, holding a newline or a tab, in
+the checkout, reaching it through `..` or through a linked directory (a junction on Windows), or in
+a directory that does not exist: each stops before psql, pg_dump or pg_restore runs. Two dumps into
+one `DUMP_DIR` land in two new directories, and the stubbed pg_dump sees `umask` 0077. They run
+`restore` with a `DUMP_FILE` outside a `ticketarena-dump.*` directory, a symbolic link (a junction
+on Windows) or a path ending in `/`, and `dump` with a pg_dump stub that leaves a directory or a
+link where the dump should be: each stops. With `ls` stubbed as a script on the guard PATH (`command
+ls` skips shell functions) that marks an ACL, with `+` as GNU does or, with `uname` answering
+Darwin, with an ACL entry line under an `ls -lde` first line ending in the `@` of an xattr, `dump`
+stops before it reads the password, with empty stdin, when `DUMP_DIR` is marked, stops before
+`pg_dump` and leaves no directory when the new directory is marked, and stops without printing a
+path and leaves neither the dump nor its directory when the dump is marked; unmarked, with one `ls
+-lde` line with or without `@` on macOS, it lists `DUMP_DIR`, the new directory and the dump, and
+dumps. With `uname` answering Linux and an `ls --version` that prints BusyBox's banner or uutils'
+first line, or fails, `dump` stops before it reads the password; the stub hands `--version` to the
+system's `ls` by default, and the test asserts that this is GNU coreutils off macOS (Git Bash's on
+Windows). With `uname` answering Darwin and an `ls -lde` that fails as GNU `ls` does, `dump` stops
+before it reads the password and says macOS's own `/bin/ls` must be first on PATH. With `rm` and
+`rmdir` failing, the refusal of a marked dump prints the quoted cleanup command and that of a marked
+new directory says to delete it; with only `rmdir` failing, the refusal of a marked dump deletes the
+dump and prints only the quoted `rmdir` of its now empty directory. With a real ACL and the system's
+`ls`, `dump` refuses a `DUMP_DIR` with a default ACL on Linux (`setfacl -d`, which the test requires
+there) and an inheritable one next to an xattr on macOS (`chmod +a`, `xattr -w`); on Windows the
+test asserts that Git Bash's `ls` does not mark an inheritable NTFS entry for Everyone. `dump`
+refuses a `DUMP_DIR` that its group or others may write to on Linux; with `uname` answering Linux,
+the test asserts that Git Bash's synthetic modes accept it, which is why `dump` refuses Windows
+itself. `uname` is stubbed as a script on the guard PATH, since `command uname` skips shell
+functions. With `uname -s` stubbed as `MINGW64_NT-…`, `MSYS_NT-…`, `CYGWIN_NT-…`, `UCRT64_NT-…`,
+`CLANG64_NT-…`, `CLANGARM64_NT-…`, `FreeBSD` or nothing, or failing, or `uname -r` failing, `dump`
+stops before it reads the password and runs no `pg_dump`, while `restore` and step 3 still run;
+`Darwin` dumps, and a parent shell's function named `uname` changes nothing. With a WSL `uname -r`
+(`microsoft` or `Microsoft`), `dump` stops before it reads the password with a fixed `DUMP_DIR`
+under `/mnt/` and one outside it, neither of which exists, so the location does not matter, while
+`restore` still runs. With `WSL_DISTRO_NAME` set, or with the block's `WSLInterop` path pointed at
+an existing path, while `uname` says plain Linux, `dump` stops the same way and `restore` still
+runs. These `dump` runs get empty stdin, so a password read before the WSL check would show as the
+missing-password error; elsewhere the tests point that path at a file that does not exist and pass
+the guard bash no inherited `WSL_DISTRO_NAME`, so a WSL host does not decide them. With the system's
+own `uname`, the test asserts that `dump` stops on Windows and under WSL (there with the WSL message
+and no psql call) and runs elsewhere; the real `pg_dump` and `pg_restore` run puts a `uname`
+answering Linux on PATH on Windows and under WSL. A `DUMP_DIR` holding a space goes through `dump`
+and then `restore` with the printed path. The cleanup command it prints, for a `DUMP_DIR` holding a
+quote and a space, removes the dump and its directory and nothing else. They run `old-password` with
+a psql stub that answers by password and endpoint, with psql's error text and no SQLSTATE: it passes
+only when the new password reaches the record on both endpoints and the old one is refused for the
+role on both, and stops when the new password fails on either, when the old one connects, and when
+the old one fails for a host name, a TLS error, another server error, a `28P01` inside a role name
+(`too many connections for role "app28P01"`), the refusal in German, or Neon's single-quoted refusal
+for another role or for `'app28P01'`; Neon's single-quoted refusal for the role passes on either
+endpoint and on both. Under a parent `IFS` of `G` both passwords keep their `G`. Under a parent `set
+-x`, neither the record-bound block nor a bring-back block prints a password or the URL to stderr.

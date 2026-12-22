@@ -1070,19 +1070,25 @@ it reads the password, so a Windows shell (Git Bash, Cygwin, or MSYS2's `MINGW*`
 owner and mode checks are synthetic, every directory reading as owned by you and `drwxr-xr-x`, and
 `umask 077` does not limit the NTFS permissions that the new directory and the file native
 `pg_dump.exe` creates inherit, so another local account could read the dump. Under WSL `uname -s`
-prints `Linux`, so when `uname -r` holds `microsoft` or `Microsoft` and the resolved `DUMP_DIR`
-lies under `/mnt/`, a Windows drive, `dump` stops there too, before it reads the password, and asks
-for a directory on the WSL Linux filesystem. Take the dump from Linux or macOS, or from WSL with
-`DUMP_DIR` on its Linux filesystem (not under `/mnt/`). `command` keeps a shell function or alias
+prints `Linux`, so when `command uname -r` holds `microsoft` or `Microsoft`, `WSL_DISTRO_NAME` is
+set, or `/proc/sys/fs/binfmt_misc/WSLInterop` exists, `dump` stops there too,
+before it reads the password, whatever `DUMP_DIR` is: a Windows drive can be mounted anywhere under
+WSL, not only under its automount root, and a resolved path does not show which filesystem lies
+under it, so the block cannot verify that the dump stays private there. The detection relies on
+these three signals only: on a custom kernel or setup that shows none of them, telling WSL apart is
+the operator's responsibility. Take the dump from native
+Linux or macOS. `command` keeps a shell function or alias
 named `uname` from changing the check. The block runs in a fork of your shell, so the functions and
 aliases it inherits for `psql`, `pg_dump` and the other tools are your own environment, not a trust
-boundary. `restore` and the other modes run on Windows too: they only read. The ownership half of the check is not tested, since a test cannot
+boundary. `restore` and the other modes run on Windows and under WSL too: they only read. The ownership half of the check is not tested, since a test cannot
 make a directory another user owns. `restore` also stops before it reads the password
 when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not
 match `ticketarena-dump.*`, the template of the directories `dump` makes. `dump` sets `umask 077`,
 creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and
-has `pg_dump` write `identity.dump` into it, so it overwrites nothing and only your user can read
-the dump; it stops unless `pg_dump` left a regular file there, not a link, and then prints the
+has `pg_dump` write `identity.dump` into it, so it overwrites nothing and, on a local POSIX
+filesystem only, keeps the dump private to your user. `DUMP_DIR` must not be on a network share
+(SMB or NFS), a VM shared folder or a bind mount from another host: the block cannot detect these,
+since their mount options can make the owner and the mode look private. `dump` stops unless `pg_dump` left a regular file there, not a link, and then prints the
 dump's path, which `restore` takes as `DUMP_FILE`, and the dump's cleanup command,
 `rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for
 bash. The directory is made only after the probe, right before `pg_dump` opens the file, so
@@ -1097,9 +1103,10 @@ it passes only when both fail with a refusal of the password for the block's rol
 words it, `password authentication failed for user "$DB_ROLE"`, or as Neon's TCP proxy words it for
 a wrong SCRAM password, `password authentication failed for user '$DB_ROLE'` (sent as an `ERROR`,
 `AuthError::PasswordFailed` in Neon's proxy source). The whole quoted role must match, so a refusal
-for `'app28P01'` is not one for `app`. If the host resolves to several addresses, a refusal on any
-one of them counts: an address that accepts the old password still makes psql succeed, and the
-block stops. It stops when the old password connects and on any other
+for `'app28P01'` is not one for `app`. If a host name resolves to several addresses, the check proves a
+refusal only on the address psql reached for the direct and for the pooled endpoint, not on every
+address the names resolve to: once libpq gets an authentication failure from one address, it does
+not try the others. It stops when the old password connects and on any other
 failure, a host name that does not resolve, a TLS error or any other server error among them. Such
 a failure says nothing about the password, and on an endpoint the new password cannot reach, a
 refusal would prove nothing either. psql's error carries no SQLSTATE, so the block matches the
@@ -1144,10 +1151,23 @@ expands.
         os=$(command uname -s) || { echo "cannot tell the platform with uname -s: stop" >&2; exit 1; }
         case "$os" in
           Linux|Darwin) ;;
-          *) echo "dump keeps the dump private only on Linux or macOS, not on \"$os\": take it from Linux, macOS or WSL on a Linux filesystem: stop" >&2
+          *) echo "dump keeps the dump private only on Linux or macOS, not on \"$os\": take it from native Linux or macOS: stop" >&2
              exit 1 ;;
         esac
         release=$(command uname -r) || { echo "cannot tell the kernel release with uname -r: stop" >&2; exit 1; }
+        # WSL reports Linux, but a Windows drive can be mounted anywhere there and pwd -P does not
+        # show the filesystem under a path: whether the dump stays private cannot be verified. WSL
+        # is told by any of three signals; a custom kernel that hides all three is not detected.
+        wsl_interop='/proc/sys/fs/binfmt_misc/WSLInterop'
+        under_wsl=
+        case "$release" in
+          *[Mm]icrosoft*) under_wsl=yes ;;
+        esac
+        if [ -n "${WSL_DISTRO_NAME-}" ] || [ -e "$wsl_interop" ]; then under_wsl=yes; fi
+        if [ -n "$under_wsl" ]; then
+          echo "dump does not run under WSL, where the filesystem under DUMP_DIR cannot be verified: take the dump from native Linux or macOS: stop" >&2
+          exit 1
+        fi
       fi
       if [ "$STEP" = dump ]; then name=DUMP_DIR path=$DUMP_DIR; else name=DUMP_FILE path=$DUMP_FILE; fi
       case "$path" in
@@ -1185,16 +1205,6 @@ expands.
         writable=$(find "$resolved" -maxdepth 0 \( -perm -020 -o -perm -002 \)) ||
           { echo "cannot read the mode of DUMP_DIR: stop" >&2; exit 1; }
         [ -z "$writable" ] || { echo "DUMP_DIR is writable by group or others: stop" >&2; exit 1; }
-        # WSL reports Linux, but its /mnt/ drives are NTFS, as private as on Windows: not at all.
-        wsl_mounts=/mnt/
-        case "$release" in
-          *[Mm]icrosoft*)
-            case "$resolved/" in
-              "$wsl_mounts"*)
-                echo "DUMP_DIR lies on a Windows drive under WSL: use a directory on the WSL Linux filesystem, not under /mnt/: stop" >&2
-                exit 1 ;;
-            esac ;;
-        esac
       else
         case "${resolved##*/}" in
           ticketarena-dump.*) ;;
@@ -1305,10 +1315,15 @@ script on the guard PATH, since `command uname` skips shell functions. With `una
 `MINGW64_NT-…`, `MSYS_NT-…`, `CYGWIN_NT-…`, `UCRT64_NT-…`, `CLANG64_NT-…`, `CLANGARM64_NT-…`,
 `FreeBSD` or nothing, or failing, or `uname -r` failing, `dump` stops before it reads the password
 and runs no `pg_dump`, while `restore` and step 3 still run; `Darwin` dumps, and a parent shell's
-function named `uname` changes nothing. With a WSL `uname -r` (`microsoft` or `Microsoft`), a
-`DUMP_DIR` under the drives' prefix stops and one elsewhere dumps; the tests replace the block's
-pinned `wsl_mounts=/mnt/` with a directory of their own, since none of theirs lies under `/mnt/`.
-With the system's own `uname`, the test asserts that `dump` stops on Windows and runs elsewhere. A
+function named `uname` changes nothing. With a WSL `uname -r` (`microsoft` or `Microsoft`), `dump`
+stops before it reads the password with a `DUMP_DIR` on the Linux filesystem, so the location does
+not matter, while `restore` still runs. With `WSL_DISTRO_NAME` set, or with the block's
+`WSLInterop` path pointed at an existing path, while `uname` says plain Linux, `dump` stops the same
+way and `restore` still runs; elsewhere the tests point that path at a file that does not exist and
+pass the guard bash no inherited `WSL_DISTRO_NAME`, so a WSL host does not decide them.
+With the system's own `uname`, the test asserts that `dump` stops on Windows and under WSL (there
+with the WSL message and no psql call) and runs elsewhere; the real `pg_dump` and `pg_restore` run
+puts a `uname` answering Linux on PATH on Windows and under WSL. A
 `DUMP_DIR` holding a space goes through `dump` and then `restore` with the printed path. The
 cleanup command it prints, for a `DUMP_DIR` holding a quote and a space, removes the dump and its
 directory and nothing else. They run `old-password` with a psql stub that answers by password and

@@ -1272,24 +1272,33 @@ const PASSWORD_SOURCE_STOP =
   "If any role has no source you can verify, stop here, before anything is taken off: nothing has changed yet.";
 const OLD_PASSWORD_COPY =
   "Copy the old password from the source recorded before step 1, the secure record or password manager entry the apps' `DATABASE_URL` secrets were set from (the part between `:` and `@` of the URL, percent-decoded); never type it from memory, and never read it from Vercel's project variables: step 3 removed the Production one.";
-/** Dump mode runs only on Linux and macOS, and not on a Windows drive under WSL. */
+/** Dump mode runs only on native Linux and macOS: Windows and WSL are refused. */
 const DUMP_WINDOWS_PROSE = [
   "`dump` runs only where these checks and `umask 077` mean something: unless `command uname -s` prints `Linux` or `Darwin`, it stops before it reads the password, so a Windows shell (Git Bash, Cygwin, or MSYS2's `MINGW*`, `MSYS*`, `UCRT64*` and `CLANG*` shells), an empty answer and any other platform are refused.",
   "On Windows the owner and mode checks are synthetic, every directory reading as owned by you and `drwxr-xr-x`, and `umask 077` does not limit the NTFS permissions that the new directory and the file native `pg_dump.exe` creates inherit, so another local account could read the dump.",
-  "Under WSL `uname -s` prints `Linux`, so when `uname -r` holds `microsoft` or `Microsoft` and the resolved `DUMP_DIR` lies under `/mnt/`, a Windows drive, `dump` stops there too, before it reads the password, and asks for a directory on the WSL Linux filesystem.",
-  "Take the dump from Linux or macOS, or from WSL with `DUMP_DIR` on its Linux filesystem (not under `/mnt/`).",
+  "Under WSL `uname -s` prints `Linux`, so when `command uname -r` holds `microsoft` or `Microsoft`, `WSL_DISTRO_NAME` is set, or `/proc/sys/fs/binfmt_misc/WSLInterop` exists, `dump` stops there too, before it reads the password, whatever `DUMP_DIR` is: a Windows drive can be mounted anywhere under WSL, not only under its automount root, and a resolved path does not show which filesystem lies under it, so the block cannot verify that the dump stays private there.",
+  "The detection relies on these three signals only: on a custom kernel or setup that shows none of them, telling WSL apart is the operator's responsibility.",
+  "Take the dump from native Linux or macOS.",
   "`command` keeps a shell function or alias named `uname` from changing the check.",
   "The block runs in a fork of your shell, so the functions and aliases it inherits for `psql`, `pg_dump` and the other tools are your own environment, not a trust boundary.",
-  "`restore` and the other modes run on Windows too: they only read.",
+  "`restore` and the other modes run on Windows and under WSL too: they only read.",
   "The ownership half of the check is not tested, since a test cannot make a directory another user owns.",
+  "so it overwrites nothing and, on a local POSIX filesystem only, keeps the dump private to your user.",
+  "`DUMP_DIR` must not be on a network share (SMB or NFS), a VM shared folder or a bind mount from another host: the block cannot detect these, since their mount options can make the owner and the mode look private.",
+] as const;
+/** The WSL wording of the drive-prefix check this block no longer has. */
+const DUMP_WSL_PREFIX_STALE = [
+  "and the resolved `DUMP_DIR` lies under `/mnt/`, a Windows drive",
+  "or from WSL with `DUMP_DIR` on its Linux filesystem",
+  "`wsl_mounts=/mnt/`",
+  "`restore` and the other modes run on Windows too: they only read.",
+  "so it overwrites nothing and only your user can read the dump",
 ] as const;
 /** Printed, with `uname -s`'s answer quoted after it, where `dump` refuses the platform. */
 const DUMP_OFF_PLATFORM = "dump keeps the dump private only on Linux or macOS, not on";
-/** Printed where `dump` refuses a DUMP_DIR on a Windows drive under WSL. */
-const DUMP_ON_WSL_DRIVE =
-  "DUMP_DIR lies on a Windows drive under WSL: use a directory on the WSL Linux filesystem, not under /mnt/: stop";
-/** The block's prefix of WSL's Windows drives: the tests replace it to reach a directory of theirs. */
-const WSL_MOUNTS_LINE = "wsl_mounts=/mnt/";
+/** Printed where `dump` refuses to run under WSL. */
+const DUMP_UNDER_WSL =
+  "dump does not run under WSL, where the filesystem under DUMP_DIR cannot be verified: take the dump from native Linux or macOS: stop";
 const NOTE_DUMP_RESTORE =
   "A dump (`STEP='dump'`, a régi cluster feljegyzésén) és a visszatöltés (`STEP='restore'`, a célfeljegyzésen) is a feljegyzéshez kötött blokkban fut";
 /** The dump goes into a fresh private directory; its path is resolved physically, links included. */
@@ -1303,14 +1312,18 @@ const NOTE_OLD_PASSWORD_LIMITS = [
   "Jelszavas hitelesítésnél a nem létező szerepkör ugyanezt az üzenetet kapja, ezért a hiányzó szerepkört az új jelszó sikeres kapcsolódása zárja ki, nem az elutasítás.",
   "A régi jelszót abból a forrásból kell átmásolni, amelyet az operátor az 1. lépés előtt feljegyzett (a biztonságos feljegyzés vagy jelszókezelő-bejegyzés, amelyből az appok `DATABASE_URL` titkai készültek), nem emlékezetből beírni és nem a Vercel projektváltozóiból kiolvasni, mert a 3. lépés a Production változót törli; az ellenőrzés csak azt bizonyítja, hogy a beírt szöveget elutasítja a szerver.",
   "Ha valamelyik szerepkörnek nincs ellenőrizhető forrása, az operátor még az 1. lépés előtt megáll, amikor még semmi sem változott.",
+  "Végpontonként csak azon a címen bizonyított az elutasítás, amelyet a psql elért: ha a hostnév több címre oldódik fel, a libpq egy hitelesítési hiba után nem próbálja a többit.",
 ] as const;
 /** The dump's own checks, its printed cleanup and the block's `set +x`, in the learning note. */
 const NOTE_DUMP_CHECKS = [
   "A `dump` csak akkor olvassa be a jelszót, ha a `DUMP_DIR` az operátoré (`[ -O ]`), és sem a csoport, sem más nem írhatja (`find -perm`).",
-  "A `dump` csak akkor halad tovább, ha a `command uname -s` `Linux`-ot vagy `Darwin`-t ír ki; minden más (Windowson a Git Bash, a Cygwin és az MSYS2 `MINGW*`, `MSYS*`, `UCRT64*` és `CLANG*` héjai, az üres kimenet, bármely ismeretlen platform) a jelszó beolvasása előtt megállítja, mert Windowson a tulajdonos- és jogosultság-ellenőrzés szintetikus, az `umask 077` pedig nem korlátozza az új könyvtár és a natív `pg_dump.exe` által létrehozott fájl örökölt NTFS-jogosultságait, így egy másik helyi fiók olvashatná a dumpot; a dumpot Linuxról, macOS-ről vagy WSL-ből, Linux fájlrendszeren kell készíteni.",
-  "WSL alatt a `uname -s` `Linux`, ezért ha a `uname -r` `microsoft`-ot vagy `Microsoft`-ot tartalmaz, és a feloldott `DUMP_DIR` a `/mnt/` alatt van, a `dump` a jelszó előtt megáll, és a WSL Linux fájlrendszerén kér könyvtárat.",
+  "A `dump` csak akkor halad tovább, ha a `command uname -s` `Linux`-ot vagy `Darwin`-t ír ki; minden más (Windowson a Git Bash, a Cygwin és az MSYS2 `MINGW*`, `MSYS*`, `UCRT64*` és `CLANG*` héjai, az üres kimenet, bármely ismeretlen platform) a jelszó beolvasása előtt megállítja, mert Windowson a tulajdonos- és jogosultság-ellenőrzés szintetikus, az `umask 077` pedig nem korlátozza az új könyvtár és a natív `pg_dump.exe` által létrehozott fájl örökölt NTFS-jogosultságait, így egy másik helyi fiók olvashatná a dumpot; a dumpot natív Linuxról vagy macOS-ről kell készíteni.",
+  "WSL alatt a `uname -s` `Linux`, ezért ha a `command uname -r` `microsoft`-ot vagy `Microsoft`-ot tartalmaz, a `WSL_DISTRO_NAME` be van állítva, vagy létezik a `/proc/sys/fs/binfmt_misc/WSLInterop`, a `dump` a jelszó előtt megáll, bármi is a `DUMP_DIR`: WSL alatt egy Windows-meghajtó bárhová csatolható, nem csak az automount gyökere alá, és a feloldott útvonalból nem látszik, milyen fájlrendszer van alatta, így a blokk nem tudja ellenőrizni, hogy a dump privát marad-e.",
+  "A felismerés csak erre a három jelre támaszkodik: egy egyedi kernelen vagy beállításon, amely egyiket sem mutatja, a WSL felismerése az operátor felelőssége.",
+  "A dumpot csak helyi POSIX fájlrendszeren tartja az operátor saját felhasználójánál; a `DUMP_DIR` nem lehet hálózati megosztáson (SMB vagy NFS), VM megosztott mappájában vagy más hostról jövő bind mountban, mert ezeket a blokk nem tudja felismerni: a csatolási opciók miatt a tulajdonos és a jogosultság privátnak látszhat.",
+  "A rendszer saját `uname`-jével a teszt a platformra állít: Windowson és WSL alatt megáll (WSL alatt a WSL-üzenettel, psql-hívás nélkül), máshol lefut.",
   "A `command` miatt egy `uname` nevű shellfüggvény vagy alias nem változtat az ellenőrzésen; a blokk az operátor shelljének forkjában fut, így az örökölt `psql`, `pg_dump` és hasonló függvények és aliasok az operátor saját környezete, nem bizalmi határ.",
-  "A `restore` és a többi mód Windowson is fut, mert csak olvas.",
+  "A `restore` és a többi mód Windowson és WSL alatt is fut, mert csak olvas.",
   "A `restore` megáll, ha a `DUMP_FILE` `/`-re végződik, szimbolikus link, vagy nem egy `ticketarena-dump.*` nevű, a `dump` által létrehozott könyvtárban van.",
   "A dumpot és a könyvtárát a visszaállítás igazolása után a `dump` által kiírt paranccsal kell törölni (`rm -- '<dump fájl>' && rmdir -- '<könyvtára>'`, kiírt, bash számára idézett útvonalakkal), amely csak ezt a fájlt és az üres könyvtárát törli.",
   "A blokk első parancsa `set +x`, ahogy a visszahozó blokkoké is, így egy örökölt `set -x` sem írja ki a jelszót vagy az URL-t.",
@@ -1639,6 +1652,11 @@ describe("the logical restore's target record", () => {
       "A célfeljegyzés a dump visszatöltésekor készül",
       "abból a kapcsolatból, amelyet a `pg_dump` használt",
       "amennyire a visszatöltés URL-je",
+      "a feloldott `DUMP_DIR` a `/mnt/` alatt van",
+      "vagy WSL-ből, Linux fájlrendszeren",
+      "`wsl_mounts=/mnt/`",
+      "A `restore` és a többi mód Windowson is fut, mert csak olvas.",
+      "a teszt a platformra állít: Windowson megáll, máshol lefut",
     ]) {
       expect(note, stale).not.toContain(stale);
     }
@@ -2830,6 +2848,15 @@ function recordPsqlBlock(): string {
   return /```bash\n([\s\S]*?)```/.exec(section)?.[1] ?? "";
 }
 
+/** The line of the record-bound block that names WSL's interop registration. */
+const WSL_INTEROP_LINE = "wsl_interop='/proc/sys/fs/binfmt_misc/WSLInterop'";
+/** A WSLInterop path that never exists, so a WSL host running the tests does not decide them. */
+const NO_WSL_INTEROP = "/nonexistent/ticketarena-test/WSLInterop";
+
+/**
+ * Fills the block's placeholders. The WSLInterop path, which a test cannot create at its real
+ * place, is always replaced: by `wslInterop`, or by a path that does not exist.
+ */
 function fillRecordPsql(
   block: string,
   values: {
@@ -2839,6 +2866,7 @@ function fillRecordPsql(
     step?: string;
     dumpDir?: string | null;
     dumpFile?: string | null;
+    wslInterop?: string | undefined;
   },
 ): string {
   let filled = block;
@@ -2848,7 +2876,11 @@ function fillRecordPsql(
       filled = filled.replaceAll(`'${RECORD_PSQL_PLACEHOLDERS[key]}'`, `'${value}'`);
     }
   }
-  return filled;
+  expect(filled, WSL_INTEROP_LINE).toContain(WSL_INTEROP_LINE);
+  return filled.replace(
+    WSL_INTEROP_LINE,
+    `wsl_interop=${shellQuoted(values.wslInterop ?? NO_WSL_INTEROP)}`,
+  );
 }
 
 const libpqExports = (env: Readonly<Record<string, string>>) =>
@@ -3051,6 +3083,21 @@ const SYSTEM_UNAME = (() => {
   return path.startsWith("/") ? path : "/bin/uname";
 })();
 
+/** Whether the host is WSL, told as the block tells it: the real `uname -r` names Microsoft. */
+const HOST_IS_WSL = /[Mm]icrosoft/.test(
+  spawnSync(BASH, ["-c", `${shellQuoted(SYSTEM_UNAME)} -r`], { encoding: "utf8" }).stdout,
+);
+
+/**
+ * Where `dump` refuses the host itself: the real pg_dump and pg_restore run puts a `uname` answering
+ * Linux ahead on PATH there.
+ */
+const HOST_REFUSES_DUMP = process.platform === "win32" || HOST_IS_WSL;
+
+/** Exports `WSL_DISTRO_NAME` as WSL does, or nothing: the guard bash inherits none. */
+const wslDistroExport = (name: string | undefined) =>
+  name === undefined ? "" : `export WSL_DISTRO_NAME=${shellQuoted(name)}`;
+
 /** A Linux kernel release that names no WSL. */
 const LINUX_RELEASE = "6.1.0-28-amd64";
 /** What `uname -r` prints under WSL 2 and WSL 1. */
@@ -3080,17 +3127,6 @@ function unameScript(
 /** A parent shell's function `uname` printing `answer`, or none: the block must not consult it. */
 const unameFunction = (answer: string | undefined) =>
   answer === undefined ? "" : `uname() { echo ${shellQuoted(answer)}; }`;
-
-/**
- * The record-bound block with its prefix of WSL's Windows drives replaced by `mounts`, or as
- * documented. The pinned line must be there exactly once for the replacement to mean anything.
- */
-function withWslMounts(block: string, mounts: string | undefined): string {
-  expect(block.split(WSL_MOUNTS_LINE)).toHaveLength(2);
-  return mounts === undefined
-    ? block
-    : block.replace(WSL_MOUNTS_LINE, `wsl_mounts=${shellQuoted(mounts)}`);
-}
 
 /**
  * What `uname -s` prints where `dump` must stop: Git Bash, MSYS2's shells and Cygwin on Windows,
@@ -3142,9 +3178,10 @@ describe("the record-bound psql block", () => {
    * there, or moves the link at `dumpAs.link` there. The `uname` script on the guard PATH prints
    * `uname` for `-s` (default `Linux`, so `dump` runs on every platform) and `unameRelease` for
    * `-r`, fails when `uname` is `null`, and is the system's own with `REAL_UNAME`; `unameFunction`
-   * defines a shell function `uname` printing it, which the block must not consult. `wslMounts`
-   * replaces the block's `/mnt/` prefix of WSL's Windows drives. The stubs set their own IFS, so
-   * `ifs`, which
+   * defines a shell function `uname` printing it, which the block must not consult. `wslDistro`
+   * exports `WSL_DISTRO_NAME` (the guard bash inherits none) and `wslInterop` is the path the block
+   * checks for WSL's interop registration (by default one that does not exist). The stubs set
+   * their own IFS, so `ifs`, which
    * the parent shell sets before the block as an operator's shell might, steers only the block;
    * `xtrace` turns on `set -x` in that shell.
    */
@@ -3167,7 +3204,8 @@ describe("the record-bound psql block", () => {
       uname?: string | null;
       unameRelease?: string | null;
       unameFunction?: string;
-      wslMounts?: string;
+      wslDistro?: string;
+      wslInterop?: string;
     } = {},
   ) {
     const password = options.password ?? PASSWORD;
@@ -3209,17 +3247,19 @@ describe("the record-bound psql block", () => {
       'mktemp() { /usr/bin/mktemp "$@"; }',
       'find() { /usr/bin/find "$@"; }',
       unameFunction(options.unameFunction),
+      wslDistroExport(options.wslDistro),
       libpqExports(MISLEADING_LIBPQ),
       options.readonlyPg === undefined ? "" : `readonly ${options.readonlyPg}`,
       options.ifs === undefined ? "" : `IFS='${options.ifs}'`,
       options.xtrace === true ? "set -x" : "",
     ].join("\n");
-    const script = `${stub}\n${fillRecordPsql(withWslMounts(recordPsqlBlock(), options.wslMounts), {
+    const script = `${stub}\n${fillRecordPsql(recordPsqlBlock(), {
       host: RECORD_HOST,
       database: RECORD_DB,
       role: "app",
       dumpDir: DUMP_DIR,
       dumpFile: DUMP_FILE,
+      wslInterop: options.wslInterop,
       ...values,
     })}\necho "AFTER rc=$?"\n`;
     const uname = unameScript(options.uname, options.unameRelease);
@@ -3754,48 +3794,50 @@ describe("the record-bound psql block", () => {
     expect(printedDump(run.stdout)).toBeDefined();
   });
 
-  // The block's prefix of WSL's drives is replaced with a directory of the test's own, since no
-  // test directory lies under the real /mnt/; the block's line itself is pinned as /mnt/.
+  // The location of DUMP_DIR does not matter under WSL: the test's own directory is on the Linux
+  // filesystem (never under /mnt/), and dump still stops.
   it.each(WSL_RELEASES)(
-    "runs no pg_dump and reads no password under WSL (%s) when DUMP_DIR lies on a Windows drive",
+    "runs no pg_dump and reads no password under WSL (%s), whatever DUMP_DIR is",
     (release) => {
-      const drive = join(dumpRoot, "wsl-mnt", "c");
-      mkdirSync(drive, { recursive: true });
-      const run = runStubbed(
-        { step: "dump", dumpDir: `${DUMP_DIR}/wsl-mnt/c` },
-        { unameRelease: release, wslMounts: `${physicalDumpDir}/wsl-mnt/` },
-      );
+      expect(physicalDumpDir.startsWith("/mnt/")).toBe(false);
+      const run = runStubbed({ step: "dump" }, { unameRelease: release });
 
       expect(run.psqlCalls).toEqual([]);
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-      expect(run.stderr).toContain(DUMP_ON_WSL_DRIVE);
+      expect(run.stderr).toContain(DUMP_UNDER_WSL);
       expect(run.stderr).not.toContain("no password read");
     },
   );
 
-  it.each(WSL_RELEASES)(
-    "dumps under WSL (%s) into a DUMP_DIR on its Linux filesystem",
-    (release) => {
-      const run = runStubbed(
-        { step: "dump" },
-        { unameRelease: release, wslMounts: `${physicalDumpDir}/wsl-mnt/` },
-      );
+  it.each(WSL_RELEASES)("still restores under WSL (%s)", (release) => {
+    const run = runStubbed({ step: "restore" }, { unameRelease: release });
 
-      expect(run.stderr).not.toContain(DUMP_ON_WSL_DRIVE);
-      expect(run.psqlCalls).toHaveLength(2);
-      expect(run.stdout).toContain("AFTER rc=0");
-    },
-  );
-
-  it("dumps into a DUMP_DIR under the drives' prefix when uname -r names no WSL", () => {
-    mkdirSync(join(dumpRoot, "wsl-mnt", "d"), { recursive: true });
-    const run = runStubbed(
-      { step: "dump", dumpDir: `${DUMP_DIR}/wsl-mnt/d` },
-      { wslMounts: `${physicalDumpDir}/wsl-mnt/` },
-    );
-
-    expect(run.stderr).not.toContain(DUMP_ON_WSL_DRIVE);
+    expect(run.stderr).not.toContain(DUMP_UNDER_WSL);
+    expect(run.psqlCalls).toEqual([probeCall, restoreCall]);
     expect(run.stdout).toContain("AFTER rc=0");
+  });
+
+  // uname says plain Linux: each other WSL signal alone stops dump, and restore still runs.
+  describe.each([
+    ["WSL_DISTRO_NAME is set", { wslDistro: "Ubuntu" }],
+    ["the WSLInterop path exists", { wslInterop: DUMP_DIR }],
+  ] as const)("under WSL where %s", (_signal, signal) => {
+    it("runs no pg_dump and reads no password (STEP='dump')", () => {
+      const run = runStubbed({ step: "dump" }, signal);
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(DUMP_UNDER_WSL);
+      expect(run.stderr).not.toContain("no password read");
+    });
+
+    it("still restores", () => {
+      const run = runStubbed({ step: "restore" }, signal);
+
+      expect(run.stderr).not.toContain(DUMP_UNDER_WSL);
+      expect(run.psqlCalls).toEqual([probeCall, restoreCall]);
+      expect(run.stdout).toContain("AFTER rc=0");
+    });
   });
 
   it("asks the uname on PATH, not a shell function named uname in the parent shell", () => {
@@ -3838,12 +3880,16 @@ describe("the record-bound psql block", () => {
   });
 
   // With the system's own uname the outcome depends on the platform: asserted on it, not skipped.
-  it("refuses dump with the system's own uname on Windows and runs it elsewhere", () => {
+  it("refuses dump with the system's own uname on Windows and under WSL and runs it elsewhere", () => {
     const run = runStubbed({ step: "dump" }, { uname: REAL_UNAME });
 
     if (process.platform === "win32") {
       expect(run.psqlCalls).toEqual([]);
       expect(run.stderr).toContain(DUMP_OFF_PLATFORM);
+    } else if (HOST_IS_WSL) {
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stderr).toContain(DUMP_UNDER_WSL);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
     } else {
       expect(run.stderr).not.toContain(DUMP_OFF_PLATFORM);
       expect(run.stdout).toContain("AFTER rc=0");
@@ -4005,10 +4051,9 @@ describe("the record-bound psql block", () => {
       "os=$(command uname -s) ||",
       "Linux|Darwin) ;;",
       "release=$(command uname -r) ||",
-      WSL_MOUNTS_LINE,
-      "*[Mm]icrosoft*)",
-      'case "$resolved/" in',
-      '"$wsl_mounts"*)',
+      "*[Mm]icrosoft*) under_wsl=yes ;;",
+      WSL_INTEROP_LINE,
+      `if [ -n "\${WSL_DISTRO_NAME-}" ] || [ -e "$wsl_interop" ]; then under_wsl=yes; fi`,
       '[ -O "$resolved" ] ||',
       'writable=$(find "$resolved" -maxdepth 0 \\( -perm -020 -o -perm -002 \\)) ||',
       "ticketarena-dump.*) ;;",
@@ -4034,11 +4079,19 @@ describe("the record-bound psql block", () => {
     expect(block.indexOf("os=$(command uname -s) ||")).toBeLessThan(
       block.indexOf("name=DUMP_DIR path=$DUMP_DIR"),
     );
-    // A Windows drive under WSL is refused once DUMP_DIR is resolved, still before the password.
-    expect(block.indexOf(WSL_MOUNTS_LINE)).toBeGreaterThan(
-      block.indexOf('resolved=$(cd -P -- "$parent" && pwd -P)'),
+    // WSL is refused as a whole, before DUMP_DIR is looked at and so before the password: no
+    // mount prefix decides it, since a drive can be mounted anywhere.
+    expect(block).not.toContain("wsl_mounts");
+    expect(block).not.toContain("/mnt/");
+    expect(block.indexOf("*[Mm]icrosoft*)")).toBeGreaterThan(
+      block.indexOf("release=$(command uname -r) ||"),
     );
-    expect(block.indexOf(WSL_MOUNTS_LINE)).toBeLessThan(block.indexOf("IFS= read -rs PGPASSWORD"));
+    expect(block.indexOf("*[Mm]icrosoft*)")).toBeLessThan(
+      block.indexOf("name=DUMP_DIR path=$DUMP_DIR"),
+    );
+    expect(block.indexOf('if [ -n "$under_wsl" ]; then')).toBeLessThan(
+      block.indexOf("name=DUMP_DIR path=$DUMP_DIR"),
+    );
     // The dump and its directory are created readable by the operator's user alone.
     expect(block.indexOf("umask 077")).toBeGreaterThan(-1);
     expect(block.indexOf("umask 077")).toBeLessThan(block.indexOf("mktemp -d"));
@@ -4064,7 +4117,8 @@ describe("the record-bound psql block", () => {
       "The block reads the list of `compgen -e` one name per line (`while IFS= read -r name`) and the password with `IFS= read -rs`, so neither the clearing, its re-check nor the password depends on the caller's `IFS`.",
       "A record value or role holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the password.",
       "`dump` takes `DUMP_DIR`, an existing directory outside the checkout, and `restore` takes `DUMP_FILE`, the dump's path; each stops before it reads the password unless that path starts with `/`, holds no control character and no `..` component, names an existing directory (for `restore`, the file's directory) and, once `cd -P` and `pwd -P` have resolved every link in it, is neither the current directory, the recovery checkout's root, nor under it, compared by identity (`-ef`) on each directory up to `/`, so another name of the checkout does not hide it (the tests cover a symbolic link, a junction on Windows; another name such as a bind mount of the checkout is not tested):",
-      "`dump` sets `umask 077`, creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and has `pg_dump` write `identity.dump` into it, so it overwrites nothing and only your user can read the dump; it stops unless `pg_dump` left a regular file there, not a link, and then prints the dump's path, which `restore` takes as `DUMP_FILE`,",
+      "`dump` sets `umask 077`, creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and has `pg_dump` write `identity.dump` into it, so it overwrites nothing",
+      "`dump` stops unless `pg_dump` left a regular file there, not a link, and then prints the dump's path, which `restore` takes as `DUMP_FILE`,",
       "and the dump's cleanup command, `rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for bash.",
       "Once the restore is verified, when the apps run on the new cluster, delete the dump with that printed command: it removes the one file and its then empty directory, and nothing else.",
       "`dump` also stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can write there could swap the dump's directory for their own.",
@@ -4075,7 +4129,7 @@ describe("the record-bound psql block", () => {
       "`old-password` reads the old password and then the new one, both with `IFS= read -rs`, and first connects with the new one on the record's direct host and on its `-pooler` host, `<first label>-pooler.<rest>`, as the web block derives it: each must return the recorded database.",
       "Only then does it try the old password on each, with psql's error captured and never printed, and it passes only when both fail with a refusal of the password for the block's role, as Postgres words it, `password authentication failed for user \"$DB_ROLE\"`, or as Neon's TCP proxy words it for a wrong SCRAM password, `password authentication failed for user '$DB_ROLE'` (sent as an `ERROR`, `AuthError::PasswordFailed` in Neon's proxy source).",
       "The whole quoted role must match, so a refusal for `'app28P01'` is not one for `app`.",
-      "If the host resolves to several addresses, a refusal on any one of them counts: an address that accepts the old password still makes psql succeed, and the block stops.",
+      "If a host name resolves to several addresses, the check proves a refusal only on the address psql reached for the direct and for the pooled endpoint, not on every address the names resolve to: once libpq gets an authentication failure from one address, it does not try the others.",
       "It stops when the old password connects and on any other failure, a host name that does not resolve, a TLS error or any other server error among them.",
       "psql's error carries no SQLSTATE, so the block matches the English text of the message: any other text stops it, a localized message included, and neither form is verified against a live Neon endpoint.",
       "Under password authentication Postgres refuses a role that does not exist with the same message, so the refusal cannot rule out a wrong role: the new password's connection as that role on both endpoints is what does.",
@@ -4089,6 +4143,8 @@ describe("the record-bound psql block", () => {
       "the match is not verified against Neon's proxy or its pooler",
       "so there the check refuses nothing",
       `rm -r -- "\${DUMP_FILE%/*}"`,
+      "a refusal on any one of them counts: an address that accepts the old password still makes psql succeed",
+      ...DUMP_WSL_PREFIX_STALE,
     ]) {
       expect(prose, stale).not.toContain(stale);
     }
@@ -4161,11 +4217,11 @@ describe("the record-bound psql block", () => {
     const dir = mkdtempSync(join(tmpdir(), "record-psql-"));
     try {
       const scriptPath = join(dir, "block.sh");
-      // `dump` refuses Windows, where it cannot keep the dump private; a uname script ahead on PATH
-      // answers Linux there (the block's `command uname` skips functions) so the real pg_dump and
-      // pg_restore path stays tested on every platform.
+      // `dump` refuses Windows and WSL, where it cannot keep the dump private; a uname script ahead
+      // on PATH answers Linux there (the block's `command uname` skips functions) so the real
+      // pg_dump and pg_restore path stays tested on every platform.
       let platform = "";
-      if (process.platform === "win32") {
+      if (HOST_REFUSES_DUMP) {
         const bin = join(dir, "bin");
         mkdirSync(bin);
         writeFileSync(join(bin, "uname"), unameScript("Linux"));
@@ -4178,6 +4234,8 @@ describe("the record-bound psql block", () => {
       // wrapper, which hands docker its arguments verbatim, turns the conversion off.
       const env: NodeJS.ProcessEnv = { ...process.env, ...MISLEADING_LIBPQ };
       delete env["MSYS_NO_PATHCONV"];
+      // A WSL host exports it; the block would refuse dump on it, which the uname stub cannot undo.
+      delete env["WSL_DISTRO_NAME"];
       return spawnWithStdin(BASH, [scriptPath.replaceAll("\\", "/")], input, {
         encoding: "utf8",
         cwd: repoRoot,

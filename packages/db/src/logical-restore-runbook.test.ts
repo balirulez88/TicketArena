@@ -1283,7 +1283,7 @@ const DUMP_WINDOWS_PROSE = [
   "`command` keeps a shell function or alias named `uname` from changing the check.",
   "The block runs in a fork of your shell, so the functions and aliases it inherits for `psql`, `pg_dump` and the other tools are your own environment, not a trust boundary.",
   "`restore` and the other modes run on Windows and under WSL too: they only read.",
-  "The ownership half of the check is not tested, since a test cannot make a directory another user owns.",
+  "`DUMP_DIR`'s own `[ -O ]` test is not exercised, since a test cannot make a directory another user owns; the owner test of the directories above it is exercised through a stubbed `find`.",
   "so it overwrites nothing and, on a local POSIX filesystem only, keeps the dump private to your user.",
   "`DUMP_DIR` must not be on a network share (SMB or NFS), a VM shared folder or a bind mount from another host: the block cannot detect these, since their mount options can make the owner and the mode look private.",
 ] as const;
@@ -1314,6 +1314,40 @@ const DUMP_NEEDS_GNU_LS =
 /** Printed on macOS where `ls -lde` cannot list `DUMP_DIR`, as GNU `ls` cannot (it has no `-e`). */
 const DUMP_NEEDS_MACOS_LS =
   "cannot list DUMP_DIR with ls -lde: macOS's own /bin/ls must be first on PATH (GNU ls from Homebrew has no -e): stop";
+/** Printed where a directory from `/` down to `DUMP_DIR`, quoted, can be changed by another account. */
+const changeableBy = (dir: string) => `'${dir}' can be changed by another account: stop`;
+/** Why `dump` checks every directory on the resolved path to `DUMP_DIR`, in deployment.md. */
+const DUMP_PATH_PROSE =
+  "`dump` also stops before it reads the password unless every directory on the resolved path, from `/` down to `DUMP_DIR` itself, is owned by root or by your user and is not writable by group or others unless it has the sticky bit (`find -user`, `find -perm`): another account that may rename an entry in a directory above `DUMP_DIR` could swap the checked directory for its own before `pg_dump` resolves the path again, and a sticky directory such as `/tmp` lets no one rename an entry they do not own.";
+/** Why `dump` reads the ACLs above `DUMP_DIR` on macOS alone, in deployment.md. */
+const DUMP_ANCESTOR_ACL_PROSE = [
+  "On macOS `dump` also runs `ls -lde` on each directory above `DUMP_DIR` on that path, from `/` down, and stops before it reads the password when one has an ACL entry that grants something (an entry line with `allow`), since such an entry can let another account rename what lies below without any mode bit showing it.",
+  "Deny-only ACLs above `DUMP_DIR` pass, such as the `group:everyone deny delete` entry macOS gives each home directory, since a deny entry grants no one anything; `DUMP_DIR` itself, the new directory and the dump stay refused on any ACL, since those pass their entries on to the dump.",
+  "On Linux this needs no listing: an ACL entry that grants write widens the mask, which shows in the group bits the `find -perm` test reads.",
+] as const;
+/** The same, in the learning note. */
+const NOTE_DUMP_ANCESTOR_ACL = [
+  "macOS-en a `dump` ezen az úton a `DUMP_DIR` fölötti minden könyvtáron, `/`-től lefelé, az `ls -lde`-t is lefuttatja, és a jelszó beolvasása előtt megáll, ha valamelyiken olyan ACL-bejegyzés van, amely engedélyez valamit (`allow`-t tartalmazó bejegyzéssor),",
+  "A `DUMP_DIR` fölötti, csak tiltó ACL-ek átmennek, mint a `group:everyone deny delete` bejegyzés, amelyet a macOS minden saját könyvtárra tesz, mert a tiltó bejegyzés senkinek sem ad semmit; maga a `DUMP_DIR`, az új könyvtár és a dump bármilyen ACL-lel megállítja a blokkot, mert ezek bejegyzései átszállnak a dumpra.",
+  "Linuxon erre nincs szükség: az írást engedő ACL-bejegyzés kiszélesíti a maszkot, és az a csoportbitekben látszik, amelyeket a `find -perm` vizsgál.",
+] as const;
+/** Printed where the path `DUMP_DIR` or `DUMP_FILE` resolves to holds a control character. */
+const resolvesToControl = (name: string) =>
+  `${name} resolves to a path holding a control character: stop`;
+/** Printed on macOS where a directory above `DUMP_DIR`, quoted, has an ACL entry that allows. */
+const ancestorAcl = (dir: string) =>
+  `'${dir}' has an ACL that allows access, which may let another account rename what lies below: stop`;
+/** The earlier wording that refused every `DUMP_DIR` under a macOS home directory. */
+const DUMP_HOME_REFUSED_STALE = [
+  "so a `DUMP_DIR` under your home is refused there",
+  "ezért ott a saját könyvtár alatti `DUMP_DIR`-t elutasítja",
+] as const;
+/** The same as `DUMP_PATH_PROSE`, in the learning note. */
+const NOTE_DUMP_PATH =
+  "A `dump` a jelszó beolvasása előtt akkor is megáll, ha a feloldott útvonal bármelyik könyvtára `/`-től a `DUMP_DIR`-ig nem a rooté vagy az operátoré, vagy a csoport vagy más írhatja, és nincs rajta sticky bit (`find -user`, `find -perm`): aki a `DUMP_DIR` fölötti könyvtárban átnevezhet egy bejegyzést, az ellenőrzött könyvtárat a sajátjára cserélhetné, mielőtt a `pg_dump` újra feloldja az útvonalat; egy sticky könyvtárban, mint a `/tmp`, senki sem nevezheti át a más bejegyzését.";
+/** The gate's local tool needs, in README.md. */
+const README_TEST_PREREQUISITES =
+  "On Linux the gate needs GNU coreutils `ls` (on Ubuntu 25.10 and later, install `coreutils-from-gnu`) and the `acl` package (`setfacl`); on macOS it needs the system's own `/bin/ls`.";
 /** Printed after `DUMP_FILE_ACL` where the dump was deleted but its directory could not be. */
 const DUMP_DIR_LEFT =
   "could not remove the dump's directory after deleting the dump: delete it with";
@@ -1348,6 +1382,8 @@ const NOTE_OLD_PASSWORD_LIMITS = [
 /** The dump's own checks, its printed cleanup and the block's `set +x`, in the learning note. */
 const NOTE_DUMP_CHECKS = [
   "A `dump` csak akkor olvassa be a jelszót, ha a `DUMP_DIR` az operátoré (`[ -O ]`), és sem a csoport, sem más nem írhatja (`find -perm`).",
+  NOTE_DUMP_PATH,
+  ...NOTE_DUMP_ANCESTOR_ACL,
   "A `dump` csak akkor halad tovább, ha a `command uname -s` `Linux`-ot vagy `Darwin`-t ír ki; minden más (Windowson a Git Bash, a Cygwin és az MSYS2 `MINGW*`, `MSYS*`, `UCRT64*` és `CLANG*` héjai, az üres kimenet, bármely ismeretlen platform) a jelszó beolvasása előtt megállítja, mert Windowson a tulajdonos- és jogosultság-ellenőrzés szintetikus, az `umask 077` pedig nem korlátozza az új könyvtár és a natív `pg_dump.exe` által létrehozott fájl örökölt NTFS-jogosultságait, így egy másik helyi fiók olvashatná a dumpot; a dumpot natív Linuxról vagy macOS-ről kell készíteni.",
   "WSL alatt a `uname -s` `Linux`, ezért ha a `command uname -r` `microsoft`-ot vagy `Microsoft`-ot tartalmaz, a `WSL_DISTRO_NAME` be van állítva, vagy létezik a `/proc/sys/fs/binfmt_misc/WSLInterop`, a `dump` a jelszó előtt megáll, bármi is a `DUMP_DIR`: WSL alatt egy Windows-meghajtó bárhová csatolható, nem csak az automount gyökere alá, és a feloldott útvonalból nem látszik, milyen fájlrendszer van alatta, így a blokk nem tudja ellenőrizni, hogy a dump privát marad-e.",
   "A felismerés csak erre a három jelre támaszkodik: egy egyedi kernelen vagy beállításon, amely egyiket sem mutatja, a WSL felismerése az operátor felelőssége.",
@@ -1699,6 +1735,7 @@ describe("the logical restore's target record", () => {
       "A `restore` és a többi mód Windowson is fut, mert csak olvas.",
       "a teszt a platformra állít: Windowson megáll, máshol lefut",
       "ahogy a GNU és a macOS `ls` teszi",
+      ...DUMP_HOME_REFUSED_STALE,
     ]) {
       expect(note, stale).not.toContain(stale);
     }
@@ -3146,19 +3183,17 @@ const LINUX_RELEASE = "6.1.0-28-amd64";
 const WSL_RELEASES = ["5.15.153.1-microsoft-standard-WSL2", "4.4.0-19041-Microsoft"];
 
 /**
- * What the stubbed `ls --version` answers: the system's own (`system`), GNU coreutils' first line
- * (`gnu`), BusyBox's banner (`busybox`), uutils coreutils' first line, as Ubuntu 25.10 ships it
- * (`uutils`), or a failure with no output (`fail`).
+ * What the stubbed `ls --version` answers: GNU coreutils' first line (`gnu`, the default, so the
+ * host's own `ls`, uutils' on Ubuntu 25.10 say, decides no stubbed test), BusyBox's banner
+ * (`busybox`), uutils coreutils' first line, as Ubuntu 25.10 ships it (`uutils`), or a failure with
+ * no output (`fail`). A stubbed Darwin never asks.
  */
-type LsVersion = "system" | "gnu" | "busybox" | "uutils" | "fail";
+type LsVersion = "gnu" | "busybox" | "uutils" | "fail";
+/** The first line the stubbed `ls --version` prints by default. */
+const STUB_GNU_LS_VERSION = "ls (GNU coreutils) 9.4";
 
-/**
- * The `uname -s` the stubbed block sees by default, and the `ls --version` it gets by default:
- * macOS answers Darwin and its BSD `ls` has no `--version`, so a stubbed Linux there sees GNU's
- * answer; elsewhere Linux, with the system's own `ls --version` (Git Bash's is GNU coreutils).
- */
+/** The `uname -s` the stubbed block sees by default: the host's own family, Darwin or Linux. */
 const HOST_UNAME = process.platform === "darwin" ? "Darwin" : "Linux";
-const HOST_LS_VERSION: LsVersion = process.platform === "darwin" ? "gnu" : "system";
 
 /**
  * The executable `uname` a block finds on PATH: the block runs `command uname`, which skips shell
@@ -3181,51 +3216,68 @@ function unameScript(
   return `#!/bin/sh\ncase "$1" in -r) ${onRelease} ;; *) echo ${shellQuoted(answer)} ;; esac\n`;
 }
 
-/** The system's own `ls`, looked up as `SYSTEM_UNAME` is. */
-const SYSTEM_LS = (() => {
-  const found = spawnSync(BASH, ["-c", "command -v ls"], { encoding: "utf8" });
+/**
+ * The system's own `stat`, looked up as `SYSTEM_UNAME` is: the stubbed `ls` takes a listing's mode
+ * from it, GNU's `-c %A` or BSD's `-f %Sp`, so the host's `ls` flavour never shapes a listing.
+ */
+const SYSTEM_STAT = (() => {
+  const found = spawnSync(BASH, ["-c", "command -v stat"], { encoding: "utf8" });
   const path = found.status === 0 ? found.stdout.trim() : "";
-  return path.startsWith("/") ? path : "/bin/ls";
+  return path.startsWith("/") ? path : "/usr/bin/stat";
 })();
 
 /** What the dump block lists with `ls -ld`: `DUMP_DIR`, the directory it made, and the dump. */
+
+/** An `ls -le` ACL entry line that grants something. */
+const ALLOW_ENTRY = " 0: group:everyone allow list,search,read,file_inherit,directory_inherit";
+/** The deny-only entry macOS puts on every home directory, which grants no one anything. */
+const HOME_DENY_ENTRY = " 0: group:everyone deny delete";
 type AclTarget = "DUMP_DIR" | "directory" | "dump";
 
 /**
  * The executable `ls` a block finds on PATH (it runs `command ls`). `--version` answers as
- * `lsVersion` says. A listing hands over to the system's own, reports the path it listed to stderr
- * as `LS <path>`, and where that path is `aclOn` (told by the names the block uses:
+ * `lsVersion` says. A listing reports the path it listed to stderr as `LS <path>`, prints one line
+ * whose first field is the entry's real mode, read with the system's `stat` (it fails where the
+ * entry does not exist), and where that path is `aclOn` (told by the names the block uses:
  * `identity.dump`, `ticketarena-dump.*`, anything else for `DUMP_DIR`) marks an ACL: for `ls -ld`,
  * as GNU does, with a `+` after the mode; for `ls -lde`, as macOS does, with an ACL entry line
- * after the first. `ls -lde` is the system's own on macOS and is emulated with `ls -ld` elsewhere.
+ * after the first. `ls -lde` is macOS's own `/bin/ls` on macOS, never a GNU `ls` first on the
+ * host's PATH, and is emulated with the `ls -ld` line elsewhere.
  * `xattr` puts macOS's `@` for extended attributes after the mode of every listing, which in an
  * `ls -ld` listing takes the place of the ACL's `+`, as on macOS. `noE` makes `ls -lde` fail as GNU
- * `ls` does, which has no `-e`.
+ * `ls` does, which has no `-e`. `aclAbove` marks an ACL on that one path as well, a directory above
+ * `DUMP_DIR`, which the names alone would take for `DUMP_DIR`. `aclEntries` are the ACL entry lines
+ * `ls -lde` prints under a marked entry, by default one `allow` entry.
  */
 function lsScript(
   aclOn: AclTarget | undefined,
   {
-    lsVersion = HOST_LS_VERSION,
+    lsVersion = "gnu",
     xattr = false,
     noE = false,
+    aclAbove = "",
+    aclEntries = [ALLOW_ENTRY],
   }: {
     lsVersion?: LsVersion | undefined;
     xattr?: boolean | undefined;
     noE?: boolean | undefined;
+    aclAbove?: string | undefined;
+    aclEntries?: readonly string[] | undefined;
   } = {},
 ): string {
-  const system = shellQuoted(SYSTEM_LS);
+  const stat = shellQuoted(SYSTEM_STAT);
   const versionAnswer = {
-    system: `exec ${system} --version`,
-    gnu: "echo 'ls (GNU coreutils) 9.4'; exit 0",
+    gnu: `echo ${shellQuoted(STUB_GNU_LS_VERSION)}; exit 0`,
     busybox: "echo 'BusyBox v1.36.1 (2024-06-10 07:11:47 UTC) multi-call binary.'; exit 0",
     uutils: "echo 'ls (uutils coreutils) 0.2.2'; exit 0",
     fail: "exit 1",
   }[lsVersion];
+  const modeLine = [
+    `mode=$(${stat} -c %A -- "$last" 2>/dev/null || ${stat} -f %Sp -- "$last") || exit $?`,
+    'out="$mode 1 owner group 0 Jan 1 00:00 $last"',
+  ].join("; ");
   const longEntries =
-    process.platform === "darwin"
-      ? `out=$(${system} -lde -- "$last") || exit $?`
-      : `out=$(${system} -ld -- "$last") || exit $?`;
+    process.platform === "darwin" ? `out=$(/bin/ls -lde -- "$last") || exit $?` : modeLine;
   return [
     "#!/bin/sh",
     "for last; do :; done",
@@ -3234,16 +3286,17 @@ function lsScript(
     'if [ "$1" = -lde ]; then',
     `  ${longEntries}`,
     "else",
-    `  out=$(${system} "$@") || exit $?`,
+    `  ${modeLine}`,
     "fi",
     'echo "LS $last" >&2',
     'case "$last" in */identity.dump) kind=dump ;; */ticketarena-dump.*) kind=directory ;; *) kind=DUMP_DIR ;; esac',
     `acl=no; [ "$kind" = ${shellQuoted(aclOn ?? "none")} ] && acl=yes`,
+    `[ -n ${shellQuoted(aclAbove)} ] && [ "$last" = ${shellQuoted(aclAbove)} ] && acl=yes`,
     'if [ "$1" = -lde ]; then',
     `  mode=\${out%% *}`,
     `  if [ ${xattr ? "yes" : "no"} = yes ]; then case "$mode" in *@) ;; *) out="$mode@ \${out#* }" ;; esac; fi`,
     "  printf '%s\\n' \"$out\"",
-    "  [ $acl = no ] || echo ' 0: group:everyone allow list,search,read,file_inherit,directory_inherit'",
+    `  [ $acl = no ] || printf '%s\\n' ${aclEntries.map(shellQuoted).join(" ")}`,
     "  exit 0",
     "fi",
     // macOS's ls -l prints @ for extended attributes and then no + for an ACL.
@@ -3263,6 +3316,34 @@ function removalStubs(fail: boolean | undefined, failRmdir: boolean | undefined)
     fail === true ? "rm() { return 1; }" : 'rm() { /bin/rm "$@"; }',
     fail === true || failRmdir === true ? "rmdir() { return 1; }" : 'rmdir() { /bin/rmdir "$@"; }',
   ];
+}
+
+/**
+ * The `ls` the real-ACL test runs, chosen by path, never by the host's PATH: on Linux `/usr/bin/ls`
+ * or `/bin/ls`, which must be GNU coreutils' (uutils' marks ACLs in a way not verified), so the test
+ * fails naming that need rather than skip; macOS's own `/bin/ls`; Git Bash's `/usr/bin/ls` on Windows.
+ */
+function realAclLs(): string {
+  if (process.platform === "darwin") {
+    return "/bin/ls";
+  }
+  const found = spawnSync(
+    BASH,
+    ["-c", 'for p in /usr/bin/ls /bin/ls; do [ -x "$p" ] && { echo "$p"; exit 0; }; done; exit 1'],
+    { encoding: "utf8" },
+  );
+  const path = found.stdout.trim();
+  expect(path, "the real-ACL test needs ls at /usr/bin/ls or /bin/ls").not.toBe("");
+  if (process.platform === "linux") {
+    const version = spawnSync(BASH, ["-c", `${shellQuoted(path)} --version`], {
+      encoding: "utf8",
+    }).stdout;
+    expect(
+      version,
+      `the real-ACL test needs GNU coreutils ls at ${path} (on Ubuntu 25.10 and later install coreutils-from-gnu)`,
+    ).toContain("GNU coreutils");
+  }
+  return path;
 }
 
 /**
@@ -3293,6 +3374,77 @@ function grantRealAcl(dir: string): void {
     });
     expect(tagged.status, tagged.stderr).toBe(0);
   }
+}
+
+/**
+ * The `find` function the stubbed block runs: it reports each path it is asked about to stderr
+ * (fd 3) as `FIND <path>` and hands over to the system's own, except that for the path `foreignOwner`
+ * every `-user` test fails, as for a directory another uid owns, which a test cannot make without
+ * root.
+ */
+function findStub(foreignOwner = ""): string {
+  return [
+    `FOREIGN=${shellQuoted(foreignOwner)}`,
+    "find() {",
+    `  local IFS=$' \\t\\n' arg skip=`,
+    "  local -a args=()",
+    '  echo "FIND $1" >&3',
+    '  for arg in "$@"; do',
+    '    if [ -n "$skip" ]; then skip=; continue; fi',
+    '    if [ -n "$FOREIGN" ] && [ "$1" = "$FOREIGN" ] && [ "$arg" = -user ]; then args+=(-false); skip=1; continue; fi',
+    '    args+=("$arg")',
+    "  done",
+    `  /usr/bin/find "\${args[@]}"`,
+    "}",
+  ].join("\n");
+}
+
+/** The `ls` on the guard PATH: `realLs` itself where given, else the `lsScript` stub. */
+function lsExecutable(options: {
+  aclOn?: AclTarget | undefined;
+  lsVersion?: LsVersion | undefined;
+  xattr?: boolean | undefined;
+  noE?: boolean | undefined;
+  aclAbove?: string | undefined;
+  aclEntries?: readonly string[] | undefined;
+  realLs?: string | undefined;
+}): string {
+  return options.realLs === undefined
+    ? lsScript(options.aclOn, options)
+    : `#!/bin/sh\nexec ${shellQuoted(options.realLs)} "$@"\n`;
+}
+
+/**
+ * Where the platform has POSIX modes, the block stopped before psql with `message`; Git Bash maps
+ * none onto NTFS, so there every directory reads as drwxr-xr-x and the block dumps.
+ */
+function expectStoppedWhereModesExist(
+  run: { stdout: string; stderr: string; psqlCalls: string[] },
+  message: string,
+): void {
+  if (process.platform === "win32") {
+    expect(run.stdout).toContain("AFTER rc=0");
+    return;
+  }
+  expect(run.psqlCalls).toEqual([]);
+  expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+  expect(run.stderr).toContain(message);
+}
+
+/**
+ * `mode` as `ls -l` and `stat -c %A` print it: the type character (`d` for a directory, `-` for
+ * anything else here) and the three rwx triplets, with setuid, setgid and sticky shown as `s`/`S`
+ * and `t`/`T` in place of the matching execute bit.
+ */
+function modeString(mode: number): string {
+  const triplet = (shift: number, special: number, set: string, unset: string) => {
+    const bits = (mode >> shift) & 0o7;
+    const execute = (bits & 0o1) !== 0;
+    const last = (mode & special) !== 0 ? (execute ? set : unset) : execute ? "x" : "-";
+    return `${bits & 0o4 ? "r" : "-"}${bits & 0o2 ? "w" : "-"}${last}`;
+  };
+  const type = (mode & 0o170000) === 0o040000 ? "d" : "-";
+  return `${type}${triplet(6, 0o4000, "s", "S")}${triplet(3, 0o2000, "s", "S")}${triplet(0, 0o1000, "t", "T")}`;
 }
 
 /** A parent shell's function `uname` printing `answer`, or none: the block must not consult it. */
@@ -3354,8 +3506,9 @@ describe("the record-bound psql block", () => {
    * checks for WSL's interop registration (by default one that does not exist). The `ls` script on
    * the guard PATH is the system's own, marking an ACL on the entry `aclOn` names, answering
    * `--version` as `lsVersion` says, marking extended attributes with `xattr` and failing `ls -lde`
-   * with `noE` (see `lsScript`). `failRemoval` makes `rm` and `rmdir` fail without removing
-   * anything, and `failRmdir` only `rmdir`. The stubs set
+   * with `noE` and marking an ACL on the path `aclAbove` too, with the entry lines `aclEntries` (see `lsScript`); `realLs` puts that `ls` itself there instead. `failRemoval` makes
+   * `rm` and `rmdir` fail without removing anything, and `failRmdir` only `rmdir`. `find` is
+   * `findStub(foreignOwner)`. The stubs set
    * their own IFS, so `ifs`, which
    * the parent shell sets before the block as an operator's shell might, steers only the block;
    * `xtrace` turns on `set -x` in that shell.
@@ -3385,8 +3538,12 @@ describe("the record-bound psql block", () => {
       lsVersion?: LsVersion;
       xattr?: boolean;
       noE?: boolean;
+      aclAbove?: string;
+      aclEntries?: readonly string[];
       failRemoval?: boolean;
       failRmdir?: boolean;
+      foreignOwner?: string;
+      realLs?: string;
     } = {},
   ) {
     const password = options.password ?? PASSWORD;
@@ -3426,7 +3583,7 @@ describe("the record-bound psql block", () => {
       // mktemp, find, rm and rmdir are the externals the block runs itself; the guard PATH holds only
       // the CLI stubs.
       'mktemp() { /usr/bin/mktemp "$@"; }',
-      'find() { /usr/bin/find "$@"; }',
+      findStub(options.foreignOwner),
       ...removalStubs(options.failRemoval, options.failRmdir),
       unameFunction(options.unameFunction),
       wslDistroExport(options.wslDistro),
@@ -3447,7 +3604,7 @@ describe("the record-bound psql block", () => {
     const uname = unameScript(options.uname, options.unameRelease);
     const run = runGuardedBash(script, options.input ?? `${password}\n`, checkoutRoot, {
       uname,
-      ls: lsScript(options.aclOn, options),
+      ls: lsExecutable(options),
     });
     expect(run.marker, "the block reached a real CLI past its stub").toBe("");
     const psqlCalls = run.stderr.split("\n").filter((line) => line.startsWith("CALL "));
@@ -3878,6 +4035,31 @@ describe("the record-bound psql block", () => {
     }
   });
 
+  // A link can lead a typed path free of control characters to a name holding a newline. Windows
+  // allows no newline in a file name, so there the test asserts that refusal instead of skipping.
+  it("runs nothing and reads no password with DUMP_DIR a link to a directory whose name holds a newline (STEP='dump')", () => {
+    const target = join(dumpRoot, "new\nline");
+    if (process.platform === "win32") {
+      expect(() => mkdirSync(target)).toThrow();
+      return;
+    }
+    mkdirSync(target, { mode: 0o700 });
+    const link = join(dumpRoot, "to-newline");
+    symlinkSync(target, link);
+    try {
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      const run = runStubbed({ step: "dump", dumpDir: bashPath(link) }, { input: "" });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(resolvesToControl("DUMP_DIR"));
+      expect(run.stderr).not.toContain("no password read");
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
   // Git Bash maps no POSIX mode onto NTFS: every directory reads as drwxr-xr-x there, so the check
   // can refuse nothing on Windows, which is why `dump` refuses Windows itself. With uname answering
   // Linux, the test asserts that on Windows rather than skipping it.
@@ -3902,6 +4084,100 @@ describe("the record-bound psql block", () => {
       }
     });
   }
+
+  /** `path` as `pwd -P` names it in bash once every link in it is resolved. */
+  const physical = (path: string) =>
+    spawnSync(BASH, ["-c", 'cd -P -- "$1" && pwd -P', "bash", bashPath(path)], {
+      encoding: "utf8",
+    }).stdout.trim();
+  /** Every directory from `/` down to the resolved `dir`, as the block walks them. */
+  const pathFromRoot = (dir: string) => [
+    "/",
+    ...dir
+      .split("/")
+      .filter((part) => part !== "")
+      .map((_, index, parts) => `/${parts.slice(0, index + 1).join("/")}`),
+  ];
+
+  // Another account that may rename entries in a directory above DUMP_DIR can swap the checked
+  // DUMP_DIR for its own before pg_dump resolves the path again. Git Bash maps no POSIX mode onto
+  // NTFS, so there the open parent reads as drwxr-xr-x and the block passes: asserted, not skipped.
+  it.each([
+    ["777", 0o777],
+    ["770", 0o770],
+    ["707", 0o707],
+  ])(
+    "reads no password when a directory above DUMP_DIR has mode %s, writable by group or others without the sticky bit",
+    (_, mode) => {
+      const parent = mkdtempSync(join(dumpRoot, "open-parent-"));
+      const inner = join(parent, "inner");
+      mkdirSync(inner, { mode: 0o700 });
+      chmodSync(parent, mode);
+      try {
+        // A password on stdin, so a Windows run dumps; elsewhere no psql call shows the block
+        // stopped before it read it.
+        const run = runStubbed({ step: "dump", dumpDir: bashPath(inner) });
+
+        expectStoppedWhereModesExist(run, changeableBy(physical(parent)));
+      } finally {
+        chmodSync(parent, 0o700);
+        rmSync(parent, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    ["1777", 0o1777],
+    ["1770", 0o1770],
+  ])(
+    "dumps under a sticky directory with mode %s, as /tmp is, where others cannot rename what they do not own",
+    (_, mode) => {
+      const parent = mkdtempSync(join(dumpRoot, "sticky-parent-"));
+      const inner = join(parent, "inner");
+      mkdirSync(inner, { mode: 0o700 });
+      chmodSync(parent, mode);
+      try {
+        const run = runStubbed({ step: "dump", dumpDir: bashPath(inner) });
+
+        expect(run.stderr).not.toContain("can be changed by another account");
+        expect(run.stdout).toContain("AFTER rc=0");
+        expect(printedDump(run.stdout)).toBeDefined();
+      } finally {
+        chmodSync(parent, 0o700);
+        rmSync(parent, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("reads no password when a directory above DUMP_DIR is owned by another uid", () => {
+    const above = physicalDumpDir.slice(0, physicalDumpDir.lastIndexOf("/"));
+    const run = runStubbed({ step: "dump" }, { foreignOwner: above, input: "" });
+
+    expect(run.psqlCalls).toEqual([]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain(changeableBy(above));
+    expect(run.stderr).not.toContain("no password read");
+  });
+
+  it("reads no password when / itself is owned by another uid", () => {
+    const run = runStubbed({ step: "dump" }, { foreignOwner: "/", input: "" });
+
+    expect(run.psqlCalls).toEqual([]);
+    expect(run.stderr).toContain(changeableBy("/"));
+    expect(run.stderr).not.toContain("no password read");
+  });
+
+  it("checks the owner and mode of every directory from / down to DUMP_DIR, in that order, before the password", () => {
+    const run = runStubbed({ step: "dump" });
+    const asked = run.stderr.split("\n").filter((line) => line.startsWith("FIND "));
+
+    expect(run.stdout).toContain("AFTER rc=0");
+    // The first is DUMP_DIR's own mode check, which allows no sticky bit.
+    expect(asked).toEqual([
+      `FIND ${physicalDumpDir}`,
+      ...pathFromRoot(physicalDumpDir).map((dir) => `FIND ${dir}`),
+    ]);
+  });
 
   it("stops when pg_dump left a directory, not a regular file, at the dump's path", () => {
     const run = runStubbed({ step: "dump" }, { dumpAs: "directory" });
@@ -4160,12 +4436,72 @@ describe("the record-bound psql block", () => {
       it(`dumps on macOS when ls -lde shows one line, ${label} the @ of an xattr`, () => {
         const run = runStubbed({ step: "dump" }, { uname: "Darwin", xattr });
         const listed = run.stderr.split("\n").filter((line) => line.startsWith("LS "));
+        const written = printedDump(run.stdout) ?? "";
 
         expect(run.stdout).toContain("AFTER rc=0");
-        expect(printedDump(run.stdout)).toBeDefined();
-        expect(listed).toHaveLength(3);
+        expect(written).not.toBe("");
+        // DUMP_DIR, then each directory above it from /, then the new directory and the dump.
+        expect(listed).toEqual([
+          `LS ${physicalDumpDir}`,
+          ...pathFromRoot(physicalDumpDir)
+            .slice(0, -1)
+            .map((dir) => `LS ${dir}`),
+          `LS ${written.replace(/\/identity\.dump$/, "")}`,
+          `LS ${written}`,
+        ]);
       });
     }
+
+    it("reads no password on macOS when ls -lde shows an ACL on a directory above DUMP_DIR", () => {
+      const above = physicalDumpDir.slice(0, physicalDumpDir.lastIndexOf("/")) || "/";
+      const run = runStubbed({ step: "dump" }, { uname: "Darwin", aclAbove: above, input: "" });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(ancestorAcl(above));
+      expect(run.stderr).not.toContain("no password read");
+    });
+
+    it("dumps on macOS when a directory above DUMP_DIR has only a deny entry, as home directories do", () => {
+      const above = physicalDumpDir.slice(0, physicalDumpDir.lastIndexOf("/")) || "/";
+      const run = runStubbed(
+        { step: "dump" },
+        { uname: "Darwin", aclAbove: above, aclEntries: [HOME_DENY_ENTRY] },
+      );
+
+      expect(run.stdout).toContain("AFTER rc=0");
+      expect(printedDump(run.stdout)).toBeDefined();
+      expect(run.stderr).not.toContain(ancestorAcl(above));
+    });
+
+    it("reads no password on macOS when a directory above DUMP_DIR has a deny and an allow entry", () => {
+      const above = physicalDumpDir.slice(0, physicalDumpDir.lastIndexOf("/")) || "/";
+      const run = runStubbed(
+        { step: "dump" },
+        {
+          uname: "Darwin",
+          aclAbove: above,
+          aclEntries: [HOME_DENY_ENTRY, " 1: user:other allow add_file,delete_child"],
+          input: "",
+        },
+      );
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(ancestorAcl(above));
+      expect(run.stderr).not.toContain("no password read");
+    });
+
+    it("reads no password on macOS when DUMP_DIR itself has only a deny entry", () => {
+      const run = runStubbed(
+        { step: "dump" },
+        { uname: "Darwin", aclOn: "DUMP_DIR", aclEntries: [HOME_DENY_ENTRY], input: "" },
+      );
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(DUMP_DIR_ACL);
+    });
 
     it("dumps on Linux when GNU ls marks no ACL", () => {
       const run = runStubbed({ step: "dump" }, { uname: "Linux", lsVersion: "gnu" });
@@ -4195,20 +4531,51 @@ describe("the record-bound psql block", () => {
     });
 
     // The stubbed block answers Linux off macOS by default, so every dump test there runs the GNU
-    // check against the system's ls through the stub: Git Bash's on Windows.
-    it("hands ls --version to the system's ls, GNU coreutils off macOS", () => {
+    // check: the stub answers it, so the host's own ls (uutils' on Ubuntu 25.10, say) decides none.
+    it("answers ls --version with a fixed GNU coreutils line by default, whatever the host's ls", () => {
       const run = runGuardedBash('command ls --version\necho "AFTER rc=$?"\n', "", undefined, {
-        ls: lsScript(undefined, { lsVersion: "system" }),
+        ls: lsScript(undefined),
       });
 
-      // macOS's BSD ls has no --version and fails on it.
-      expect(run.stdout.includes("GNU coreutils")).toBe(process.platform !== "darwin");
-      expect(run.stdout.includes("AFTER rc=0")).toBe(process.platform !== "darwin");
+      expect(run.stdout).toBe(`${STUB_GNU_LS_VERSION}\nAFTER rc=0\n`);
+    });
+
+    it("takes a listing's mode from stat, not from the host's ls", () => {
+      const dir = freshDumpDir();
+      const run = runGuardedBash(
+        `command ls -ld -- ${shellQuoted(bashPath(dir))}\necho "AFTER rc=$?"\n`,
+        "",
+        undefined,
+        { ls: lsScript(undefined, { lsVersion: "fail" }) },
+      );
+      const mode = spawnSync(
+        BASH,
+        [
+          "-c",
+          `${shellQuoted(SYSTEM_STAT)} -c %A -- "$1" 2>/dev/null || ${shellQuoted(SYSTEM_STAT)} -f %Sp -- "$1"`,
+          "bash",
+          bashPath(dir),
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+
+      expect(mode).toMatch(/^d[-rwxsStT]{9}$/);
+      // Git Bash's stat is synthetic, every directory drwxr-xr-x, while Node reports NTFS's
+      // read-only flag (rw-rw-rw-): elsewhere both read the same mode bits.
+      if (process.platform === "win32") {
+        expect(mode).toBe("drwxr-xr-x");
+      } else {
+        expect(mode).toBe(modeString(statSync(dir).mode));
+      }
+      expect(run.stdout).toBe(`${mode} 1 owner group 0 Jan 1 00:00 ${bashPath(dir)}\nAFTER rc=0\n`);
     });
   });
 
-  it("lists DUMP_DIR, the new directory and the dump, and dumps when ls marks no ACL", () => {
-    const run = runStubbed({ step: "dump" });
+  // On Linux an ACL that grants write shows in the group bits find reads, so no directory above
+  // DUMP_DIR is listed: an ACL ls would mark on one stops nothing.
+  it("lists DUMP_DIR, the new directory and the dump on Linux, no directory above, and dumps when ls marks no ACL on them", () => {
+    const above = physicalDumpDir.slice(0, physicalDumpDir.lastIndexOf("/")) || "/";
+    const run = runStubbed({ step: "dump" }, { uname: "Linux", aclAbove: above });
     const written = printedDump(run.stdout) ?? "";
     const listed = run.stderr.split("\n").filter((line) => line.startsWith("LS "));
 
@@ -4229,7 +4596,10 @@ describe("the record-bound psql block", () => {
   it("refuses a DUMP_DIR with a real inherited or default ACL where ls can show one", () => {
     const dir = freshDumpDir();
     grantRealAcl(dir);
-    const run = runStubbed({ step: "dump", dumpDir: bashPath(dir) }, { input: "" });
+    const run = runStubbed(
+      { step: "dump", dumpDir: bashPath(dir) },
+      { input: "", realLs: realAclLs() },
+    );
 
     if (process.platform === "win32") {
       expect(run.stderr).not.toContain(DUMP_DIR_ACL);
@@ -4239,6 +4609,15 @@ describe("the record-bound psql block", () => {
       expect(run.stderr).toContain(DUMP_DIR_ACL);
       expect(run.stderr).not.toContain("no password read");
     }
+  });
+
+  it("states the tools the gate needs locally in README.md, beside the commands that run it", () => {
+    const readme = readFileSync(resolve(repoRoot, "README.md"), "utf8").replace(/\s+/g, " ");
+
+    expect(readme).toContain(README_TEST_PREREQUISITES);
+    expect(readme.indexOf(README_TEST_PREREQUISITES)).toBeGreaterThan(
+      readme.indexOf("pnpm run verify:gate"),
+    );
   });
 
   it("asks the uname on PATH, not a shell function named uname in the parent shell", () => {
@@ -4523,6 +4902,9 @@ describe("the record-bound psql block", () => {
       "and the dump's cleanup command, `rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for bash.",
       "Once the restore is verified, when the apps run on the new cluster, delete the dump with that printed command: it removes the one file and its then empty directory, and nothing else.",
       "`dump` also stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can write there could swap the dump's directory for their own.",
+      DUMP_PATH_PROSE,
+      ...DUMP_ANCESTOR_ACL_PROSE,
+      "Each also stops before it reads the password when the resolved path holds a control character, since a link can lead a clean typed path to a name with a newline.",
       ...DUMP_WINDOWS_PROSE,
       ...DUMP_ACL_PROSE,
       "`restore` also stops before it reads the password when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not match `ticketarena-dump.*`, the template of the directories `dump` makes.",
@@ -4548,6 +4930,8 @@ describe("the record-bound psql block", () => {
       "a refusal on any one of them counts: an address that accepts the old password still makes psql succeed",
       ...DUMP_WSL_PREFIX_STALE,
       "as GNU and macOS `ls` do",
+      "The ownership half of the check is not tested",
+      ...DUMP_HOME_REFUSED_STALE,
     ]) {
       expect(prose, stale).not.toContain(stale);
     }

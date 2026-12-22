@@ -1059,10 +1059,24 @@ directory up to `/`, so another name of the checkout does not hide it (the tests
 link, a junction on Windows; another name such as a bind mount of the checkout is not tested): a
 value starting with `-` would reach pg_restore as an option, where a later `--dbname=` would take
 the load away from the record, and the `--` before `"$DUMP_FILE"` ends pg_restore's options as well;
-a path compared as typed could still reach the checkout through `..` or a symbolic link. `dump` also
+a path compared as typed could still reach the checkout through `..` or a symbolic link. Each also
+stops before it reads the password when the resolved path holds a control character, since a link
+can lead a clean typed path to a name with a newline. `dump` also
 stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group
 nor others may write to it (`find -perm`), since whoever can write there could swap the dump's
-directory for their own. `dump` runs only where these checks and `umask 077` mean something: unless
+directory for their own. `dump` also stops before it reads the password unless every directory on
+the resolved path, from `/` down to `DUMP_DIR` itself, is owned by root or by your user and is not
+writable by group or others unless it has the sticky bit (`find -user`, `find -perm`): another
+account that may rename an entry in a directory above `DUMP_DIR` could swap the checked directory
+for its own before `pg_dump` resolves the path again, and a sticky directory such as `/tmp` lets no
+one rename an entry they do not own. On macOS `dump` also runs `ls -lde` on each directory above
+`DUMP_DIR` on that path, from `/` down, and stops before it reads the password when one has an ACL
+entry that grants something (an entry line with `allow`), since such an entry can let another
+account rename what lies below without any mode bit showing it. Deny-only ACLs above `DUMP_DIR`
+pass, such as the `group:everyone deny delete` entry macOS gives each home directory, since a deny
+entry grants no one anything; `DUMP_DIR` itself, the new directory and the dump stay refused on any
+ACL, since those pass their entries on to the dump. On Linux this needs no listing: an ACL entry that grants write widens the
+mask, which shows in the group bits the `find -perm` test reads. `dump` runs only where these checks and `umask 077` mean something: unless
 `command uname -s` prints `Linux` or `Darwin`, it stops before it reads the password, so a Windows
 shell (Git Bash, Cygwin, or MSYS2's `MINGW*`, `MSYS*`, `UCRT64*` and `CLANG*` shells), an empty
 answer and any other platform are refused. On Windows the owner and mode checks are synthetic, every
@@ -1078,8 +1092,9 @@ of them, telling WSL apart is the operator's responsibility. Take the dump from 
 macOS. `command` keeps a shell function or alias named `uname` from changing the check. The block
 runs in a fork of your shell, so the functions and aliases it inherits for `psql`, `pg_dump` and the
 other tools are your own environment, not a trust boundary. `restore` and the other modes run on
-Windows and under WSL too: they only read. The ownership half of the check is not tested, since a
-test cannot make a directory another user owns. `restore` also stops before it reads the password
+Windows and under WSL too: they only read. `DUMP_DIR`'s own `[ -O ]` test is not
+exercised, since a test cannot make a directory another user owns; the owner test of the directories
+above it is exercised through a stubbed `find`. `restore` also stops before it reads the password
 when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not match
 `ticketarena-dump.*`, the template of the directories `dump` makes. `dump` sets `umask 077`, creates
 a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and has
@@ -1201,6 +1216,11 @@ expands.
         [ -d "$parent" ] || { echo "DUMP_FILE is not in an existing directory: stop" >&2; exit 1; }
       fi
       resolved=$(cd -P -- "$parent" && pwd -P) || { echo "$name cannot be resolved: stop" >&2; exit 1; }
+      # A link can lead a clean typed path to a name with a newline, which the walks and the
+      # printed cleanup command would misread.
+      case "$resolved" in
+        *[[:cntrl:]]*) echo "$name resolves to a path holding a control character: stop" >&2; exit 1 ;;
+      esac
       # Typed text proves nothing about where a path lands, and one directory can have several
       # names (a link, a mount): each directory up to / is compared with the checkout by identity.
       dir=$resolved
@@ -1218,6 +1238,22 @@ expands.
         writable=$(find "$resolved" -maxdepth 0 \( -perm -020 -o -perm -002 \)) ||
           { echo "cannot read the mode of DUMP_DIR: stop" >&2; exit 1; }
         [ -z "$writable" ] || { echo "DUMP_DIR is writable by group or others: stop" >&2; exit 1; }
+        # pg_dump resolves the path again when it writes: another account that may rename an entry
+        # in any directory above DUMP_DIR could swap the checked directory for its own. A sticky
+        # directory such as /tmp lets no one rename an entry they do not own.
+        component=/
+        rest=${resolved#/}
+        while :; do
+          trusted=$(find "$component" -maxdepth 0 \( -user 0 -o -user "$EUID" \) \
+            ! \( \( -perm -0002 -o -perm -0020 \) ! -perm -1000 \)) ||
+            { echo "cannot read the owner and mode of '$component': stop" >&2; exit 1; }
+          [ -n "$trusted" ] || { echo "'$component' can be changed by another account: stop" >&2; exit 1; }
+          [ -n "$rest" ] || break
+          case "$rest" in
+            */*) component=${component%/}/${rest%%/*}; rest=${rest#*/} ;;
+            *) component=${component%/}/$rest; rest= ;;
+          esac
+        done
         # An inherited (macOS) or default (Linux) ACL on DUMP_DIR passes to the new directory and
         # the dump past the owner, mode and umask checks. GNU ls marks an ACL with a + after the
         # mode; BusyBox's marks none, and how uutils' marks one is not verified, so both are
@@ -1242,6 +1278,21 @@ expands.
             if [[ $mode == *+* ]]; then echo acl; else echo none; fi
           fi
         }
+        # macOS only. Prints allow or none, and fails when the entry cannot be listed. A deny-only
+        # entry, such as the everyone deny delete macOS puts on every home directory, grants no
+        # other account anything; an entry line of the ls -le form ' N: <who> allow <perms>' may.
+        acl_grants() {
+          local listing line
+          listing=$(command ls -lde -- "$1") || return 1
+          # The entry's own line holds its name, which may itself read ' allow '.
+          [[ $listing == *$'\n'* ]] || { echo none; return 0; }
+          while IFS= read -r line; do
+            case "$line" in
+              *' allow '*) echo allow; return 0 ;;
+            esac
+          done <<< "${listing#*$'\n'}"
+          echo none
+        }
         if ! state=$(acl_state "$resolved"); then
           # GNU ls, from Homebrew say, has no -e, so on macOS a failure is most likely the wrong ls.
           if [ "$os" = Darwin ]; then
@@ -1253,6 +1304,25 @@ expands.
         fi
         [ "$state" = none ] ||
           { echo "DUMP_DIR has an ACL, which may give others access to the dump: stop" >&2; exit 1; }
+        # On macOS an ACL entry on a directory above DUMP_DIR can let another account rename what
+        # lies below without any mode bit showing it. Only an allow entry can; nothing above passes
+        # entries into the dump, so deny-only ACLs pass here while DUMP_DIR stays strict. On Linux an
+        # ACL entry that grants write widens the mask, which shows in the group bits, so the find
+        # walk above already refuses it.
+        if [ "$os" = Darwin ]; then
+          component=/
+          rest=${resolved#/}
+          while [ -n "$rest" ]; do
+            state=$(acl_grants "$component") ||
+              { echo "cannot list '$component' with ls -lde: stop" >&2; exit 1; }
+            [ "$state" = none ] ||
+              { echo "'$component' has an ACL that allows access, which may let another account rename what lies below: stop" >&2; exit 1; }
+            case "$rest" in
+              */*) component=${component%/}/${rest%%/*}; rest=${rest#*/} ;;
+              *) component=${component%/}/$rest; rest= ;;
+            esac
+          done
+        fi
       else
         case "${resolved##*/}" in
           ticketarena-dump.*) ;;
@@ -1381,40 +1451,47 @@ stops before it reads the password, with empty stdin, when `DUMP_DIR` is marked,
 path and leaves neither the dump nor its directory when the dump is marked; unmarked, with one `ls
 -lde` line with or without `@` on macOS, it lists `DUMP_DIR`, the new directory and the dump, and
 dumps. With `uname` answering Linux and an `ls --version` that prints BusyBox's banner or uutils'
-first line, or fails, `dump` stops before it reads the password; the stub hands `--version` to the
-system's `ls` by default, and the test asserts that this is GNU coreutils off macOS (Git Bash's on
-Windows). With `uname` answering Darwin and an `ls -lde` that fails as GNU `ls` does, `dump` stops
-before it reads the password and says macOS's own `/bin/ls` must be first on PATH. With `rm` and
-`rmdir` failing, the refusal of a marked dump prints the quoted cleanup command and that of a marked
-new directory says to delete it; with only `rmdir` failing, the refusal of a marked dump deletes the
-dump and prints only the quoted `rmdir` of its now empty directory. With a real ACL and the system's
-`ls`, `dump` refuses a `DUMP_DIR` with a default ACL on Linux (`setfacl -d`, which the test requires
-there) and an inheritable one next to an xattr on macOS (`chmod +a`, `xattr -w`); on Windows the
-test asserts that Git Bash's `ls` does not mark an inheritable NTFS entry for Everyone. `dump`
-refuses a `DUMP_DIR` that its group or others may write to on Linux; with `uname` answering Linux,
-the test asserts that Git Bash's synthetic modes accept it, which is why `dump` refuses Windows
-itself. `uname` is stubbed as a script on the guard PATH, since `command uname` skips shell
-functions. With `uname -s` stubbed as `MINGW64_NT-…`, `MSYS_NT-…`, `CYGWIN_NT-…`, `UCRT64_NT-…`,
-`CLANG64_NT-…`, `CLANGARM64_NT-…`, `FreeBSD` or nothing, or failing, or `uname -r` failing, `dump`
-stops before it reads the password and runs no `pg_dump`, while `restore` and step 3 still run;
-`Darwin` dumps, and a parent shell's function named `uname` changes nothing. With a WSL `uname -r`
-(`microsoft` or `Microsoft`), `dump` stops before it reads the password with a fixed `DUMP_DIR`
-under `/mnt/` and one outside it, neither of which exists, so the location does not matter, while
-`restore` still runs. With `WSL_DISTRO_NAME` set, or with the block's `WSLInterop` path pointed at
-an existing path, while `uname` says plain Linux, `dump` stops the same way and `restore` still
-runs. These `dump` runs get empty stdin, so a password read before the WSL check would show as the
-missing-password error; elsewhere the tests point that path at a file that does not exist and pass
-the guard bash no inherited `WSL_DISTRO_NAME`, so a WSL host does not decide them. With the system's
-own `uname`, the test asserts that `dump` stops on Windows and under WSL (there with the WSL message
-and no psql call) and runs elsewhere; the real `pg_dump` and `pg_restore` run puts a `uname`
-answering Linux on PATH on Windows and under WSL. A `DUMP_DIR` holding a space goes through `dump`
-and then `restore` with the printed path. The cleanup command it prints, for a `DUMP_DIR` holding a
-quote and a space, removes the dump and its directory and nothing else. They run `old-password` with
-a psql stub that answers by password and endpoint, with psql's error text and no SQLSTATE: it passes
-only when the new password reaches the record on both endpoints and the old one is refused for the
-role on both, and stops when the new password fails on either, when the old one connects, and when
-the old one fails for a host name, a TLS error, another server error, a `28P01` inside a role name
-(`too many connections for role "app28P01"`), the refusal in German, or Neon's single-quoted refusal
-for another role or for `'app28P01'`; Neon's single-quoted refusal for the role passes on either
-endpoint and on both. Under a parent `IFS` of `G` both passwords keep their `G`. Under a parent `set
--x`, neither the record-bound block nor a bring-back block prints a password or the URL to stderr.
+first line, or fails, `dump` stops before it reads the password; by default the stub answers
+`--version` with GNU coreutils' first line and takes a listing's mode from `stat`, so the host's own
+`ls`, uutils' say, decides no stubbed test. With `uname` answering Darwin and an `ls -lde` that
+fails as GNU `ls` does, `dump` stops before it reads the password and says macOS's own `/bin/ls`
+must be first on PATH. With `rm` and `rmdir` failing, the refusal of a marked dump prints the quoted
+cleanup command and that of a marked new directory says to delete it; with only `rmdir` failing, the
+refusal of a marked dump deletes the dump and prints only the quoted `rmdir` of its now empty
+directory. With a real ACL and an `ls` chosen by path, `dump` refuses a `DUMP_DIR` with a default
+ACL on Linux (`setfacl -d` and `/usr/bin/ls` or `/bin/ls`, which must be GNU coreutils', both of
+which the test requires there, failing rather than skipping) and an inheritable one next to an xattr
+on macOS (`chmod +a`, `xattr -w`, `/bin/ls`); on Windows the test asserts that Git Bash's `ls` does
+not mark an inheritable NTFS entry for Everyone. `dump` refuses a `DUMP_DIR` that its group or
+others may write to on Linux; with `uname` answering Linux, the test asserts that Git Bash's
+synthetic modes accept it, which is why `dump` refuses Windows itself. `dump` refuses a `DUMP_DIR`
+under a directory that group or others may write to without the sticky bit, naming that directory,
+and dumps under a sticky world-writable one, where the platform has modes; with `find` stubbed so
+that a directory above `DUMP_DIR`, or `/` itself, fails its owner test as one another uid owns, it
+stops before it reads the password; and it asks `find` about every directory from `/` down to
+`DUMP_DIR`, in that order. `uname` is stubbed as a script on the guard PATH, since `command uname`
+skips shell functions. With `uname -s` stubbed as `MINGW64_NT-…`, `MSYS_NT-…`, `CYGWIN_NT-…`,
+`UCRT64_NT-…`, `CLANG64_NT-…`, `CLANGARM64_NT-…`, `FreeBSD` or nothing, or failing, or `uname -r`
+failing, `dump` stops before it reads the password and runs no `pg_dump`, while `restore` and step 3
+still run; `Darwin` dumps, and a parent shell's function named `uname` changes nothing. With a WSL
+`uname -r` (`microsoft` or `Microsoft`), `dump` stops before it reads the password with a fixed
+`DUMP_DIR` under `/mnt/` and one outside it, neither of which exists, so the location does not
+matter, while `restore` still runs. With `WSL_DISTRO_NAME` set, or with the block's `WSLInterop`
+path pointed at an existing path, while `uname` says plain Linux, `dump` stops the same way and
+`restore` still runs. These `dump` runs get empty stdin, so a password read before the WSL check
+would show as the missing-password error; elsewhere the tests point that path at a file that does
+not exist and pass the guard bash no inherited `WSL_DISTRO_NAME`, so a WSL host does not decide
+them. With the system's own `uname`, the test asserts that `dump` stops on Windows and under WSL
+(there with the WSL message and no psql call) and runs elsewhere; the real `pg_dump` and
+`pg_restore` run puts a `uname` answering Linux on PATH on Windows and under WSL. A `DUMP_DIR`
+holding a space goes through `dump` and then `restore` with the printed path. The cleanup command it
+prints, for a `DUMP_DIR` holding a quote and a space, removes the dump and its directory and nothing
+else. They run `old-password` with a psql stub that answers by password and endpoint, with psql's
+error text and no SQLSTATE: it passes only when the new password reaches the record on both
+endpoints and the old one is refused for the role on both, and stops when the new password fails on
+either, when the old one connects, and when the old one fails for a host name, a TLS error, another
+server error, a `28P01` inside a role name (`too many connections for role "app28P01"`), the refusal
+in German, or Neon's single-quoted refusal for another role or for `'app28P01'`; Neon's
+single-quoted refusal for the role passes on either endpoint and on both. Under a parent `IFS` of
+`G` both passwords keep their `G`. Under a parent `set -x`, neither the record-bound block nor a
+bring-back block prints a password or the URL to stderr.

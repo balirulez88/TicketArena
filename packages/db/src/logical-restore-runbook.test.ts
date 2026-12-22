@@ -883,8 +883,9 @@ describe("the point-in-time restore of the identity database", () => {
       "If they name different roles, do 1 and 3 to 6 below for each of them, 2 once, after all the resets,",
       "Reset the role's password (Neon console → Roles → Reset password).",
       "with the record-bound block and `STEP='old-password'`",
-      'it passes only when the old password is refused on both with the server\'s refusal for the role, `password authentication failed for user "<role>"`, in English,',
-      "Copy the old password from the apps' current `DATABASE_URL` secrets, the values the writers use (the part between `:` and `@` of the URL, percent-decoded), never type it from memory:",
+      "it passes only when the old password is refused on both with a refusal for the role, Postgres's `password authentication failed for user \"<role>\"` or Neon's proxy's `password authentication failed for user '<role>'`, in English,",
+      "Any other text stops the check, a localized message included; neither form is verified against a live Neon endpoint.",
+      OLD_PASSWORD_COPY,
       "The check proves only that the string you type is refused, not that it is the password every writer holds.",
       "Take the dump only when, for every role, the compute has restarted after its password reset, the old password is refused on the direct and on the pooled endpoint, and the count of 6 returns 0.",
       "If any of these checks cannot be shown, do not take the dump: stop here and follow **If you stop** below.",
@@ -913,9 +914,33 @@ describe("the point-in-time restore of the identity database", () => {
       "Each psql must fail with a password authentication error.",
       "a password authentication error (SQLSTATE `28P01`)",
       "a TLS error, a missing role)",
+      "Copy the old password from the apps' current `DATABASE_URL` secrets",
+      "Vercel shows the web app's value unless it is marked sensitive",
     ]) {
       expect(deployment, stale).not.toContain(stale);
     }
+  });
+
+  it("records where each old password can be verified before anything is taken off, and stops there when a role has none", () => {
+    const section = logicalRestoreSection().replace(/\s+/g, " ");
+    const source = section.indexOf(PASSWORD_SOURCE_STEP);
+    expect(source, PASSWORD_SOURCE_STEP).toBeGreaterThan(-1);
+    expect(section).toContain(PASSWORD_SOURCE_WHY);
+    expect(section).toContain(PASSWORD_SOURCE_STOP);
+    expect(section.indexOf(PASSWORD_SOURCE_STOP)).toBeGreaterThan(source);
+    // The source is recorded before the freeze, the worker stop, the secret removal and the reset.
+    for (const later of [
+      "1. Freeze deploys: `gh workflow disable Deploy`",
+      "fly machine stop <machine id> --app ticketarena-worker",
+      "vercel env rm DATABASE_URL production --yes",
+      "1. Reset the role's password",
+    ]) {
+      expect(section.indexOf(later), later).toBeGreaterThan(section.indexOf(PASSWORD_SOURCE_STOP));
+    }
+    // Step 4.3 copies the old password from that source, after the reset.
+    expect(section.indexOf(OLD_PASSWORD_COPY)).toBeGreaterThan(
+      section.indexOf("1. Reset the role's password"),
+    );
   });
 
   it("stops and starts the worker's one machine, never scaling it to zero, and gives it a URL that authenticates before it starts", () => {
@@ -1076,17 +1101,27 @@ function bashPath(path: string): string {
 
 /**
  * Runs `script` in bash with a minimal environment: PATH is only a temp directory holding failing
- * `fly`, `vercel`, `gh` and `psql` executables that append to a marker file, and nothing else is
- * inherited (no BASH_ENV, no tokens). A block that ever bypassed the function stubs would leave
+ * `fly`, `vercel`, `gh` and `psql` executables that append to a marker file, plus the scripts in
+ * `executables` by name, and nothing else is inherited (no BASH_ENV, no tokens). A block that ever bypassed the function stubs would leave
  * its call in `marker` instead of reaching a real CLI.
  */
-function runGuardedBash(script: string, input: string, cwd?: string) {
+function runGuardedBash(
+  script: string,
+  input: string,
+  cwd?: string,
+  executables: Readonly<Record<string, string>> = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "runbook-bash-"));
   try {
     const marker = join(dir, "real-cli-called").replaceAll("\\", "/");
     for (const cli of GUARDED_CLIS) {
       const path = join(dir, cli);
       writeFileSync(path, `#!/bin/sh\necho "${cli} $*" >> '${marker}'\nexit 97\n`);
+      chmodSync(path, 0o755);
+    }
+    for (const [name, content] of Object.entries(executables)) {
+      const path = join(dir, name);
+      writeFileSync(path, content);
       chmodSync(path, 0o755);
     }
     const scriptPath = join(dir, "block.sh");
@@ -1225,22 +1260,57 @@ const NOTE_OLD_PASSWORD_BLOCK =
 /** The dump runs through the record-bound block, on the old cluster's record. */
 const DUMP_TAKE =
   "Take the dump with that block, `STEP='dump'` and `DUMP_DIR` set to an existing directory outside the checkout: it runs `pg_dump` on the connection built from the old cluster's record, and only once `SELECT current_database()` returns the recorded database, into a new private directory it creates under `DUMP_DIR`, and prints the dump's path, which `STEP='restore'` takes as `DUMP_FILE`. **If you stop** checks the URLs it gives back against this record.";
+/**
+ * Where step 4.3's old password comes from: a source recorded before anything is taken off, since
+ * step 3 removes the Vercel variable and Fly and GitHub secrets cannot be read back.
+ */
+const PASSWORD_SOURCE_STEP =
+  "**Before step 1, record where each old password can be verified.** Find the role each app's URL names, as step 4 says, and for each role write down where the password the apps were deployed with can be checked: the secure record or password manager entry their `DATABASE_URL` secrets were set from.";
+const PASSWORD_SOURCE_WHY =
+  "Do it now, before any secret is removed, any password is reset and the worker is stopped: step 3 removes the web app's Vercel `DATABASE_URL`, step 4 resets the passwords, Fly and GitHub secrets cannot be read back, and earlier deployments keep using the old password.";
+const PASSWORD_SOURCE_STOP =
+  "If any role has no source you can verify, stop here, before anything is taken off: nothing has changed yet.";
+const OLD_PASSWORD_COPY =
+  "Copy the old password from the source recorded before step 1, the secure record or password manager entry the apps' `DATABASE_URL` secrets were set from (the part between `:` and `@` of the URL, percent-decoded); never type it from memory, and never read it from Vercel's project variables: step 3 removed the Production one.";
+/** Dump mode runs only on Linux and macOS, and not on a Windows drive under WSL. */
+const DUMP_WINDOWS_PROSE = [
+  "`dump` runs only where these checks and `umask 077` mean something: unless `command uname -s` prints `Linux` or `Darwin`, it stops before it reads the password, so a Windows shell (Git Bash, Cygwin, or MSYS2's `MINGW*`, `MSYS*`, `UCRT64*` and `CLANG*` shells), an empty answer and any other platform are refused.",
+  "On Windows the owner and mode checks are synthetic, every directory reading as owned by you and `drwxr-xr-x`, and `umask 077` does not limit the NTFS permissions that the new directory and the file native `pg_dump.exe` creates inherit, so another local account could read the dump.",
+  "Under WSL `uname -s` prints `Linux`, so when `uname -r` holds `microsoft` or `Microsoft` and the resolved `DUMP_DIR` lies under `/mnt/`, a Windows drive, `dump` stops there too, before it reads the password, and asks for a directory on the WSL Linux filesystem.",
+  "Take the dump from Linux or macOS, or from WSL with `DUMP_DIR` on its Linux filesystem (not under `/mnt/`).",
+  "`command` keeps a shell function or alias named `uname` from changing the check.",
+  "The block runs in a fork of your shell, so the functions and aliases it inherits for `psql`, `pg_dump` and the other tools are your own environment, not a trust boundary.",
+  "`restore` and the other modes run on Windows too: they only read.",
+  "The ownership half of the check is not tested, since a test cannot make a directory another user owns.",
+] as const;
+/** Printed, with `uname -s`'s answer quoted after it, where `dump` refuses the platform. */
+const DUMP_OFF_PLATFORM = "dump keeps the dump private only on Linux or macOS, not on";
+/** Printed where `dump` refuses a DUMP_DIR on a Windows drive under WSL. */
+const DUMP_ON_WSL_DRIVE =
+  "DUMP_DIR lies on a Windows drive under WSL: use a directory on the WSL Linux filesystem, not under /mnt/: stop";
+/** The block's prefix of WSL's Windows drives: the tests replace it to reach a directory of theirs. */
+const WSL_MOUNTS_LINE = "wsl_mounts=/mnt/";
 const NOTE_DUMP_RESTORE =
   "A dump (`STEP='dump'`, a régi cluster feljegyzésén) és a visszatöltés (`STEP='restore'`, a célfeljegyzésen) is a feljegyzéshez kötött blokkban fut";
 /** The dump goes into a fresh private directory; its path is resolved physically, links included. */
 const NOTE_DUMP_DIR =
   "A `dump` mód a `DUMP_DIR` alatt `mktemp -d`-vel új könyvtárat hoz létre `umask 077` mellett, abba írja az `identity.dump`-ot, és kiírja az útvonalát, amelyet a `restore` `DUMP_FILE`-ként kap; így semmit sem ír felül.";
 const NOTE_OLD_PASSWORD_CHECK =
-  'Előbb az új jelszóval kapcsolódik a feljegyzés direkt hostjára és annak `-pooler` alakjára, és mindkettőnek a feljegyzett adatbázist kell visszaadnia; csak ezután próbálja a régi jelszót, és csak akkor enged tovább, ha mindkét végpont a szerver pontos elutasításával (`password authentication failed for user "<role>"`, a blokk szerepkörével) utasítja el.';
+  "Előbb az új jelszóval kapcsolódik a feljegyzés direkt hostjára és annak `-pooler` alakjára, és mindkettőnek a feljegyzett adatbázist kell visszaadnia; csak ezután próbálja a régi jelszót, és csak akkor enged tovább, ha mindkét végpont pontos elutasítással utasítja el: a Postgres alakjában (`password authentication failed for user \"<role>\"`) vagy a Neon TCP proxyjának alakjában (`password authentication failed for user '<role>'`), mindkettő a blokk teljes szerepkörnevével, így az `'app28P01'` nem az `app` elutasítása.";
 /** The old-password match is on the English server text, and a missing role is ruled out elsewhere. */
 const NOTE_OLD_PASSWORD_LIMITS = [
-  "A psql alapértelmezett hibaüzenete nem tartalmaz SQLSTATE-et, ezért a blokk a szerver angol üzenetére illeszt: a lokalizált szerverüzenet megállítja a blokkot, és az illesztés a Neon proxyján és poolerén nem ellenőrzött.",
+  "A psql alapértelmezett hibaüzenete nem tartalmaz SQLSTATE-et, ezért a blokk az angol üzenetszövegre illeszt: minden más szöveg, a lokalizált üzenet is, megállítja a blokkot, és egyik alakot sem ellenőriztük élő Neon végponton.",
   "Jelszavas hitelesítésnél a nem létező szerepkör ugyanezt az üzenetet kapja, ezért a hiányzó szerepkört az új jelszó sikeres kapcsolódása zárja ki, nem az elutasítás.",
-  "A régi jelszót az appok jelenlegi `DATABASE_URL` titkaiból kell átmásolni (azt használják az írók), nem emlékezetből beírni; az ellenőrzés csak azt bizonyítja, hogy a beírt szöveget elutasítja a szerver.",
+  "A régi jelszót abból a forrásból kell átmásolni, amelyet az operátor az 1. lépés előtt feljegyzett (a biztonságos feljegyzés vagy jelszókezelő-bejegyzés, amelyből az appok `DATABASE_URL` titkai készültek), nem emlékezetből beírni és nem a Vercel projektváltozóiból kiolvasni, mert a 3. lépés a Production változót törli; az ellenőrzés csak azt bizonyítja, hogy a beírt szöveget elutasítja a szerver.",
+  "Ha valamelyik szerepkörnek nincs ellenőrizhető forrása, az operátor még az 1. lépés előtt megáll, amikor még semmi sem változott.",
 ] as const;
 /** The dump's own checks, its printed cleanup and the block's `set +x`, in the learning note. */
 const NOTE_DUMP_CHECKS = [
-  "A `dump` csak akkor olvassa be a jelszót, ha a `DUMP_DIR` az operátoré (`[ -O ]`), és sem a csoport, sem más nem írhatja (`find -perm`); Git Bash-en a jogosultságbitek szintetikusak, így ott ez az ellenőrzés semmit sem utasít el, csak Linuxon és macOS-en hat.",
+  "A `dump` csak akkor olvassa be a jelszót, ha a `DUMP_DIR` az operátoré (`[ -O ]`), és sem a csoport, sem más nem írhatja (`find -perm`).",
+  "A `dump` csak akkor halad tovább, ha a `command uname -s` `Linux`-ot vagy `Darwin`-t ír ki; minden más (Windowson a Git Bash, a Cygwin és az MSYS2 `MINGW*`, `MSYS*`, `UCRT64*` és `CLANG*` héjai, az üres kimenet, bármely ismeretlen platform) a jelszó beolvasása előtt megállítja, mert Windowson a tulajdonos- és jogosultság-ellenőrzés szintetikus, az `umask 077` pedig nem korlátozza az új könyvtár és a natív `pg_dump.exe` által létrehozott fájl örökölt NTFS-jogosultságait, így egy másik helyi fiók olvashatná a dumpot; a dumpot Linuxról, macOS-ről vagy WSL-ből, Linux fájlrendszeren kell készíteni.",
+  "WSL alatt a `uname -s` `Linux`, ezért ha a `uname -r` `microsoft`-ot vagy `Microsoft`-ot tartalmaz, és a feloldott `DUMP_DIR` a `/mnt/` alatt van, a `dump` a jelszó előtt megáll, és a WSL Linux fájlrendszerén kér könyvtárat.",
+  "A `command` miatt egy `uname` nevű shellfüggvény vagy alias nem változtat az ellenőrzésen; a blokk az operátor shelljének forkjában fut, így az örökölt `psql`, `pg_dump` és hasonló függvények és aliasok az operátor saját környezete, nem bizalmi határ.",
+  "A `restore` és a többi mód Windowson is fut, mert csak olvas.",
   "A `restore` megáll, ha a `DUMP_FILE` `/`-re végződik, szimbolikus link, vagy nem egy `ticketarena-dump.*` nevű, a `dump` által létrehozott könyvtárban van.",
   "A dumpot és a könyvtárát a visszaállítás igazolása után a `dump` által kiírt paranccsal kell törölni (`rm -- '<dump fájl>' && rmdir -- '<könyvtára>'`, kiírt, bash számára idézett útvonalakkal), amely csak ezt a fájlt és az üres könyvtárát törli.",
   "A blokk első parancsa `set +x`, ahogy a visszahozó blokkoké is, így egy örökölt `set -x` sem írja ki a jelszót vagy az URL-t.",
@@ -2829,11 +2899,19 @@ function missingHostTools(step: string): string[] {
  * answer must stop the block. `another FATAL error` is any server error other than the refusal,
  * `a 28P01 inside a role name` a message holding the SQLSTATE's digits in a name, and
  * `a localized refusal` the refusal in another language (`lc_messages`), which the block cannot
- * tell from another error.
+ * tell from another error. `refused by Neon's proxy` is the refusal Neon's TCP proxy sends for a
+ * wrong SCRAM password (`AuthError::PasswordFailed` in neon's `proxy/src/auth/mod.rs`, as an
+ * `ERROR` with the role in single quotes); its other-role and role-prefix forms must stop.
  */
 const OLD_ANSWERS = {
   refused:
     'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: FATAL:  password authentication failed for user "app"',
+  "refused by Neon's proxy":
+    "psql: error: connection to server at \"endpoint\" (192.0.2.1), port 5432 failed: ERROR:  password authentication failed for user 'app'",
+  "Neon's proxy refusing another role":
+    "psql: error: connection to server at \"endpoint\" (192.0.2.1), port 5432 failed: ERROR:  password authentication failed for user 'other'",
+  "Neon's proxy refusing a role that only starts with the block's":
+    "psql: error: connection to server at \"endpoint\" (192.0.2.1), port 5432 failed: ERROR:  password authentication failed for user 'app28P01'",
   "another FATAL error":
     'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: FATAL:  role "app" does not exist',
   "a 28P01 inside a role name":
@@ -2846,15 +2924,17 @@ const OLD_ANSWERS = {
     'psql: error: connection to server at "endpoint" (192.0.2.1), port 5432 failed: server certificate for "other.example.test" does not match host name "endpoint"',
 } as const;
 type OldAnswer = keyof typeof OLD_ANSWERS | "accept";
+/** The answers that count as the server refusing the old password for the block's role. */
+const REFUSALS: ReadonlyArray<keyof typeof OLD_ANSWERS> = ["refused", "refused by Neon's proxy"];
 const OTHER_FAILURES = (Object.keys(OLD_ANSWERS) as Array<keyof typeof OLD_ANSWERS>).filter(
-  (answer) => answer !== "refused",
+  (answer) => !REFUSALS.includes(answer),
 );
 
 /** The bash function `name` that answers a psql given the old password as `answer` says. */
 function oldAnswerStub(name: string, answer: OldAnswer): string {
   return answer === "accept"
     ? `${name}() { echo 1; return 0; }`
-    : `${name}() { echo '${OLD_ANSWERS[answer]}' >&2; return 2; }`;
+    : `${name}() { echo ${shellQuoted(OLD_ANSWERS[answer])} >&2; return 2; }`;
 }
 
 /**
@@ -2958,6 +3038,75 @@ function expectPrivateDump(file: string): void {
   expect(statSync(join(file, "..")).mode & 0o777).toBe(0o700);
 }
 
+/** Makes `unameScript` hand `uname` to the system's own. */
+const REAL_UNAME = "real";
+
+/**
+ * The system's own `uname`, looked up while PATH is still this process's: the guard PATH holds
+ * only stubs. `/bin/uname` where the lookup finds nothing.
+ */
+const SYSTEM_UNAME = (() => {
+  const found = spawnSync(BASH, ["-c", "command -v uname"], { encoding: "utf8" });
+  const path = found.status === 0 ? found.stdout.trim() : "";
+  return path.startsWith("/") ? path : "/bin/uname";
+})();
+
+/** A Linux kernel release that names no WSL. */
+const LINUX_RELEASE = "6.1.0-28-amd64";
+/** What `uname -r` prints under WSL 2 and WSL 1. */
+const WSL_RELEASES = ["5.15.153.1-microsoft-standard-WSL2", "4.4.0-19041-Microsoft"];
+
+/**
+ * The executable `uname` a block finds on PATH: the block runs `command uname`, which skips shell
+ * functions, so the stub is a script. It prints `answer` (default `Linux`) for `-s` and `release`
+ * for `-r`, fails
+ * when `answer` is `null` and on `-r` when `release` is, and hands over to the system's own with
+ * `REAL_UNAME`.
+ */
+function unameScript(
+  answer: string | null = "Linux",
+  release: string | null = LINUX_RELEASE,
+): string {
+  if (answer === null) {
+    return "#!/bin/sh\nexit 1\n";
+  }
+  if (answer === REAL_UNAME) {
+    return `#!/bin/sh\nexec ${shellQuoted(SYSTEM_UNAME)} "$@"\n`;
+  }
+  const onRelease = release === null ? "exit 1" : `echo ${shellQuoted(release)}`;
+  return `#!/bin/sh\ncase "$1" in -r) ${onRelease} ;; *) echo ${shellQuoted(answer)} ;; esac\n`;
+}
+
+/** A parent shell's function `uname` printing `answer`, or none: the block must not consult it. */
+const unameFunction = (answer: string | undefined) =>
+  answer === undefined ? "" : `uname() { echo ${shellQuoted(answer)}; }`;
+
+/**
+ * The record-bound block with its prefix of WSL's Windows drives replaced by `mounts`, or as
+ * documented. The pinned line must be there exactly once for the replacement to mean anything.
+ */
+function withWslMounts(block: string, mounts: string | undefined): string {
+  expect(block.split(WSL_MOUNTS_LINE)).toHaveLength(2);
+  return mounts === undefined
+    ? block
+    : block.replace(WSL_MOUNTS_LINE, `wsl_mounts=${shellQuoted(mounts)}`);
+}
+
+/**
+ * What `uname -s` prints where `dump` must stop: Git Bash, MSYS2's shells and Cygwin on Windows,
+ * another platform, and nothing at all.
+ */
+const OFF_PLATFORM_UNAMES = [
+  "MINGW64_NT-10.0-19045",
+  "MSYS_NT-10.0-19045",
+  "CYGWIN_NT-10.0-19045",
+  "UCRT64_NT-10.0-19045",
+  "CLANG64_NT-10.0",
+  "CLANGARM64_NT-10.0",
+  "FreeBSD",
+  "",
+];
+
 describe("the record-bound psql block", () => {
   const PASSWORD = "s3cret-record";
   const PASSWORD_ENDING_IN_G = "s3cret-recordG";
@@ -2990,7 +3139,12 @@ describe("the record-bound psql block", () => {
    * psql with the old password answers on its endpoint (direct, or `-pooler` host) as `directOld`
    * or `pooledOld` say; any other probe prints `connected`, unless `failNewOn` names its endpoint.
    * The stubbed pg_dump writes a file where `--file=` points, or, as `dumpAs` says, a directory
-   * there, or moves the link at `dumpAs.link` there. The stubs set their own IFS, so `ifs`, which
+   * there, or moves the link at `dumpAs.link` there. The `uname` script on the guard PATH prints
+   * `uname` for `-s` (default `Linux`, so `dump` runs on every platform) and `unameRelease` for
+   * `-r`, fails when `uname` is `null`, and is the system's own with `REAL_UNAME`; `unameFunction`
+   * defines a shell function `uname` printing it, which the block must not consult. `wslMounts`
+   * replaces the block's `/mnt/` prefix of WSL's Windows drives. The stubs set their own IFS, so
+   * `ifs`, which
    * the parent shell sets before the block as an operator's shell might, steers only the block;
    * `xtrace` turns on `set -x` in that shell.
    */
@@ -3010,6 +3164,10 @@ describe("the record-bound psql block", () => {
       ifs?: string;
       xtrace?: boolean;
       dumpAs?: "directory" | { link: string };
+      uname?: string | null;
+      unameRelease?: string | null;
+      unameFunction?: string;
+      wslMounts?: string;
     } = {},
   ) {
     const password = options.password ?? PASSWORD;
@@ -3050,12 +3208,13 @@ describe("the record-bound psql block", () => {
       // stubs.
       'mktemp() { /usr/bin/mktemp "$@"; }',
       'find() { /usr/bin/find "$@"; }',
+      unameFunction(options.unameFunction),
       libpqExports(MISLEADING_LIBPQ),
       options.readonlyPg === undefined ? "" : `readonly ${options.readonlyPg}`,
       options.ifs === undefined ? "" : `IFS='${options.ifs}'`,
       options.xtrace === true ? "set -x" : "",
     ].join("\n");
-    const script = `${stub}\n${fillRecordPsql(recordPsqlBlock(), {
+    const script = `${stub}\n${fillRecordPsql(withWslMounts(recordPsqlBlock(), options.wslMounts), {
       host: RECORD_HOST,
       database: RECORD_DB,
       role: "app",
@@ -3063,7 +3222,8 @@ describe("the record-bound psql block", () => {
       dumpFile: DUMP_FILE,
       ...values,
     })}\necho "AFTER rc=$?"\n`;
-    const run = runGuardedBash(script, options.input ?? `${password}\n`, checkoutRoot);
+    const uname = unameScript(options.uname, options.unameRelease);
+    const run = runGuardedBash(script, options.input ?? `${password}\n`, checkoutRoot, { uname });
     expect(run.marker, "the block reached a real CLI past its stub").toBe("");
     const psqlCalls = run.stderr.split("\n").filter((line) => line.startsWith("CALL "));
     return { ...run, psqlCalls };
@@ -3087,7 +3247,7 @@ describe("the record-bound psql block", () => {
   const restoreCall = `CALL pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname=${recordUrl} -- ${DUMP_FILE} env: PGPASSWORD pw:ok`;
   /** The path the dump was written to, as the block prints it for the restore's DUMP_FILE. */
   const printedDump = (stdout: string) =>
-    /^the dump is (\S+): set it as DUMP_FILE for STEP='restore'$/m.exec(stdout)?.[1];
+    /^the dump is (.+): set it as DUMP_FILE for STEP='restore'$/m.exec(stdout)?.[1];
 
   for (const [step, files] of [
     ["3", [RUNBOOK]],
@@ -3199,6 +3359,19 @@ describe("the record-bound psql block", () => {
         });
       }
 
+      it(`passes when Neon's proxy refuses the old password for the role on the ${endpoint} endpoint, in single quotes`, () => {
+        const run = old({ [answer]: "refused by Neon's proxy" });
+
+        expect(run.psqlCalls).toEqual([
+          probeCall,
+          probeOn(pooledUrl),
+          oldTry(recordUrl),
+          oldTry(pooledUrl),
+        ]);
+        expect(run.stdout).toContain(PASSED);
+        expect(run.stdout).toContain("AFTER rc=0");
+      });
+
       it(`stops with a clear message when the old password still connects on the ${endpoint} endpoint`, () => {
         const run = old({ [answer]: "accept" });
 
@@ -3209,6 +3382,16 @@ describe("the record-bound psql block", () => {
         );
       });
     }
+
+    it("passes when Neon's proxy refuses the old password for the role on both endpoints", () => {
+      const run = old({
+        directOld: "refused by Neon's proxy",
+        pooledOld: "refused by Neon's proxy",
+      });
+
+      expect(run.stdout).toContain(PASSED);
+      expect(run.stdout).toContain("AFTER rc=0");
+    });
 
     it('keeps both passwords intact when the parent shell set IFS to "G" and they hold a G', () => {
       const run = old({
@@ -3471,7 +3654,8 @@ describe("the record-bound psql block", () => {
   });
 
   // Git Bash maps no POSIX mode onto NTFS: every directory reads as drwxr-xr-x there, so the check
-  // can refuse nothing on Windows. The test asserts that on Windows rather than skipping it.
+  // can refuse nothing on Windows, which is why `dump` refuses Windows itself. With uname answering
+  // Linux, the test asserts that on Windows rather than skipping it.
   for (const mode of [0o770, 0o707]) {
     it(`refuses a DUMP_DIR with mode ${mode.toString(8)}, writable by group or others, where the platform has modes (STEP='dump')`, () => {
       const open = join(dumpRoot, `open-${mode.toString(8)}`);
@@ -3547,6 +3731,139 @@ describe("the record-bound psql block", () => {
     expect(load.psqlCalls).toEqual([
       probeCall,
       restoreCall.replace(` -- ${DUMP_FILE} `, ` -- ${firstPath} `),
+    ]);
+    expect(load.stdout).toContain("AFTER rc=0");
+  });
+
+  for (const os of OFF_PLATFORM_UNAMES) {
+    it(`runs no pg_dump and reads no password where uname -s is neither Linux nor Darwin (${JSON.stringify(os)}, STEP='dump')`, () => {
+      const run = runStubbed({ step: "dump" }, { uname: os });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(`${DUMP_OFF_PLATFORM} "${os}"`);
+      expect(run.stderr).not.toContain("no password read");
+    });
+  }
+
+  it("dumps where uname -s says Darwin", () => {
+    const run = runStubbed({ step: "dump" }, { uname: "Darwin" });
+
+    expect(run.psqlCalls).toHaveLength(2);
+    expect(run.stdout).toContain("AFTER rc=0");
+    expect(printedDump(run.stdout)).toBeDefined();
+  });
+
+  // The block's prefix of WSL's drives is replaced with a directory of the test's own, since no
+  // test directory lies under the real /mnt/; the block's line itself is pinned as /mnt/.
+  it.each(WSL_RELEASES)(
+    "runs no pg_dump and reads no password under WSL (%s) when DUMP_DIR lies on a Windows drive",
+    (release) => {
+      const drive = join(dumpRoot, "wsl-mnt", "c");
+      mkdirSync(drive, { recursive: true });
+      const run = runStubbed(
+        { step: "dump", dumpDir: `${DUMP_DIR}/wsl-mnt/c` },
+        { unameRelease: release, wslMounts: `${physicalDumpDir}/wsl-mnt/` },
+      );
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(DUMP_ON_WSL_DRIVE);
+      expect(run.stderr).not.toContain("no password read");
+    },
+  );
+
+  it.each(WSL_RELEASES)(
+    "dumps under WSL (%s) into a DUMP_DIR on its Linux filesystem",
+    (release) => {
+      const run = runStubbed(
+        { step: "dump" },
+        { unameRelease: release, wslMounts: `${physicalDumpDir}/wsl-mnt/` },
+      );
+
+      expect(run.stderr).not.toContain(DUMP_ON_WSL_DRIVE);
+      expect(run.psqlCalls).toHaveLength(2);
+      expect(run.stdout).toContain("AFTER rc=0");
+    },
+  );
+
+  it("dumps into a DUMP_DIR under the drives' prefix when uname -r names no WSL", () => {
+    mkdirSync(join(dumpRoot, "wsl-mnt", "d"), { recursive: true });
+    const run = runStubbed(
+      { step: "dump", dumpDir: `${DUMP_DIR}/wsl-mnt/d` },
+      { wslMounts: `${physicalDumpDir}/wsl-mnt/` },
+    );
+
+    expect(run.stderr).not.toContain(DUMP_ON_WSL_DRIVE);
+    expect(run.stdout).toContain("AFTER rc=0");
+  });
+
+  it("asks the uname on PATH, not a shell function named uname in the parent shell", () => {
+    const refused = runStubbed(
+      { step: "dump" },
+      { uname: "UCRT64_NT-10.0-19045", unameFunction: "Linux" },
+    );
+    expect(refused.psqlCalls).toEqual([]);
+    expect(refused.stderr).toContain(`${DUMP_OFF_PLATFORM} "UCRT64_NT-10.0-19045"`);
+
+    const allowed = runStubbed({ step: "dump" }, { uname: "Linux", unameFunction: "MINGW64_NT" });
+    expect(allowed.stdout).toContain("AFTER rc=0");
+  });
+
+  it("runs no pg_dump and reads no password when uname fails (STEP='dump')", () => {
+    const run = runStubbed({ step: "dump" }, { uname: null });
+
+    expect(run.psqlCalls).toEqual([]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain("cannot tell the platform with uname -s: stop");
+  });
+
+  it("runs no pg_dump and reads no password when uname -r fails (STEP='dump')", () => {
+    const run = runStubbed({ step: "dump" }, { unameRelease: null });
+
+    expect(run.psqlCalls).toEqual([]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain("cannot tell the kernel release with uname -r: stop");
+    expect(run.stderr).not.toContain("no password read");
+  });
+
+  it("still runs restore and the runbooks where uname -s says Windows: they only read the dump", () => {
+    const load = runStubbed({ step: "restore" }, { uname: "MINGW64_NT-10.0-19045" });
+    expect(load.psqlCalls).toEqual([probeCall, restoreCall]);
+    expect(load.stdout).toContain("AFTER rc=0");
+
+    const runbookRun = runStubbed({ step: "3" }, { uname: "MINGW64_NT-10.0-19045" });
+    expect(runbookRun.psqlCalls).toEqual([probeCall, runbookCall(RUNBOOK)]);
+    expect(runbookRun.stdout).toContain("AFTER rc=0");
+  });
+
+  // With the system's own uname the outcome depends on the platform: asserted on it, not skipped.
+  it("refuses dump with the system's own uname on Windows and runs it elsewhere", () => {
+    const run = runStubbed({ step: "dump" }, { uname: REAL_UNAME });
+
+    if (process.platform === "win32") {
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stderr).toContain(DUMP_OFF_PLATFORM);
+    } else {
+      expect(run.stderr).not.toContain(DUMP_OFF_PLATFORM);
+      expect(run.stdout).toContain("AFTER rc=0");
+    }
+  });
+
+  it("dumps into a DUMP_DIR whose path holds a space, and restore reads the path it prints", () => {
+    const spaced = join(dumpRoot, "with space");
+    mkdirSync(spaced);
+    const dump = runStubbed({ step: "dump", dumpDir: bashPath(spaced) });
+    const written = printedDump(dump.stdout);
+
+    expect(dump.stdout).toContain("AFTER rc=0");
+    expect(written, dump.stdout).toMatch(/\/with space\/ticketarena-dump\.[^/]+\/identity\.dump$/);
+
+    const load = runStubbed({ step: "restore", dumpFile: written ?? "" });
+
+    expect(load.psqlCalls).toEqual([
+      probeCall,
+      restoreCall.replace(` -- ${DUMP_FILE} `, ` -- ${written} `),
     ]);
     expect(load.stdout).toContain("AFTER rc=0");
   });
@@ -3684,7 +4001,14 @@ describe("the record-bound psql block", () => {
       'resolved=$(cd -P -- "$parent" && pwd -P)',
       'if [ "$dir" -ef . ]; then',
       'mktemp -d "$resolved/ticketarena-dump.XXXXXXXX"',
-      '*"password authentication failed for user \\"$DB_ROLE\\""*) ;;',
+      '*"password authentication failed for user \\"$DB_ROLE\\""*|*"password authentication failed for user \'$DB_ROLE\'"*) ;;',
+      "os=$(command uname -s) ||",
+      "Linux|Darwin) ;;",
+      "release=$(command uname -r) ||",
+      WSL_MOUNTS_LINE,
+      "*[Mm]icrosoft*)",
+      'case "$resolved/" in',
+      '"$wsl_mounts"*)',
       '[ -O "$resolved" ] ||',
       'writable=$(find "$resolved" -maxdepth 0 \\( -perm -020 -o -perm -002 \\)) ||',
       "ticketarena-dump.*) ;;",
@@ -3704,6 +4028,17 @@ describe("the record-bound psql block", () => {
     expect(block.indexOf("IFS= read -rs OLD_PASSWORD")).toBeLessThan(
       block.indexOf("IFS= read -rs PGPASSWORD"),
     );
+    // Windows is refused before anything else of dump's checks, and so before the password.
+    expect(block).not.toContain("MINGW");
+    expect(block).not.toMatch(/(?<!command )uname -[sr]\)/);
+    expect(block.indexOf("os=$(command uname -s) ||")).toBeLessThan(
+      block.indexOf("name=DUMP_DIR path=$DUMP_DIR"),
+    );
+    // A Windows drive under WSL is refused once DUMP_DIR is resolved, still before the password.
+    expect(block.indexOf(WSL_MOUNTS_LINE)).toBeGreaterThan(
+      block.indexOf('resolved=$(cd -P -- "$parent" && pwd -P)'),
+    );
+    expect(block.indexOf(WSL_MOUNTS_LINE)).toBeLessThan(block.indexOf("IFS= read -rs PGPASSWORD"));
     // The dump and its directory are created readable by the operator's user alone.
     expect(block.indexOf("umask 077")).toBeGreaterThan(-1);
     expect(block.indexOf("umask 077")).toBeLessThan(block.indexOf("mktemp -d"));
@@ -3733,13 +4068,16 @@ describe("the record-bound psql block", () => {
       "and the dump's cleanup command, `rm -- '<dump file>' && rmdir -- '<its directory>'`, with both paths written out and quoted for bash.",
       "Once the restore is verified, when the apps run on the new cluster, delete the dump with that printed command: it removes the one file and its then empty directory, and nothing else.",
       "`dump` also stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can write there could swap the dump's directory for their own.",
-      "Git Bash on Windows maps no POSIX mode onto NTFS: every directory reads as owned by you and `drwxr-xr-x`, so there the check refuses nothing, and it holds on Linux and macOS only; the ownership half is not tested, since a test cannot make a directory another user owns.",
+      ...DUMP_WINDOWS_PROSE,
       "`restore` also stops before it reads the password when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not match `ticketarena-dump.*`, the template of the directories `dump` makes.",
       "Its first command is `set +x`, as in the bring-back blocks, so a shell that traces commands (`set -x`) does not print a password or a URL the block expands.",
       'the session queries of step 4, the old-password check of step 4 and the operator\'s sessions of step 1 of "Bring them back" run only through this block',
       "`old-password` reads the old password and then the new one, both with `IFS= read -rs`, and first connects with the new one on the record's direct host and on its `-pooler` host, `<first label>-pooler.<rest>`, as the web block derives it: each must return the recorded database.",
-      "Only then does it try the old password on each, with psql's error captured and never printed, and it passes only when both fail with the server's refusal for the block's role, `password authentication failed for user \"$DB_ROLE\"`; it stops when the old password connects and on any other failure, a host name that does not resolve, a TLS error or any other server error among them.",
-      "psql's error carries no SQLSTATE, so the block matches the English text of the server's message: a server that sends it localized makes the block stop, and the match is not verified against Neon's proxy or its pooler.",
+      "Only then does it try the old password on each, with psql's error captured and never printed, and it passes only when both fail with a refusal of the password for the block's role, as Postgres words it, `password authentication failed for user \"$DB_ROLE\"`, or as Neon's TCP proxy words it for a wrong SCRAM password, `password authentication failed for user '$DB_ROLE'` (sent as an `ERROR`, `AuthError::PasswordFailed` in Neon's proxy source).",
+      "The whole quoted role must match, so a refusal for `'app28P01'` is not one for `app`.",
+      "If the host resolves to several addresses, a refusal on any one of them counts: an address that accepts the old password still makes psql succeed, and the block stops.",
+      "It stops when the old password connects and on any other failure, a host name that does not resolve, a TLS error or any other server error among them.",
+      "psql's error carries no SQLSTATE, so the block matches the English text of the message: any other text stops it, a localized message included, and neither form is verified against a live Neon endpoint.",
       "Under password authentication Postgres refuses a role that does not exist with the same message, so the refusal cannot rule out a wrong role: the new password's connection as that role on both endpoints is what does.",
       "The check proves only that the string typed as the old password is refused; step 4 says where to copy it from.",
     ]) {
@@ -3748,6 +4086,8 @@ describe("the record-bound psql block", () => {
     for (const stale of [
       "SQLSTATE `28P01`",
       "a missing role (`28000`)",
+      "the match is not verified against Neon's proxy or its pooler",
+      "so there the check refuses nothing",
       `rm -r -- "\${DUMP_FILE%/*}"`,
     ]) {
       expect(prose, stale).not.toContain(stale);
@@ -3821,7 +4161,18 @@ describe("the record-bound psql block", () => {
     const dir = mkdtempSync(join(tmpdir(), "record-psql-"));
     try {
       const scriptPath = join(dir, "block.sh");
-      writeFileSync(scriptPath, `${onCompose ? wrapper : ""}\n${body}\n`);
+      // `dump` refuses Windows, where it cannot keep the dump private; a uname script ahead on PATH
+      // answers Linux there (the block's `command uname` skips functions) so the real pg_dump and
+      // pg_restore path stays tested on every platform.
+      let platform = "";
+      if (process.platform === "win32") {
+        const bin = join(dir, "bin");
+        mkdirSync(bin);
+        writeFileSync(join(bin, "uname"), unameScript("Linux"));
+        chmodSync(join(bin, "uname"), 0o755);
+        platform = `PATH=${shellQuoted(bashPath(bin))}:"$PATH"`;
+      }
+      writeFileSync(scriptPath, `${platform}\n${onCompose ? wrapper : ""}\n${body}\n`);
       // Git Bash turns a `/c/…` argument into `C:/…` for a native Windows program, as a host
       // pg_dump.exe or pg_restore.exe needs, unless MSYS_NO_PATHCONV is set: only the compose
       // wrapper, which hands docker its arguments verbatim, turns the conversion off.
@@ -3913,7 +4264,7 @@ describe("the record-bound psql block", () => {
       expect(dump.error).toBeUndefined();
       expect(dump.stderr).toBe("");
       expect(dump.status).toBe(0);
-      const dumpFile = /^the dump is (\S+): set it as DUMP_FILE for STEP='restore'$/m.exec(
+      const dumpFile = /^the dump is (.+): set it as DUMP_FILE for STEP='restore'$/m.exec(
         dump.stdout,
       )?.[1];
       expect(dumpFile, dump.stdout).toBeDefined();

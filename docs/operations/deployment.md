@@ -316,6 +316,15 @@ reaches only deployments made after the change, so the web app is deployed again
 
 **Take the apps off, before the dump:**
 
+**Before step 1, record where each old password can be verified.** Find the role each app's URL
+names, as step 4 says, and for each role write down where the password the apps were deployed with
+can be checked: the secure record or password manager entry their `DATABASE_URL` secrets were set
+from. Do it now, before any secret is removed, any password is reset and the worker is stopped:
+step 3 removes the web app's Vercel `DATABASE_URL`, step 4 resets the passwords, Fly and GitHub
+secrets cannot be read back, and earlier deployments keep using the old password. Step 4's check
+that the old password is refused needs that password. If any role has no source you can verify,
+stop here, before anything is taken off: nothing has changed yet.
+
 1. Freeze deploys: `gh workflow disable Deploy` (the `name:` of `.github/workflows/deploy.yml`),
    then prove that every Deploy run has completed. Otherwise a push to `main`, or a run started
    before the freeze, would migrate and deploy in the middle of the restore: disabling the workflow
@@ -460,22 +469,24 @@ reaches only deployments made after the change, so the web app is deployed again
       so no count of backends can show it gone; the restart drops direct and pooled clients alike.
    3. Check that the old password is refused on both endpoints, the direct host and the `-pooler`
       host, with the record-bound block and `STEP='old-password'`, on the old cluster's record and
-      the role. Copy the old password from the apps' current `DATABASE_URL` secrets, the values the
-      writers use (the part between `:` and `@` of the URL, percent-decoded), never type it from
-      memory: Vercel shows the web app's value unless it is marked sensitive (not verified), and
-      Fly and GitHub secrets cannot be read back, so take theirs from the record they were set
-      from. The check proves only that the string you type is refused, not that it is the password
-      every writer holds. Type the old password first, then the new one: neither reaches argv, the
-      shell history or the output. The block derives the pooled host from `RECORD_HOST` as
-      `<first label>-pooler.<rest>` and first connects with the **new** password on both
-      endpoints: each must reach the recorded database, since a refusal on an endpoint the role
-      cannot reach proves nothing. Then it tries the old password on each, and it passes only when
-      the old password is refused on both with the server's refusal for the role,
-      `password authentication failed for user "<role>"`, in English, printing
+      the role. Copy the old password from the source recorded before step 1, the secure record or
+      password manager entry the apps' `DATABASE_URL` secrets were set from (the part between `:`
+      and `@` of the URL, percent-decoded); never type it from memory, and never read it from
+      Vercel's project variables: step 3 removed the Production one. The check proves only that
+      the string you type is refused, not that it is the password every writer holds. Type the old
+      password first, then the new one: neither reaches argv, the shell history or the output.
+      The block derives the pooled host from `RECORD_HOST` as `<first label>-pooler.<rest>` and
+      first connects with the **new** password on both endpoints: each must reach the recorded
+      database, since a refusal on an endpoint the role cannot reach proves nothing. Then it tries
+      the old password on each, and it passes only when the old password is refused on both with
+      a refusal for the role, Postgres's `password authentication failed for user "<role>"` or
+      Neon's proxy's
+      `password authentication failed for user '<role>'`, in English, printing
       `the old password is refused on the direct and the pooled endpoint`. It stops when the old
       password connects, and on any other failure (a host name that does not resolve, a TLS error,
       any other server error, the refusal in another language): such a failure says nothing about
-      the password.
+      the password. Any other text stops the check, a localized message included; neither form is
+      verified against a live Neon endpoint.
    4. With the **new** password, after the restart, list every role that has a session again
       (in the record-bound block with `STEP='session'`, the password typed into it), with the query
       above: the same rule applies to its result.
@@ -1052,10 +1063,21 @@ would take the load away from the record, and the `--` before `"$DUMP_FILE"` end
 options as well; a path compared as typed could still reach the checkout through `..` or a
 symbolic link. `dump` also stops before it reads the password unless your user owns `DUMP_DIR`
 (`[ -O ]`) and neither its group nor others may write to it (`find -perm`), since whoever can
-write there could swap the dump's directory for their own. Git Bash on Windows maps no POSIX mode
-onto NTFS: every directory reads as owned by you and `drwxr-xr-x`, so there the check refuses
-nothing, and it holds on Linux and macOS only; the ownership half is not tested, since a test
-cannot make a directory another user owns. `restore` also stops before it reads the password
+write there could swap the dump's directory for their own. `dump` runs only where these checks and
+`umask 077` mean something: unless `command uname -s` prints `Linux` or `Darwin`, it stops before
+it reads the password, so a Windows shell (Git Bash, Cygwin, or MSYS2's `MINGW*`, `MSYS*`,
+`UCRT64*` and `CLANG*` shells), an empty answer and any other platform are refused. On Windows the
+owner and mode checks are synthetic, every directory reading as owned by you and `drwxr-xr-x`, and
+`umask 077` does not limit the NTFS permissions that the new directory and the file native
+`pg_dump.exe` creates inherit, so another local account could read the dump. Under WSL `uname -s`
+prints `Linux`, so when `uname -r` holds `microsoft` or `Microsoft` and the resolved `DUMP_DIR`
+lies under `/mnt/`, a Windows drive, `dump` stops there too, before it reads the password, and asks
+for a directory on the WSL Linux filesystem. Take the dump from Linux or macOS, or from WSL with
+`DUMP_DIR` on its Linux filesystem (not under `/mnt/`). `command` keeps a shell function or alias
+named `uname` from changing the check. The block runs in a fork of your shell, so the functions and
+aliases it inherits for `psql`, `pg_dump` and the other tools are your own environment, not a trust
+boundary. `restore` and the other modes run on Windows too: they only read. The ownership half of the check is not tested, since a test cannot
+make a directory another user owns. `restore` also stops before it reads the password
 when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not
 match `ticketarena-dump.*`, the template of the directories `dump` makes. `dump` sets `umask 077`,
 creates a new directory under `DUMP_DIR` with `mktemp -d`, which never reuses an existing one, and
@@ -1071,13 +1093,18 @@ one file and its then empty directory, and nothing else.
 connects with the new one on the record's direct host and on its `-pooler` host,
 `<first label>-pooler.<rest>`, as the web block derives it: each must return the recorded database.
 Only then does it try the old password on each, with psql's error captured and never printed, and
-it passes only when both fail with the server's refusal for the block's role,
-`password authentication failed for user "$DB_ROLE"`; it stops when the old password connects and
-on any other failure, a host name that does not resolve, a TLS error or any other server error among
-them. Such a failure says nothing about the password, and on an endpoint the new password cannot
-reach, a refusal would prove nothing either. psql's error carries no SQLSTATE, so the block matches
-the English text of the server's message: a server that sends it localized makes the block stop,
-and the match is not verified against Neon's proxy or its pooler. Under password authentication
+it passes only when both fail with a refusal of the password for the block's role, as Postgres
+words it, `password authentication failed for user "$DB_ROLE"`, or as Neon's TCP proxy words it for
+a wrong SCRAM password, `password authentication failed for user '$DB_ROLE'` (sent as an `ERROR`,
+`AuthError::PasswordFailed` in Neon's proxy source). The whole quoted role must match, so a refusal
+for `'app28P01'` is not one for `app`. If the host resolves to several addresses, a refusal on any
+one of them counts: an address that accepts the old password still makes psql succeed, and the
+block stops. It stops when the old password connects and on any other
+failure, a host name that does not resolve, a TLS error or any other server error among them. Such
+a failure says nothing about the password, and on an endpoint the new password cannot reach, a
+refusal would prove nothing either. psql's error carries no SQLSTATE, so the block matches the
+English text of the message: any other text stops it, a localized message included, and neither
+form is verified against a live Neon endpoint. Under password authentication
 Postgres refuses a role that does not exist with the same message, so the refusal cannot rule out a
 wrong role: the new password's connection as that role on both endpoints is what does. The check
 proves only that the string typed as the old password is refused; step 4 says where to copy it
@@ -1109,6 +1136,19 @@ expands.
   done
   case "$STEP" in
     dump|restore)
+      if [ "$STEP" = dump ]; then
+        # On Windows umask does not limit the NTFS permissions the dump inherits, and the owner and
+        # mode checks below are synthetic: dump cannot make the dump private there. An allowlist,
+        # since MSYS2's shells name themselves UCRT64_NT-..., CLANG64_NT-... and more; `command`
+        # skips a shell function or alias named uname.
+        os=$(command uname -s) || { echo "cannot tell the platform with uname -s: stop" >&2; exit 1; }
+        case "$os" in
+          Linux|Darwin) ;;
+          *) echo "dump keeps the dump private only on Linux or macOS, not on \"$os\": take it from Linux, macOS or WSL on a Linux filesystem: stop" >&2
+             exit 1 ;;
+        esac
+        release=$(command uname -r) || { echo "cannot tell the kernel release with uname -r: stop" >&2; exit 1; }
+      fi
       if [ "$STEP" = dump ]; then name=DUMP_DIR path=$DUMP_DIR; else name=DUMP_FILE path=$DUMP_FILE; fi
       case "$path" in
         ''|*'<'*|*'>'*) echo "$name is empty or a placeholder: stop" >&2; exit 1 ;;
@@ -1140,12 +1180,21 @@ expands.
         [ -n "$dir" ] || dir=/
       done
       if [ "$STEP" = dump ]; then
-        # Whoever else may write to DUMP_DIR could swap the dump's directory for their own. Git
-        # Bash's mode bits are synthetic (always drwxr-xr-x), so this holds on Linux and macOS only.
+        # Whoever else may write to DUMP_DIR could swap the dump's directory for their own.
         [ -O "$resolved" ] || { echo "DUMP_DIR is not owned by your user: stop" >&2; exit 1; }
         writable=$(find "$resolved" -maxdepth 0 \( -perm -020 -o -perm -002 \)) ||
           { echo "cannot read the mode of DUMP_DIR: stop" >&2; exit 1; }
         [ -z "$writable" ] || { echo "DUMP_DIR is writable by group or others: stop" >&2; exit 1; }
+        # WSL reports Linux, but its /mnt/ drives are NTFS, as private as on Windows: not at all.
+        wsl_mounts=/mnt/
+        case "$release" in
+          *[Mm]icrosoft*)
+            case "$resolved/" in
+              "$wsl_mounts"*)
+                echo "DUMP_DIR lies on a Windows drive under WSL: use a directory on the WSL Linux filesystem, not under /mnt/: stop" >&2
+                exit 1 ;;
+            esac ;;
+        esac
       else
         case "${resolved##*/}" in
           ticketarena-dump.*) ;;
@@ -1221,9 +1270,10 @@ expands.
         if refusal=$(PGPASSWORD="$OLD_PASSWORD" psql "$url" -X -v ON_ERROR_STOP=1 -c 'select 1' 2>&1 >/dev/null); then
           echo "the old password still connects on the $endpoint endpoint: stop, an app writer may still be connected" >&2; exit 1
         fi
-        # psql prints no SQLSTATE here: only the server's English refusal for this role counts.
+        # psql prints no SQLSTATE here: only an English refusal for this whole role counts, as
+        # Postgres quotes it or as Neon's proxy does.
         case "$refusal" in
-          *"password authentication failed for user \"$DB_ROLE\""*) ;;
+          *"password authentication failed for user \"$DB_ROLE\""*|*"password authentication failed for user '$DB_ROLE'"*) ;;
           *) echo "the old password failed on the $endpoint endpoint for another reason than a refused password: stop" >&2; exit 1 ;;
         esac
       done
@@ -1249,13 +1299,24 @@ Two dumps into one `DUMP_DIR` land in two new directories, and the stubbed pg_du
 0077. They run `restore` with a `DUMP_FILE` outside a `ticketarena-dump.*` directory, a symbolic
 link (a junction on Windows) or a path ending in `/`, and `dump` with a pg_dump stub that leaves a
 directory or a link where the dump should be: each stops. `dump` refuses a `DUMP_DIR` that its group
-or others may write to on Linux, and the test asserts that Git Bash accepts it; the cleanup command
-it prints, for a `DUMP_DIR` holding a quote and a space, removes the dump and its directory and
-nothing else. They run `old-password` with a psql stub that answers by password and endpoint, with
-psql's error text and no SQLSTATE: it passes only when the new password reaches the record on both
-endpoints and the old one is refused for the role on both, and stops when the new password fails
+or others may write to on Linux; with `uname` answering Linux, the test asserts that Git Bash's
+synthetic modes accept it, which is why `dump` refuses Windows itself. `uname` is stubbed as a
+script on the guard PATH, since `command uname` skips shell functions. With `uname -s` stubbed as
+`MINGW64_NT-…`, `MSYS_NT-…`, `CYGWIN_NT-…`, `UCRT64_NT-…`, `CLANG64_NT-…`, `CLANGARM64_NT-…`,
+`FreeBSD` or nothing, or failing, or `uname -r` failing, `dump` stops before it reads the password
+and runs no `pg_dump`, while `restore` and step 3 still run; `Darwin` dumps, and a parent shell's
+function named `uname` changes nothing. With a WSL `uname -r` (`microsoft` or `Microsoft`), a
+`DUMP_DIR` under the drives' prefix stops and one elsewhere dumps; the tests replace the block's
+pinned `wsl_mounts=/mnt/` with a directory of their own, since none of theirs lies under `/mnt/`.
+With the system's own `uname`, the test asserts that `dump` stops on Windows and runs elsewhere. A
+`DUMP_DIR` holding a space goes through `dump` and then `restore` with the printed path. The
+cleanup command it prints, for a `DUMP_DIR` holding a quote and a space, removes the dump and its
+directory and nothing else. They run `old-password` with a psql stub that answers by password and
+endpoint, with psql's error text and no SQLSTATE: it passes only when the new password reaches the
+record on both endpoints and the old one is refused for the role on both, and stops when the new password fails
 on either, when the old one connects, and when the old one fails for a host name, a TLS error,
-another server error, a `28P01` inside a role name (`too many connections for role "app28P01"`) or
-the refusal in German; under a parent `IFS` of `G` both passwords keep their `G`. Under a parent
-`set -x`, neither the record-bound block nor a bring-back block prints a password or the URL to
-stderr.
+another server error, a `28P01` inside a role name (`too many connections for role "app28P01"`),
+the refusal in German, or Neon's single-quoted refusal for another role or for `'app28P01'`;
+Neon's single-quoted refusal for the role passes on either endpoint and on both. Under a parent
+`IFS` of `G` both passwords keep their `G`. Under a parent `set -x`, neither the record-bound block
+nor a bring-back block prints a password or the URL to stderr.

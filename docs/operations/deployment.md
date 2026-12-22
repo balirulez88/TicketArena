@@ -1061,7 +1061,10 @@ value starting with `-` would reach pg_restore as an option, where a later `--db
 the load away from the record, and the `--` before `"$DUMP_FILE"` ends pg_restore's options as well;
 a path compared as typed could still reach the checkout through `..` or a symbolic link. Each also
 stops before it reads the password when the resolved path holds a control character, since a link
-can lead a clean typed path to a name with a newline. `dump` also
+can lead a clean typed path to a name with a newline. The block keeps a newline at the end of that
+name too: command substitution strips every trailing newline from `pwd -P`'s output, which would
+turn such a name into its sibling without the newline, so it appends a sentinel `x` and removes only
+that and the newline `pwd` adds. `dump` also
 stops before it reads the password unless your user owns `DUMP_DIR` (`[ -O ]`) and neither its group
 nor others may write to it (`find -perm`), since whoever can write there could swap the dump's
 directory for their own. `dump` also stops before it reads the password unless every directory on
@@ -1215,7 +1218,10 @@ expands.
         parent=${path%/*}/
         [ -d "$parent" ] || { echo "DUMP_FILE is not in an existing directory: stop" >&2; exit 1; }
       fi
-      resolved=$(cd -P -- "$parent" && pwd -P) || { echo "$name cannot be resolved: stop" >&2; exit 1; }
+      # $(…) strips every trailing newline, so a name ending in one would become its sibling without
+      # it: the x keeps the real name, and %?x drops only it and the newline pwd adds.
+      resolved=$(cd -P -- "$parent" && pwd -P && printf x) || { echo "$name cannot be resolved: stop" >&2; exit 1; }
+      resolved=${resolved%?x}
       # A link can lead a clean typed path to a name with a newline, which the walks and the
       # printed cleanup command would misread.
       case "$resolved" in

@@ -4060,6 +4060,67 @@ describe("the record-bound psql block", () => {
     }
   });
 
+  // Command substitution strips every trailing newline, so `$(pwd -P)` would turn a name ending in
+  // a newline into its sibling without one: the control-character check would pass, and `dump`
+  // would write into the sibling or `restore` would check it while loading from the original. The
+  // sibling exists here, and the password is typed, so a block that kept going would reach it.
+  // Windows allows no newline in a file name, so there the test asserts that refusal instead.
+  it("refuses DUMP_DIR a link to a directory whose name ends in a newline and leaves the sibling without it empty (STEP='dump')", () => {
+    const target = join(dumpRoot, "trailing\n");
+    if (process.platform === "win32") {
+      expect(() => mkdirSync(target)).toThrow();
+      return;
+    }
+    const sibling = join(dumpRoot, "trailing");
+    mkdirSync(target, { mode: 0o700 });
+    mkdirSync(sibling, { mode: 0o700 });
+    const link = join(dumpRoot, "to-trailing");
+    symlinkSync(target, link);
+    try {
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      const run = runStubbed({ step: "dump", dumpDir: bashPath(link) });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(resolvesToControl("DUMP_DIR"));
+      expect(run.stderr).not.toContain("no password read");
+      expect(readdirSync(sibling)).toEqual([]);
+      expect(readdirSync(target)).toEqual([]);
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(target, { recursive: true, force: true });
+      rmSync(sibling, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses DUMP_FILE under a link to a dump directory whose name ends in a newline, with the sibling without it present (STEP='restore')", () => {
+    const target = join(dumpRoot, "ticketarena-dump.trailing\n");
+    if (process.platform === "win32") {
+      expect(() => mkdirSync(target)).toThrow();
+      return;
+    }
+    const sibling = join(dumpRoot, "ticketarena-dump.trailing");
+    mkdirSync(target, { mode: 0o700 });
+    mkdirSync(sibling, { mode: 0o700 });
+    writeFileSync(join(target, "identity.dump"), "dumped");
+    const link = join(dumpRoot, "to-trailing-dump");
+    symlinkSync(target, link);
+    try {
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      const run = runStubbed({ step: "restore", dumpFile: `${bashPath(link)}/identity.dump` });
+
+      expect(run.psqlCalls).toEqual([]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(resolvesToControl("DUMP_FILE"));
+      expect(run.stderr).not.toContain("no password read");
+      expect(readdirSync(sibling)).toEqual([]);
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(target, { recursive: true, force: true });
+      rmSync(sibling, { recursive: true, force: true });
+    }
+  });
+
   // Git Bash maps no POSIX mode onto NTFS: every directory reads as drwxr-xr-x there, so the check
   // can refuse nothing on Windows, which is why `dump` refuses Windows itself. With uname answering
   // Linux, the test asserts that on Windows rather than skipping it.
@@ -4824,7 +4885,8 @@ describe("the record-bound psql block", () => {
       "while IFS= read -r name; do",
       "IFS= read -rs PGPASSWORD",
       "IFS= read -rs OLD_PASSWORD",
-      'resolved=$(cd -P -- "$parent" && pwd -P)',
+      'resolved=$(cd -P -- "$parent" && pwd -P && printf x) ||',
+      `resolved=\${resolved%?x}`,
       'if [ "$dir" -ef . ]; then',
       'mktemp -d "$resolved/ticketarena-dump.XXXXXXXX"',
       '*"password authentication failed for user \\"$DB_ROLE\\""*|*"password authentication failed for user \'$DB_ROLE\'"*) ;;',
@@ -4905,6 +4967,7 @@ describe("the record-bound psql block", () => {
       DUMP_PATH_PROSE,
       ...DUMP_ANCESTOR_ACL_PROSE,
       "Each also stops before it reads the password when the resolved path holds a control character, since a link can lead a clean typed path to a name with a newline.",
+      "The block keeps a newline at the end of that name too: command substitution strips every trailing newline from `pwd -P`'s output, which would turn such a name into its sibling without the newline, so it appends a sentinel `x` and removes only that and the newline `pwd` adds.",
       ...DUMP_WINDOWS_PROSE,
       ...DUMP_ACL_PROSE,
       "`restore` also stops before it reads the password when `DUMP_FILE` ends in `/`, is a symbolic link, or lies in a directory whose name does not match `ticketarena-dump.*`, the template of the directories `dump` makes.",

@@ -18,6 +18,8 @@ export async function newCookieBrowser(options: {
   readonly sessionSecret: string;
   readonly createContext: (request: ContextRequest) => Promise<RequestContext>;
   readonly logger: Logger;
+  /** The client address Vercel's proxy would report (`x-vercel-forwarded-for`); none by default. */
+  readonly address?: string;
 }) {
   const jar = new Map<string, string>([
     ["ta_session", await issueSessionCookieValue(options.sessionSecret)],
@@ -31,6 +33,9 @@ export async function newCookieBrowser(options: {
         fetch: async (input, init) => {
           const headers = new Headers(init?.headers);
           headers.set("cookie", [...jar].map(([name, value]) => `${name}=${value}`).join("; "));
+          if (options.address !== undefined) {
+            headers.set("x-vercel-forwarded-for", options.address);
+          }
           const response = await fetchRequestHandler({
             endpoint: "/api/trpc",
             req: new Request(input, {

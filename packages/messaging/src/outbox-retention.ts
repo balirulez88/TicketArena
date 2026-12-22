@@ -24,6 +24,19 @@ export interface PrunedRows {
   readonly processed: number;
 }
 
+/** Identity also prunes its password reset request decisions (ADR 0033). */
+export interface IdentityPrunedRows extends PrunedRows {
+  readonly resetRequestDecisions: number;
+}
+
+/** What one run deleted, per service schema. */
+export interface PrunedRetention {
+  readonly booking: PrunedRows;
+  readonly payment: PrunedRows;
+  readonly notification: PrunedRows;
+  readonly identity: IdentityPrunedRows;
+}
+
 // `publishedAt` (every outbox) and the payment and notification `processedAt` are `timestamp`
 // columns that Prisma fills with UTC wall time; booking's and identity's `processedAt` are
 // `timestamptz`. The cutoff ($1) is a `timestamptz`, converted to UTC wall time where the column
@@ -57,10 +70,13 @@ const KEEP_FOR_REFUND_CUTOVER = `
  * requeued or re-published are kept; the history's CASCADE therefore never fires), and the refund
  * requests above. A row is aged by `publishedAt`, the time its message entered the stream, so a row
  * outlives its stream copy by at least seven days and recovery can re-publish it.
+ *
+ * Identity's `password_reset_request_decisions`, issued ones included, go after the same retention
+ * by `decidedAt`. Recovery can still re-publish the request after that; the consumer then reads an
+ * `issued` decision from the request's reset token, which is not pruned, and decides any other request
+ * `expired`, with no link, as it is past its 30 minutes (ADR 0033).
  */
-export async function pruneRetention(
-  options: PruneRetentionOptions,
-): Promise<Record<ServiceName, PrunedRows>> {
+export async function pruneRetention(options: PruneRetentionOptions): Promise<PrunedRetention> {
   const cutoff = new Date(options.now.getTime() - (options.retentionMs ?? RETENTION_MS));
   const batchSize = options.batchSize ?? DEFAULT_RETENTION_BATCH_SIZE;
   const prune = async (service: ServiceName): Promise<PrunedRows> => {
@@ -104,7 +120,18 @@ export async function pruneRetention(
     booking: await prune("booking"),
     payment: await prune("payment"),
     notification: await prune("notification"),
-    identity: await prune("identity"),
+    identity: {
+      ...(await prune("identity")),
+      resetRequestDecisions: await deleteInBatches(
+        options.prisma,
+        `DELETE FROM "identity"."password_reset_request_decisions" WHERE "requestId" IN (
+           SELECT "requestId" FROM "identity"."password_reset_request_decisions"
+           WHERE "decidedAt" < $1::timestamptz
+           LIMIT $2)`,
+        cutoff,
+        batchSize,
+      ),
+    },
   };
 }
 

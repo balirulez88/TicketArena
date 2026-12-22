@@ -49,7 +49,7 @@ export function MockMailboxUnlockForm({
   );
 }
 
-/** The recorded emails, newest first; a confirmation email carries its link. */
+/** The recorded emails, newest first; a confirmation or reset email carries its link. */
 export function MockMailboxList({
   locale,
   emails,

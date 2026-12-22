@@ -18,6 +18,7 @@
     "@ticketarena/booking": "workspace:*",
     "@ticketarena/contracts": "workspace:*",
     "@ticketarena/db": "workspace:*",
+    "@ticketarena/identity": "workspace:*",
     "@ticketarena/messaging": "workspace:*",
     "@ticketarena/waiting-room": "workspace:*",
     "pino": "^10.4.0",

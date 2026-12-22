@@ -59,6 +59,10 @@ pnpm run verify:e2e           # Playwright on that build (Docker; first: pnpm --
                               # @ticketarena/e2e exec playwright install chromium)
 ```
 
+On Linux the gate needs GNU coreutils `ls` (on Ubuntu 25.10 and later, install
+`coreutils-from-gnu`) and the `acl` package (`setfacl`); on macOS it needs the system's own
+`/bin/ls`. The tests of the restore runbook's dump block run them.
+
 ## How it is built: agentic TDD
 
 The [devflow](docs/workflow/index.md) Claude Code plugin drives the work:

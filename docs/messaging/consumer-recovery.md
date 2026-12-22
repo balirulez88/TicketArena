@@ -17,8 +17,11 @@ or when you must move its start, for example to replay a dead-lettered message.
 
 ## 1. Stop the consumer
 
-Stop the worker first, so no consumer is running while its durable is recreated:
-`fly scale count 0 --app ticketarena-worker`. Bring it back after step 2 with `fly scale count 1`.
+Stop the worker first, so no consumer is running while its durable is recreated. Find its one
+machine's id with `fly machine list --app ticketarena-worker --json`, then
+`fly machine stop <machine id> --app ticketarena-worker`. Bring it back after step 2 with
+`fly machine start <machine id> --app ticketarena-worker`. Stop the machine rather than scale the
+app to zero: scaling to zero destroys the machine, and scaling back up has none left to clone.
 The worker's start finds the recreated durable and keeps its start position.
 
 ## 2. Recreate the consumer
@@ -32,7 +35,9 @@ pnpm --filter @ticketarena/worker consumer:recover --consumer <durable name> [--
 
 The consumer is one of the worker's durables (`payment`, `payment-refund`, `booking-saga`,
 `booking-saga-failed`, `booking-saga-refunded`, `notification`, `notification-cancelled`,
-`notification-expired`, `notification-refund-requested`, `notification-refunded`). The script uses that
+`notification-expired`, `notification-refund-requested`, `notification-refunded`,
+`notification-verification`, `notification-password-reset`, and Identity's
+`identity-password-reset-request`). The script uses that
 consumer's own filter subject and its own service's `processed_messages`. An unknown name is refused,
 and the error lists the valid ones. The script deletes the durable if it exists and creates it again
 with the worker's settings. It prints the rule it used and the first stream sequence the consumer
@@ -82,6 +87,57 @@ deployed:
 
 This is the "operator's replay" that ADR 0022's table and the
 [FAILED outbox runbook](failed-outbox-event.md) refer to.
+
+### After a point-in-time restore of Postgres
+
+Point-in-time restore of the identity database is not supported until ticket 94 is closed; do not
+start one; see
+[ticket 94](../../issues/94-point-in-time-restore-recovery-for-every-consumer.md).
+
+The `identity` schema shares one Postgres database with every other service's schema
+([ADR 0009](../adr/0009-per-service-schemas.md)), so this covers any point-in-time restore of that
+database and any switch of the apps to a Neon branch of it. Such a restore rolls
+`processed_messages` and the consumers' effects back to the restore point while JetStream, stored
+apart, keeps every ack: a message processed after the restore point is then acked but unprocessed,
+and a normal worker start never delivers it again. It also brings back each reset link's `usedAt`
+and `invalidatedAt`, each session's `revokedAt` and each user's password hash as of the restore
+point ([ADR 0033](../adr/0033-identity-reset-intake-runs-in-the-worker.md)). Ticket 94 keeps the
+draft procedure written in PR #48 as its starting point, with the requirements a supported one
+must meet.
+
+#### Restore building blocks (tested SQL, not a procedure)
+
+Two runbooks end what a restore of the `identity` schema can revive. They are tested building
+blocks: running them is not a supported point-in-time restore. Each runs in its own transaction
+(`BEGIN`/`COMMIT` in the file), with psql set to stop at the first error, so a failed statement
+exits non-zero and commits nothing. A second run changes nothing. The logical-restore runbook
+(`logical-restore-reset-requests.sql`) is described in
+[the database docs](../database/index.md#identity-schema). Every psql command here takes a password-free `DATABASE_URL`, with the password in `PGPASSWORD` (`read -rs PGPASSWORD && export PGPASSWORD`, then `unset PGPASSWORD`), as [Passing the database password to psql](../operations/deployment.md#passing-the-database-password-to-psql) explains: a password in the URL shows in `ps` while psql runs. On a logical restore these runbooks run only through the record-bound psql block, [Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target), never on a typed URL.
+
+- [`packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`](../../packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql)
+  sets `invalidatedAt` on every reset token that is not used, not invalidated and not expired on
+  Postgres's clock. The web refuses an invalidated link like a used one (`TOKEN_INVALID`, "This
+  link is invalid or has expired.", with "Request a new link"). Run it as
+  `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-invalidate-reset-tokens.sql`;
+  afterwards this check must return 0:
+
+  ```sql
+  SELECT count(*) AS usable_reset_tokens FROM "identity"."password_reset_tokens" WHERE "usedAt" IS NULL AND "invalidatedAt" IS NULL AND "expiresAt" > now();
+  ```
+
+- [`packages/db/prisma/runbooks/restore-revoke-sessions.sql`](../../packages/db/prisma/runbooks/restore-revoke-sessions.sql)
+  sets `revokedAt` on every session that is not revoked and not expired, like
+  `revokeUserSessions`. A revoked session is a guest (`a revoked ta_auth is a guest`,
+  `apps/web/src/server/routers/account.test.ts`). Run it as
+  `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/restore-revoke-sessions.sql`;
+  afterwards this check must return 0:
+
+  ```sql
+  SELECT count(*) AS live_user_sessions FROM "identity"."user_sessions" WHERE "revokedAt" IS NULL AND "expiresAt" > now();
+  ```
+
+Their tests run each twice through psql (`the reset-token runbook after a restore`,
+`the session runbook after a restore`, `packages/db/src/logical-restore-runbook.test.ts`).
 
 ## 3. Beyond the stream: re-publish from the outbox
 

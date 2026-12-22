@@ -1,6 +1,7 @@
 # 0032: Own database sessions, argon2id, and two cookies
 
-- **Status:** Accepted
+- **Status:** Accepted; the line on who reads the `identity` schema amended by
+  [ADR 0033](0033-identity-reset-intake-runs-in-the-worker.md)
 - **Date:** 2026-12-13
 - **Spec:** [Accounts, own orders and tickets, event search](../specs/accounts-orders-and-event-search.md)
 - **Amends:** [ADR 0012](0012-identity-service-seam.md) (the `user` principal's shape)

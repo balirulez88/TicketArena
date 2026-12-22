@@ -8,8 +8,8 @@ import { useTRPC } from "@/trpc/react";
 import { useForgetPreviousPrincipal } from "./auth-change";
 
 /**
- * The header's account corner: sign-in and registration for a guest, the signed-in user's email
- * and sign-out otherwise. The principal comes from `session.whoami`, the server's one answer to
+ * The header's account corner: sign-in and registration for a guest, the signed-in user's email,
+ * a link to their password and sessions, and sign-out otherwise. The principal comes from `session.whoami`, the server's one answer to
  * who this browser is; the `ta_auth` cookie is httpOnly, so the browser cannot read it itself.
  */
 export function AccountMenu() {
@@ -32,6 +32,12 @@ export function AccountMenu() {
           <span className="max-w-48 truncate text-muted-foreground text-sm" title={principal.email}>
             {principal.email}
           </span>
+          <Link
+            href="/account/security"
+            className={buttonVariants({ variant: "ghost", size: "sm" })}
+          >
+            {t("security")}
+          </Link>
           <Button
             variant="ghost"
             size="sm"

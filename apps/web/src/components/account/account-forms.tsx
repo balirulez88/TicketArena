@@ -13,8 +13,8 @@ import { useTRPC } from "@/trpc/react";
 import { useForgetPreviousPrincipal } from "./auth-change";
 
 // The API's own bounds (account router); checked here first so the message names the field.
-const PASSWORD_MIN_LENGTH = 12;
-const PASSWORD_MAX_LENGTH = 128;
+export const PASSWORD_MIN_LENGTH = 12;
+export const PASSWORD_MAX_LENGTH = 128;
 
 const registerSchema = z.object({
   email: z.string().trim().pipe(z.email()),
@@ -53,7 +53,8 @@ function useSignedIn() {
   };
 }
 
-function Field({
+/** A labelled input with its hint or its error, both tied to it for assistive technology. */
+export function Field({
   id,
   label,
   type,
@@ -102,7 +103,7 @@ function Field({
   );
 }
 
-const submitClass =
+export const submitClass =
   "w-fit rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-50";
 
 /** Registration: the account is created and signed in at once, unconfirmed. */

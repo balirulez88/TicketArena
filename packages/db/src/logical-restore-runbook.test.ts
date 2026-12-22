@@ -1,11 +1,13 @@
-import { spawnSync } from "node:child_process";
+import { type SpawnSyncOptionsWithStringEncoding, spawnSync } from "node:child_process";
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -15,7 +17,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
-import { setupTestDatabase } from "@ticketarena/test-infra";
+import { setupEmptyTestDatabase, setupTestDatabase } from "@ticketarena/test-infra";
 import pg from "pg";
 import { parse } from "pg-connection-string";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -218,6 +220,33 @@ function psqlInvocation(
   };
 }
 
+/**
+ * spawnSync with `input` on the child's stdin as a file, never a pipe. A child that exits before it
+ * reads all of its input, as a block that stops at its record check does, would make spawnSync's
+ * write to the closed pipe fail (EPIPE on Linux, EOF on Windows) before any assertion runs; a file
+ * cannot break.
+ */
+function spawnWithStdin(
+  command: string,
+  args: readonly string[],
+  input: string,
+  options: Omit<SpawnSyncOptionsWithStringEncoding, "input" | "stdio">,
+) {
+  const dir = mkdtempSync(join(tmpdir(), "runbook-stdin-"));
+  try {
+    const path = join(dir, "stdin");
+    writeFileSync(path, input, { mode: 0o600 });
+    const fd = openSync(path, "r");
+    try {
+      return spawnSync(command, args, { ...options, stdio: [fd, "pipe", "pipe"] });
+    } finally {
+      closeSync(fd);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function localPsqlAvailable(): boolean {
   const probe = spawnSync("psql", ["--version"], { encoding: "utf8" });
   return probe.error === undefined && probe.status === 0;
@@ -226,7 +255,7 @@ function localPsqlAvailable(): boolean {
 /** Runs a runbook with the documented flags, the file on stdin. */
 function psqlRunbook(url: string, sql: string = runbook) {
   const { command, args, env } = psqlInvocation(url, localPsqlAvailable);
-  return spawnSync(command, args, { input: sql, encoding: "utf8", env });
+  return spawnWithStdin(command, args, sql, { encoding: "utf8", env });
 }
 
 const database = setupTestDatabase();
@@ -546,7 +575,7 @@ describe("the psql the runbook tests run", () => {
     expect(invocation.command).toBe("psql");
     const libpqVariables = Object.keys(invocation.env).filter((name) => /^PG/i.test(name));
     const run = onCompose
-      ? spawnSync(
+      ? spawnWithStdin(
           "docker",
           [
             "compose",
@@ -559,10 +588,10 @@ describe("the psql the runbook tests run", () => {
             invocation.command,
             ...invocation.args,
           ],
-          { input: "SELECT current_database();", encoding: "utf8", env: invocation.env },
+          "SELECT current_database();",
+          { encoding: "utf8", env: invocation.env },
         )
-      : spawnSync(invocation.command, invocation.args, {
-          input: "SELECT current_database();",
+      : spawnWithStdin(invocation.command, invocation.args, "SELECT current_database();", {
           encoding: "utf8",
           env: invocation.env,
         });
@@ -968,7 +997,7 @@ function bashBlockWith(command: string): string {
 }
 
 /** The CLIs a documented block may call; each also gets a failing executable on the guard PATH. */
-const GUARDED_CLIS = ["fly", "vercel", "gh", "psql"] as const;
+const GUARDED_CLIS = ["fly", "vercel", "gh", "psql", "pg_dump", "pg_restore"] as const;
 
 /**
  * The first executable `bash` file in the `searchPath` entries, as an absolute path. Resolved in
@@ -1026,6 +1055,16 @@ function resolveBash(): string {
 const BASH = resolveBash();
 
 /**
+ * A host path as Git Bash names it (`C:\x\y` → `/c/x/y`): the record-bound block takes only a
+ * `DUMP_FILE` starting with `/`. Unchanged on Linux.
+ */
+function bashPath(path: string): string {
+  return path
+    .replaceAll("\\", "/")
+    .replace(/^([A-Za-z]):\//, (_, drive: string) => `/${drive.toLowerCase()}/`);
+}
+
+/**
  * Runs `script` in bash with a minimal environment: PATH is only a temp directory holding failing
  * `fly`, `vercel`, `gh` and `psql` executables that append to a marker file, and nothing else is
  * inherited (no BASH_ENV, no tokens). A block that ever bypassed the function stubs would leave
@@ -1042,8 +1081,7 @@ function runGuardedBash(script: string, input: string) {
     }
     const scriptPath = join(dir, "block.sh");
     writeFileSync(scriptPath, script);
-    const run = spawnSync(BASH, [scriptPath.replaceAll("\\", "/")], {
-      input,
+    const run = spawnWithStdin(BASH, [scriptPath.replaceAll("\\", "/")], input, {
       encoding: "utf8",
       env: { PATH: dir },
     });
@@ -1119,9 +1157,9 @@ const NEUTRAL = "fix and re-run this step";
  * database docs.
  */
 const TARGET_RECORD =
-  "Write down the **target record** when the dump is loaded, from the connection that loaded it: the host of the URL you give `pg_restore` and what `SELECT current_database();` returns on that same URL, run right after the load.";
+  "Choose the **target record** in the Neon console before the load: the endpoint host of the Neon project or branch you created for this restore and the name of the database you created there, as the console shows them (not verified), never a host or a name read from a URL you type.";
 const CONSOLE_ANCHOR =
-  "Check that the recorded host is the endpoint host of the Neon project or branch you created for this restore, as the Neon console shows it where you created it (not verified); on any difference, stop.";
+  "Load the dump only through the record-bound block ([Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target)) with `STEP='restore'`: it builds the connection from the record, drops every inherited `PG*` variable and runs `pg_restore` only once `SELECT current_database()` returns the recorded database.";
 const RUNBOOK_COMPARE =
   "Run it with the record-bound psql block ([Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target)) and `STEP='3'`: the block builds psql's URL from the record, drops every inherited `PG*` variable and runs the runbook only once `SELECT current_database()` returns the recorded database;";
 /** Where step 3's and 4's checks run: the same block, as an operator session. */
@@ -1167,22 +1205,32 @@ const NOTE_BLOCK_QUERY =
   "A blokkok az URL lekérdezésében csak az `sslmode`, `channel_binding`, `application_name` és `connect_timeout` paramétert engedik, mindegyiket egyszer";
 const NOTE_RECORD_PSQL =
   "A runbookok és az operátor ellenőrzései a feljegyzéshez kötött psql blokkban futnak";
+/** Step 4's old-password check only has to fail, so it runs on typed URLs, not the block. */
+const NOTE_OLD_PASSWORD_TYPED =
+  "Ez alól egy kivétel van: a 4. lépés 3. alpontja, a régi jelszó elutasításának ellenőrzése szándékosan beírt URL-eken fut (a direkt és a `-pooler` végponton), mert ott a psql-nek csak el kell buknia.";
+/** The dump runs through the record-bound block, on the old cluster's record. */
+const DUMP_TAKE =
+  "Take the dump with that block, `STEP='dump'` and `DUMP_FILE` set to a path outside the checkout: it runs `pg_dump` on the connection built from the old cluster's record, and only once `SELECT current_database()` returns the recorded database. **If you stop** checks the URLs it gives back against this record.";
+const NOTE_DUMP_RESTORE =
+  "A dump (`STEP='dump'`, a régi cluster feljegyzésén) és a visszatöltés (`STEP='restore'`, a célfeljegyzésen) is a feljegyzéshez kötött blokkban fut";
+const NOTE_IFS =
+  "A blokk a `compgen -e` listáját soronként olvassa (`while IFS= read -r name`), a jelszót `IFS= read -rs`-sel, így sem a törlés, sem az újraellenőrzés, sem a jelszó nem függ a hívó `IFS`-étől.";
 const WEB_POOLER_HOST =
   "The block accepts as `WEB_URL`'s host the recorded host or its `-pooler` form, `<first label>-pooler.<rest>`.";
 const DUMP_RECORD =
-  "Write down the **old cluster's record** when you take the dump, from the connection `pg_dump` uses: the host of the URL you give `pg_dump` and what `SELECT current_database();` returns on that same URL, run right before `pg_dump`. Check that the recorded host is the endpoint host of the production project, as the Neon console shows it (not verified); on any difference, stop.";
+  "Choose the **old cluster's record** first, in the Neon console: the endpoint host of the production project (the direct host, not its `-pooler` form) and the name of the database the apps use, as the console shows them (not verified), never a host or a name read from a URL you type. Every query of this step but one, and the dump, run through the record-bound block on it ([Running psql on the recorded target](#running-psql-on-the-recorded-target)): `STEP='session'` for the queries, `STEP='dump'` for the dump. The one that does not is 3's check that the old password is refused: it deliberately runs psql on typed URLs, the direct and the `-pooler` one, because it only has to fail.";
 const OLD_CLUSTER_RECORD =
-  "On this path the target record is the **old cluster's record**, written down at the dump in step 4 of \"Take the apps off\" from the connection `pg_dump` used and checked against the production project's endpoint host in the Neon console, never one built from a URL you type here.";
+  'On this path the target record is the **old cluster\'s record**, chosen in the Neon console at the start of step 4 of "Take the apps off" and the one the dump was taken on, never one built from a URL you type here.';
 const RECORD_LIMIT =
-  "The target record is only as good as the URL the restore step loaded the dump through: every later comparison is made against it, and it is itself checked only against the endpoint host the Neon console shows for the project or branch created for this restore (not verified), which covers the host, not the database name.";
+  "The records are only as good as the operator's reading of the Neon console: every later comparison is made against them, and the record-bound block proves that each connection reaches a server holding a certificate for the recorded host and a database of the recorded name, not that the record names the right project or branch (not verified).";
 const NOTE_RECORD =
-  "A célfeljegyzés a dump visszatöltésekor készül, abból a kapcsolatból, amely a dumpot betöltötte: a `pg_restore`-nak adott URL hostja és ugyanazon az URL-en, közvetlenül a betöltés után futtatott `SELECT current_database();` eredménye.";
+  "A célfeljegyzést az operátor a dump visszatöltése előtt a Neon konzolon választja ki: az erre a visszaállításra létrehozott projekt vagy branch végpontjának hostja és az ott létrehozott adatbázis neve, sosem egy beírt URL-ből.";
 const NOTE_RECORD_LIMIT =
-  "A célfeljegyzés csak annyira jó, amennyire a visszatöltés URL-je: minden későbbi összevetés ehhez mér, őt magát pedig csak a Neon konzolon, az erre a visszaállításra létrehozott projekt vagy branch végpontjánál látott hosthoz méri az operátor (nem ellenőrzött), ami a hostot fedi le, az adatbázisnevet nem.";
+  "A feljegyzések csak annyira jók, amennyire az operátor a Neon konzolt olvasta: minden későbbi összevetés ehhez mér, a feljegyzéshez kötött blokk pedig azt bizonyítja, hogy a kapcsolat a feljegyzett hostra szóló tanúsítványú szerverhez és a feljegyzett nevű adatbázishoz ér, azt nem, hogy a feljegyzés a jó projektet vagy branchet nevezi meg (nem ellenőrzött).";
 const NOTE_BLOCK_RECORD =
   "A worker, a web és a deploy blokkja maga veti össze a beírt URL hostját és adatbázisát a blokk tetején beállított `RECORD_HOST` és `RECORD_DB` értékkel, és bármilyen eltérésnél a titokfrissítés előtt megáll.";
 const NOTE_OLD_RECORD =
-  "A „If you stop” úton a régi cluster feljegyzése a dumpnál készül, abból a kapcsolatból, amelyet a `pg_dump` használt";
+  "A „If you stop” úton a régi cluster feljegyzése az, amelyet az operátor a 4. lépés elején a Neon konzolon választott ki, és amelyen a dump készült";
 
 /**
  * Step 1's positive check: a session of the worker's role carrying this run's name, on the database
@@ -1341,7 +1389,7 @@ describe("the worker's session check after its start", () => {
 });
 
 describe("the logical restore's target record", () => {
-  it("is written by a step of its own that loads the dump, between stopping the apps and the runbook, in every doc of the steps", () => {
+  it("is chosen in the console and the dump loaded through it, by a step of its own between stopping the apps and the runbook, in every doc of the steps", () => {
     for (const doc of DOCS) {
       const text = docText(doc);
       const at = RESTORE_STEPS.map((step) => text.indexOf(step));
@@ -1366,6 +1414,13 @@ describe("the logical restore's target record", () => {
         "compare the host and the database of the URL you give psql here with the record, character by character",
       );
       expect(text, doc).not.toContain("those of 3 on that URL");
+      for (const stale of [
+        "from the connection that loaded it",
+        "Write down the **target record**",
+        "on a password-free URL of the",
+      ]) {
+        expect(text, `${doc}: ${stale}`).not.toContain(stale);
+      }
       expect(text, doc).not.toContain(
         "write down the **target record**: the host of the new cluster's direct URL you pass to psql here",
       );
@@ -1424,13 +1479,19 @@ describe("the logical restore's target record", () => {
     }
   });
 
-  it("is written for the old cluster at the dump, from the connection pg_dump uses, and stated once before If you stop's bring-backs", () => {
+  it("is chosen for the old cluster in the Neon console before step 4's queries and the dump, and stated once before If you stop's bring-backs", () => {
     const section = logicalRestoreSection().replace(/\s+/g, " ");
     const dumpRecord = section.indexOf(DUMP_RECORD);
     expect(dumpRecord).toBeGreaterThan(
       section.indexOf("4. Prove that every app writer has stopped."),
     );
     expect(dumpRecord).toBeLessThan(section.indexOf("**Bring them back**"));
+    // The record is chosen before the first query of step 4, and the dump is taken through it.
+    expect(dumpRecord).toBeLessThan(
+      section.indexOf("Before 1, list every role that has a session"),
+    );
+    expect(section.indexOf(DUMP_TAKE)).toBeGreaterThan(dumpRecord);
+    expect(section.indexOf(DUMP_TAKE)).toBeLessThan(section.indexOf("When `pg_dump` finishes"));
     const stop = section.indexOf("**If you stop** applies only before the point of no return:");
     const oldRecord = section.indexOf(OLD_CLUSTER_RECORD);
     expect(oldRecord).toBeGreaterThan(stop);
@@ -1439,6 +1500,12 @@ describe("the logical restore's target record", () => {
     for (const stale of [
       "read from the Neon console's connection details before the block runs",
       "Here the target record is the old cluster's, built the same way as at the restore: the host of its direct URL",
+      "Write down the **old cluster's record** when you take the dump",
+      "from the connection `pg_dump` used",
+      "on the URL you would have given `pg_dump`",
+      "written down when the dump was loaded",
+      "comes from the connection that loaded the dump",
+      "Every query of this step and the dump run through the record-bound block",
     ]) {
       expect(section, stale).not.toContain(stale);
     }
@@ -1452,8 +1519,18 @@ describe("the logical restore's target record", () => {
       NOTE_OLD_RECORD,
       NOTE_BLOCK_QUERY,
       NOTE_RECORD_PSQL,
+      NOTE_OLD_PASSWORD_TYPED,
+      NOTE_DUMP_RESTORE,
+      NOTE_IFS,
     ]) {
       expect(note, step).toContain(step);
+    }
+    for (const stale of [
+      "A célfeljegyzés a dump visszatöltésekor készül",
+      "abból a kapcsolatból, amelyet a `pg_dump` használt",
+      "amennyire a visszatöltés URL-je",
+    ]) {
+      expect(note, stale).not.toContain(stale);
     }
     expect(note).not.toContain("a worker URL-jét beírás előtt összeveti vele");
     expect(note).not.toContain("A runbook-lépés psql URL-jét az operátor a futtatás előtt");
@@ -1811,6 +1888,15 @@ describe("the bash the documented blocks run in", () => {
     }
   });
 
+  // A block that stops on its record check exits before its `read`: the stdin the test gives it
+  // must never turn that into a broken pipe, which would fail the test before its assertions.
+  it("runs a block that exits before reading its stdin without a broken pipe, however long the stdin", () => {
+    const run = runGuardedBash("exit 3\n", `${"x".repeat(1 << 20)}\n`);
+
+    expect(run.error).toBeUndefined();
+    expect(run.status).toBe(3);
+  });
+
   it("fails naming the search when no bash is on the PATH", () => {
     const dir = mkdtempSync(join(tmpdir(), "bash-path-"));
     try {
@@ -2118,7 +2204,7 @@ describe("the logical restore's secret updates", () => {
       "A new name on every run of the block, re-runs included",
       WORKER_SESSION_QUERY,
       "returns at least one row",
-      "The operator's own sessions, for this count and for the session query after the start, run on the **check URL**, built from the target record written down when the dump was loaded",
+      "The operator's own sessions, for this count and for the session query after the start, run on the **check URL**, built from the target record chosen in the Neon console before the dump was loaded",
       "never from the URL the worker is given: `postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`",
       "It carries no `application_name`, so psql labels its sessions `psql`, never the run's name.",
       "The block compares the host and the database (the path after the host) of the URL you type with the target record and stops before any secret update on any difference: a worker URL that authenticates on the wrong database would otherwise pass every check below that it alone defines.",
@@ -2136,7 +2222,7 @@ describe("the logical restore's secret updates", () => {
     }
     const note = docText(LEARNING_NOTE);
     expect(note.replace(/\s+/g, " ")).toContain(
-      "A céladatbázist nem a worker URL-je adja: a dump visszatöltésekor az operátor feljegyzi a cél hostját és adatbázisnevét",
+      "A céladatbázist nem a worker URL-je adja: a dump visszatöltése előtt az operátor feljegyzi a cél hostját és adatbázisnevét",
     );
     expect(note).toContain("egyedi `application_name`");
     expect(note).toContain("`ticketarena-worker-<UTC időbélyeg>`");
@@ -2590,18 +2676,22 @@ const RECORD_PSQL_PLACEHOLDERS = {
   host: "<recorded host>",
   database: "<recorded database>",
   role: "<role>",
-  step: "<3, 4 or session>",
+  step: "<dump, restore, 3, 4 or session>",
+  dumpFile: "<dump file>",
 } as const;
 /** TLS that checks the server's certificate and name, not only encryption as `sslmode=require`. */
 const RECORD_PSQL_TLS = "sslmode=verify-full&sslrootcert=system";
 const RECORD_PSQL_URL = `DATABASE_URL="postgresql://$DB_ROLE@$RECORD_HOST/$RECORD_DB?${RECORD_PSQL_TLS}"`;
 const RECORD_PSQL_TLS_PROSE = [
   "psql's URL asks for `sslmode=verify-full&sslrootcert=system`: libpq then checks that the server's certificate is signed by a CA the system trusts and names the recorded host, where `sslmode=require` encrypts but accepts any certificate.",
-  "`sslrootcert=system` needs psql and libpq 16 or newer (`psql --version`); an older libpq takes `system` for a file name, finds no such file and refuses to connect, so the block stops at the probe.",
-  "With an older psql, replace `sslrootcert=system` in the block with the path of the system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL.",
+  "`sslrootcert=system` needs psql, pg_dump, pg_restore and libpq 16 or newer (`psql --version`, `pg_dump --version`, `pg_restore --version`); an older libpq takes `system` for a file name, finds no such file and refuses to connect, so the block stops at the probe.",
+  "With an older one, replace `sslrootcert=system` in the block with the path of the system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL.",
   "The limit: the check proves that the server holds a certificate for the recorded host; that the recorded host is the right one rests on the record's own check against the Neon console.",
 ] as const;
 const DATABASE_PROBE = `psql "$DATABASE_URL" -X -A -t -v ON_ERROR_STOP=1 -c 'SELECT current_database()'`;
+/** The dump and the load, with conservative flags; not verified against Neon. */
+const DUMP_COMMAND = `pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL"`;
+const RESTORE_COMMAND = `pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE"`;
 /** libpq settings an operator's shell could hold that would steer a psql left to inherit them. */
 const MISLEADING_LIBPQ = {
   PGHOST: "runbook-wrong-host.invalid",
@@ -2626,10 +2716,16 @@ function recordPsqlBlock(): string {
 
 function fillRecordPsql(
   block: string,
-  values: { host?: string | null; database?: string | null; role?: string | null; step?: string },
+  values: {
+    host?: string | null;
+    database?: string | null;
+    role?: string | null;
+    step?: string;
+    dumpFile?: string | null;
+  },
 ): string {
   let filled = block;
-  for (const key of ["host", "database", "role", "step"] as const) {
+  for (const key of ["host", "database", "role", "step", "dumpFile"] as const) {
     const value = values[key];
     if (value !== null && value !== undefined) {
       filled = filled.replaceAll(`'${RECORD_PSQL_PLACEHOLDERS[key]}'`, `'${value}'`);
@@ -2646,24 +2742,46 @@ const libpqExports = (env: Readonly<Record<string, string>>) =>
 /**
  * The record-bound block filled with the fixture's record. The fixture's Postgres has no TLS, so
  * the block's TLS settings become `sslmode=disable`; off the compose endpoint the record holds no
- * port, so the fixture's port is appended to the host in the URL the block builds.
+ * port, so the fixture's port is appended to the host in the URL the block builds. The dump file
+ * is named as bash names it, since the block takes only a path starting with `/`.
  */
-function fixtureRecordBlock(fixture: PgTarget, onCompose: boolean, step: string): string {
+function fixtureRecordBlock(
+  fixture: PgTarget,
+  onCompose: boolean,
+  step: string,
+  dumpFile?: string,
+): string {
   const filled = fillRecordPsql(recordPsqlBlock(), {
     host: onCompose ? "localhost" : fixture.host,
     database: fixture.database,
     role: fixture.user,
     step,
+    ...(dumpFile === undefined ? {} : { dumpFile: bashPath(dumpFile) }),
   }).replace(`?${RECORD_PSQL_TLS}`, "?sslmode=disable");
   return onCompose ? filled : filled.replace("@$RECORD_HOST/", `@$RECORD_HOST:${fixture.port}/`);
 }
 
+/**
+ * The tools a step of the record-bound block runs that the host lacks. Probed only off the compose
+ * endpoint: on it the tools run in the container, and the host's are never asked.
+ */
+function missingHostTools(step: string): string[] {
+  const tools = step === "dump" || step === "restore" ? ["psql", `pg_${step}`] : ["psql"];
+  return tools.filter((tool) => spawnSync(tool, ["--version"], { encoding: "utf8" }).status !== 0);
+}
+
 describe("the record-bound psql block", () => {
   const PASSWORD = "s3cret-record";
+  const PASSWORD_ENDING_IN_G = "s3cret-recordG";
+
+  const DUMP_FILE = "/backups/identity.dump";
 
   /**
-   * Runs the block in the guard bash with `psql` stubbed: each call goes to stderr as
-   * `CALL psql <args> env:<exported PG* names>`, and the database probe prints `connected`.
+   * Runs the block in the guard bash with `psql`, `pg_dump` and `pg_restore` stubbed: each call goes
+   * to stderr as `CALL <tool> <args> env:<exported PG* names> pw:<ok or wrong>`, `pw:ok` when the
+   * exported `PGPASSWORD` is the one typed (it is never printed), and the database probe prints
+   * `connected`. The stubs set their own IFS, so `ifs`, which the parent shell sets before the block
+   * as an operator's shell might, steers only the block.
    */
   function runStubbed(
     values: Parameters<typeof fillRecordPsql>[1],
@@ -2672,33 +2790,46 @@ describe("the record-bound psql block", () => {
       failProbe?: boolean;
       fail?: string;
       input?: string;
+      password?: string;
       readonlyPg?: string;
+      ifs?: string;
     } = {},
   ) {
+    const password = options.password ?? PASSWORD;
     const stub = [
       `CONNECTED='${options.connected ?? RECORD_DB}'`,
       `PROBE_RC=${options.failProbe === true ? 2 : 0}`,
       `FAIL='${options.fail ?? ""}'`,
-      'psql() { local pg=""; for n in $(compgen -e); do case "$n" in PG*) pg="$pg $n" ;; esac; done; echo "CALL psql $* env:$pg" >&2; case "$*" in *current_database*) [ "$PROBE_RC" -eq 0 ] && echo "$CONNECTED"; return "$PROBE_RC" ;; esac; case "$*" in *"$FAIL"*) [ -n "$FAIL" ] && return 3 ;; esac; return 0; }',
+      `TYPED='${password}'`,
+      `report() { local pg="" n pw=wrong; for n in $(compgen -e); do case "$n" in PG*) pg="$pg $n" ;; esac; done; [ "\${PGPASSWORD-}" = "$TYPED" ] && pw=ok; echo "CALL $* env:$pg pw:$pw" >&2; }`,
+      `psql() { local IFS=$' \\t\\n'; report psql "$@"; case "$*" in *current_database*) [ "$PROBE_RC" -eq 0 ] && echo "$CONNECTED"; return "$PROBE_RC" ;; esac; case "$*" in *"$FAIL"*) [ -n "$FAIL" ] && return 3 ;; esac; return 0; }`,
+      ...["pg_dump", "pg_restore"].map(
+        (tool) =>
+          `${tool}() { local IFS=$' \\t\\n'; report ${tool} "$@"; echo "UMASK $(umask)" >&2; [ "$FAIL" = ${tool} ] && return 3; return 0; }`,
+      ),
       libpqExports(MISLEADING_LIBPQ),
       options.readonlyPg === undefined ? "" : `readonly ${options.readonlyPg}`,
+      options.ifs === undefined ? "" : `IFS='${options.ifs}'`,
     ].join("\n");
     const script = `${stub}\n${fillRecordPsql(recordPsqlBlock(), {
       host: RECORD_HOST,
       database: RECORD_DB,
       role: "app",
+      dumpFile: DUMP_FILE,
       ...values,
     })}\necho "AFTER rc=$?"\n`;
-    const run = runGuardedBash(script, options.input ?? `${PASSWORD}\n`);
+    const run = runGuardedBash(script, options.input ?? `${password}\n`);
     expect(run.marker, "the block reached a real CLI past its stub").toBe("");
-    const psqlCalls = run.stderr.split("\n").filter((line) => line.startsWith("CALL psql "));
+    const psqlCalls = run.stderr.split("\n").filter((line) => line.startsWith("CALL "));
     return { ...run, psqlCalls };
   }
 
   const recordUrl = `postgresql://app@${RECORD_HOST}/${RECORD_DB}?${RECORD_PSQL_TLS}`;
-  const probeCall = `CALL psql ${recordUrl} -X -A -t -v ON_ERROR_STOP=1 -c SELECT current_database() env: PGPASSWORD`;
+  const probeCall = `CALL psql ${recordUrl} -X -A -t -v ON_ERROR_STOP=1 -c SELECT current_database() env: PGPASSWORD pw:ok`;
   const runbookCall = (file: string) =>
-    `CALL psql ${recordUrl} -X -v ON_ERROR_STOP=1 -f ${file} env: PGPASSWORD`;
+    `CALL psql ${recordUrl} -X -v ON_ERROR_STOP=1 -f ${file} env: PGPASSWORD pw:ok`;
+  const dumpCall = `CALL pg_dump --format=custom --no-owner --no-privileges --file=${DUMP_FILE} --dbname=${recordUrl} env: PGPASSWORD pw:ok`;
+  const restoreCall = `CALL pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname=${recordUrl} -- ${DUMP_FILE} env: PGPASSWORD pw:ok`;
 
   for (const [step, files] of [
     ["3", [RUNBOOK]],
@@ -2718,7 +2849,7 @@ describe("the record-bound psql block", () => {
   it("opens an interactive session on the record's URL after the probe for the operator's checks", () => {
     const run = runStubbed({ step: "session" });
 
-    expect(run.psqlCalls).toEqual([probeCall, `CALL psql ${recordUrl} -X env: PGPASSWORD`]);
+    expect(run.psqlCalls).toEqual([probeCall, `CALL psql ${recordUrl} -X env: PGPASSWORD pw:ok`]);
     expect(run.stdout).toContain("AFTER rc=0");
   });
 
@@ -2748,53 +2879,205 @@ describe("the record-bound psql block", () => {
     expect(run.stderr).toContain("the reset-token runbook failed: stop");
   });
 
-  for (const [why, values, message] of [
-    [
-      "the host left as its placeholder",
-      { host: null, step: "3" },
-      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
-    ],
-    [
-      "the database left as its placeholder",
-      { database: null, step: "3" },
-      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
-    ],
-    [
-      "the role left as its placeholder",
-      { role: null, step: "3" },
-      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
-    ],
-    [
-      "an empty database",
-      { database: "", step: "3" },
-      "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop",
-    ],
+  for (const [mode, tool, call, message] of [
+    ["dump", "pg_dump", () => dumpCall, "pg_dump failed: stop, this dump is not valid"],
+    ["restore", "pg_restore", () => restoreCall, "pg_restore failed: stop"],
+  ] as const) {
+    it(`runs ${tool} on the record's URL, after the database probe, with only PGPASSWORD of libpq's variables (STEP='${mode}')`, () => {
+      const run = runStubbed({ step: mode });
+
+      expect(run.error).toBeUndefined();
+      expect(run.psqlCalls).toEqual([probeCall, call()]);
+      expect(run.stdout).toContain("AFTER rc=0");
+      expect(run.stdout + run.stderr).not.toContain(PASSWORD);
+      expect(run.stdout + run.stderr).not.toContain(MISLEADING_LIBPQ.PGPASSWORD);
+    });
+
+    it(`runs no ${tool} when the probe reaches another database than the record (STEP='${mode}')`, () => {
+      const run = runStubbed({ step: mode }, { connected: "neondb" });
+
+      expect(run.psqlCalls).toEqual([probeCall]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(
+        "psql reached another database than RECORD_DB: stop, nothing was changed",
+      );
+    });
+
+    it(`runs no ${tool} when the probe fails (STEP='${mode}')`, () => {
+      const run = runStubbed({ step: mode }, { failProbe: true });
+
+      expect(run.psqlCalls).toEqual([probeCall]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain("psql could not reach the record: stop, nothing was changed");
+    });
+
+    it(`stops with a non-zero exit when ${tool} fails (STEP='${mode}')`, () => {
+      const run = runStubbed({ step: mode }, { fail: tool });
+
+      expect(run.psqlCalls).toEqual([probeCall, call()]);
+      expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(run.stderr).toContain(message);
+    });
+
+    for (const [why, dumpFile] of [
+      ["left as its placeholder", null],
+      ["empty", ""],
+    ] as const) {
+      it(`runs nothing and reads no password with DUMP_FILE ${why} (STEP='${mode}')`, () => {
+        const run = runStubbed({ step: mode, dumpFile });
+
+        expect(run.psqlCalls).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+        expect(run.stderr).toContain("DUMP_FILE is empty or a placeholder: stop");
+        expect(run.stderr).not.toContain("no password read");
+      });
+    }
+  }
+
+  // pg_restore reads an argument starting with `-` as an option: a later `--dbname=` would take
+  // the load away from the record. Only an absolute path, free of control characters and outside
+  // the checkout the block runs from, reaches pg_dump or pg_restore.
+  const cwdDumpFile = `${bashPath(process.cwd())}/identity.dump`;
+  for (const mode of ["dump", "restore"] as const) {
+    for (const [why, dumpFile, message] of [
+      [
+        "an option to pg_restore",
+        "--dbname=postgresql://other/x",
+        "DUMP_FILE is not an absolute path: stop",
+      ],
+      ["a short option", "-x", "DUMP_FILE is not an absolute path: stop"],
+      ["a relative path", "backups/identity.dump", "DUMP_FILE is not an absolute path: stop"],
+      [
+        "a path holding a newline",
+        "/backups/identity\n--dbname=postgresql://other/x",
+        "DUMP_FILE holds a control character: stop",
+      ],
+      [
+        "a path holding a tab",
+        "/backups/identity\t.dump",
+        "DUMP_FILE holds a control character: stop",
+      ],
+      [
+        "a path under the current directory",
+        cwdDumpFile,
+        "DUMP_FILE is under the current directory, the checkout: stop",
+      ],
+    ] as const) {
+      it(`runs nothing and reads no password with DUMP_FILE ${why} (STEP='${mode}')`, () => {
+        const run = runStubbed({ step: mode, dumpFile });
+
+        expect(run.psqlCalls).toEqual([]);
+        expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+        expect(run.stderr).toContain(message);
+        expect(run.stderr).not.toContain("no password read");
+      });
+    }
+  }
+
+  it("runs pg_dump with umask 077, so the dump it writes is readable by the operator's user alone", () => {
+    const run = runStubbed({ step: "dump" });
+
+    expect(run.psqlCalls).toEqual([probeCall, dumpCall]);
+    expect(run.stderr).toContain("UMASK 0077");
+  });
+
+  it("overwrites no file: dump stops when DUMP_FILE already exists, restore reads it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "record-dump-exists-"));
+    try {
+      const existing = bashPath(join(dir, "identity.dump"));
+      writeFileSync(join(dir, "identity.dump"), "an earlier dump");
+
+      const dump = runStubbed({ step: "dump", dumpFile: existing });
+
+      expect(dump.psqlCalls).toEqual([]);
+      expect(dump.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+      expect(dump.stderr).toContain("DUMP_FILE already exists, and dump overwrites nothing: stop");
+      expect(dump.stderr).not.toContain("no password read");
+      expect(readFileSync(join(dir, "identity.dump"), "utf8")).toBe("an earlier dump");
+
+      const load = runStubbed({ step: "restore", dumpFile: existing });
+
+      expect(load.psqlCalls).toEqual([
+        probeCall,
+        restoreCall.replace(` -- ${DUMP_FILE} `, ` -- ${existing} `),
+      ]);
+      expect(load.stdout).toContain("AFTER rc=0");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("needs no DUMP_FILE for the runbooks and the operator's sessions", () => {
+    const run = runStubbed({ step: "3", dumpFile: null });
+
+    expect(run.psqlCalls).toEqual([probeCall, runbookCall(RUNBOOK)]);
+    expect(run.stdout).toContain("AFTER rc=0");
+  });
+
+  const invalidRecords = [
+    ["the host left as its placeholder", { host: null }, "is empty or a placeholder"],
+    ["the database left as its placeholder", { database: null }, "is empty or a placeholder"],
+    ["the role left as its placeholder", { role: null }, "is empty or a placeholder"],
+    ["an empty database", { database: "" }, "is empty or a placeholder"],
     ...RECORD_BAD_CHARACTERS.flatMap((bad) =>
       (
         [
-          ["host", { host: `new${bad}cluster.example.test`, step: "3" }],
-          ["database", { database: `ticket${bad}arena`, step: "3" }],
-          ["role", { role: `ap${bad}p`, step: "3" }],
+          ["host", { host: `new${bad}cluster.example.test` }],
+          ["database", { database: `ticket${bad}arena` }],
+          ["role", { role: `ap${bad}p` }],
         ] as const
       ).map(
         ([field, values]) =>
           [
             `${JSON.stringify(bad)} in the ${field}`,
             values,
-            "RECORD_HOST, RECORD_DB or DB_ROLE holds a character a URL reads differently: stop",
+            "holds a character a URL reads differently",
           ] as const,
       ),
     ),
-    ["the step left as its placeholder", {}, "STEP is neither 3, 4 nor session: stop"],
-    ["an unknown step", { step: "5" }, "STEP is neither 3, 4 nor session: stop"],
+  ] as const;
+  for (const [why, values, problem] of [
+    ...(["3", "dump", "restore"] as const).flatMap((step) =>
+      invalidRecords.map(
+        ([record, fields, kind]) =>
+          [
+            `${record} (STEP='${step}')`,
+            { ...fields, step },
+            `RECORD_HOST, RECORD_DB or DB_ROLE ${kind}: stop`,
+          ] as const,
+      ),
+    ),
+    [
+      "the step left as its placeholder",
+      {},
+      "STEP is neither dump, restore, 3, 4 nor session: stop",
+    ],
+    ["an unknown step", { step: "5" }, "STEP is neither dump, restore, 3, 4 nor session: stop"],
   ] as const) {
-    it(`runs no psql and reads no password with ${why}`, () => {
+    it(`runs no psql, pg_dump or pg_restore and reads no password with ${why}`, () => {
       const run = runStubbed(values);
 
       expect(run.psqlCalls).toEqual([]);
       expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
-      expect(run.stderr).toContain(message);
+      expect(run.stderr).toContain(problem);
       expect(run.stderr).not.toContain("no password read");
+    });
+  }
+
+  // `compgen -e` lists one name per line; a loop that split that list on the caller's IFS would
+  // clear nothing (and the re-check would find nothing) under an IFS without a newline, and a
+  // password ending in an IFS character could lose it.
+  for (const ifs of ["G", ""]) {
+    it(`clears every inherited PG* variable and keeps the typed password when the parent shell set IFS to ${JSON.stringify(ifs)}`, () => {
+      for (const [step, expected] of [
+        ["3", [probeCall, runbookCall(RUNBOOK)]],
+        ["dump", [probeCall, dumpCall]],
+      ] as const) {
+        const run = runStubbed({ step }, { ifs, password: PASSWORD_ENDING_IN_G });
+
+        expect(run.psqlCalls, step).toEqual(expected);
+        expect(run.stdout, step).toContain("AFTER rc=0");
+      }
     });
   }
 
@@ -2810,6 +3093,14 @@ describe("the record-bound psql block", () => {
       expect(run.stderr).not.toContain("no password read");
     });
   }
+
+  it('still stops on a readonly exported PG* variable when the parent shell set IFS to "G"', () => {
+    const run = runStubbed({ step: "dump" }, { readonlyPg: "PGHOST", ifs: "G" });
+
+    expect(run.psqlCalls).toEqual([]);
+    expect(run.stdout).toMatch(/AFTER rc=[1-9]\d*/);
+    expect(run.stderr).toContain("PGHOST is still exported, so it may be readonly: stop");
+  });
 
   it("says in deployment.md and the learning note why it lists the exported variables again", () => {
     expect(docText(DEPLOYMENT_DOC).replace(/\s+/g, " ")).toContain(
@@ -2837,11 +3128,25 @@ describe("the record-bound psql block", () => {
       PSQL_COMMAND,
       TOKEN_COMMAND,
       SESSION_COMMAND,
+      DUMP_COMMAND,
+      RESTORE_COMMAND,
+      "while IFS= read -r name; do",
+      "IFS= read -rs PGPASSWORD",
     ]) {
       expect(block, line).toContain(line);
     }
-    // The probe comes before every runbook.
-    for (const command of [PSQL_COMMAND, TOKEN_COMMAND, SESSION_COMMAND]) {
+    expect(block).not.toContain("for name in $exported");
+    // The dump is written readable by the operator's user alone.
+    expect(block.indexOf("umask 077")).toBeGreaterThan(-1);
+    expect(block.indexOf("umask 077")).toBeLessThan(block.indexOf(DUMP_COMMAND));
+    // The probe comes before every runbook, the dump and the load.
+    for (const command of [
+      PSQL_COMMAND,
+      TOKEN_COMMAND,
+      SESSION_COMMAND,
+      DUMP_COMMAND,
+      RESTORE_COMMAND,
+    ]) {
       expect(block.indexOf(DATABASE_PROBE)).toBeLessThan(block.indexOf(command));
     }
     for (const doc of DOCS) {
@@ -2851,7 +3156,12 @@ describe("the record-bound psql block", () => {
     const prose = raw.slice(raw.indexOf(RECORD_PSQL_HEADING)).replace(/\s+/g, " ");
     for (const sentence of [
       ...RECORD_PSQL_TLS_PROSE,
+      "These two command lines are conservative and not verified against Neon:",
+      "The block reads the list of `compgen -e` one name per line (`while IFS= read -r name`) and the password with `IFS= read -rs`, so neither the clearing, its re-check nor the password depends on the caller's `IFS`.",
       "A record value or role holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the password.",
+      "`dump` and `restore` stop before they read the password unless `DUMP_FILE` starts with `/`, holds no control character and is not under the current directory, the recovery checkout's root:",
+      "`dump` also stops when `DUMP_FILE` already exists, so it overwrites nothing, and sets `umask 077` before `pg_dump`, so only your user can read the file it writes.",
+      'Delete the dump (`rm -- "$DUMP_FILE"`) once the restore is verified, when the apps run on the new cluster.',
     ]) {
       expect(prose, sentence).toContain(sentence);
     }
@@ -2873,15 +3183,17 @@ describe("the record-bound psql block", () => {
   // endpoint, the port it appends to the host, since the record holds no port). `control` runs,
   // instead of the block, a psql on the same URL with the right password that keeps the inherited
   // variables: it must fail, or the test would prove nothing.
-  function realRun(url: string, step: string, input: string) {
+  function realRun(url: string, step: string, input: string, dumpFile?: string) {
     const fixture = pgTarget(url);
     const onCompose = isComposeEndpoint(fixture.host, fixture.port);
-    if (!(onCompose || localPsqlAvailable())) {
+    const missing = onCompose ? [] : missingHostTools(step);
+    if (missing.length > 0) {
       throw new Error(
-        `TEST_DATABASE_URL (${fixture.host}:${fixture.port}) is not the docker-compose endpoint and there is no psql on PATH`,
+        `TEST_DATABASE_URL (${fixture.host}:${fixture.port}) is not the docker-compose endpoint and ${missing.join(", ")} is not on PATH`,
       );
     }
-    const compose = `docker compose -f '${resolve(repoRoot, "docker-compose.yml").replaceAll("\\", "/")}' exec -T "\${envs[@]}" postgres psql "\${args[@]}"`;
+    const composeExec = `docker compose -f '${resolve(repoRoot, "docker-compose.yml").replaceAll("\\", "/")}' exec -T "\${envs[@]}" postgres`;
+    const compose = `${composeExec} psql "\${args[@]}"`;
     const wrapper = [
       "psql() {",
       '  local envs=() args=() input="" probe="" name',
@@ -2897,18 +3209,31 @@ describe("the record-bound psql block", () => {
       `  elif [ -n "$probe" ]; then ${compose} < /dev/null`,
       `  else ${compose}; fi`,
       "}",
+      // pg_dump writes the file through stdout, pg_restore reads it from stdin: the file stays on
+      // this side of the container, where the block names it.
+      "pg_dump() {",
+      '  local envs=() args=() file="" name arg',
+      '  for name in $(compgen -e); do case "$name" in PG*) envs+=(-e "$name") ;; esac; done',
+      `  for arg in "$@"; do case "$arg" in --file=*) file=\${arg#--file=} ;; *) args+=("$arg") ;; esac; done`,
+      `  ${composeExec} pg_dump "\${args[@]}" > "$file"`,
+      "}",
+      "pg_restore() {",
+      '  local envs=() args=() file="" name arg',
+      '  for name in $(compgen -e); do case "$name" in PG*) envs+=(-e "$name") ;; esac; done',
+      '  for arg in "$@"; do case "$arg" in --) ;; --*) args+=("$arg") ;; *) file=$arg ;; esac; done',
+      `  ${composeExec} pg_restore "\${args[@]}" < "$file"`,
+      "}",
     ].join("\n");
     const host = onCompose ? "localhost" : `${fixture.host}:${fixture.port}`;
     const body =
       step === "control"
         ? `read -rs PGPASSWORD; export PGPASSWORD\npsql "postgresql://${fixture.user}@${host}/${fixture.database}?sslmode=disable" -X -A -t -c 'SELECT current_database()'`
-        : fixtureRecordBlock(fixture, onCompose, step);
+        : fixtureRecordBlock(fixture, onCompose, step, dumpFile);
     const dir = mkdtempSync(join(tmpdir(), "record-psql-"));
     try {
       const scriptPath = join(dir, "block.sh");
       writeFileSync(scriptPath, `${onCompose ? wrapper : ""}\n${body}\n`);
-      return spawnSync(BASH, [scriptPath.replaceAll("\\", "/")], {
-        input,
+      return spawnWithStdin(BASH, [scriptPath.replaceAll("\\", "/")], input, {
         encoding: "utf8",
         cwd: repoRoot,
         env: { ...process.env, ...MISLEADING_LIBPQ, MSYS_NO_PATHCONV: "1" },
@@ -2969,6 +3294,49 @@ describe("the record-bound psql block", () => {
       ]);
     } finally {
       await db.end();
+    }
+  });
+
+  const source = setupTestDatabase();
+  const target = setupEmptyTestDatabase();
+
+  it("dumps the source record's database and loads it into the target record's, through real pg_dump and pg_restore", async () => {
+    const userId = "30000000-0000-4000-8000-000000000029";
+    const sourceDb = new pg.Client({ connectionString: source.url });
+    await sourceDb.connect();
+    try {
+      await sourceDb.query(
+        `INSERT INTO identity.users (id, email, "passwordHash", "createdAt")
+         VALUES ($1, 'dumped@example.com', 'h', now())`,
+        [userId],
+      );
+    } finally {
+      await sourceDb.end();
+    }
+    const dir = mkdtempSync(join(tmpdir(), "record-dump-"));
+    try {
+      const dumpFile = join(dir, "identity.dump");
+
+      const dump = realRun(source.url, "dump", `${pgTarget(source.url).password}\n`, dumpFile);
+      expect(dump.error).toBeUndefined();
+      expect(dump.stderr).toBe("");
+      expect(dump.status).toBe(0);
+
+      const load = realRun(target.url, "restore", `${pgTarget(target.url).password}\n`, dumpFile);
+      expect(load.error).toBeUndefined();
+      expect(load.stderr).toBe("");
+      expect(load.status).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const targetDb = new pg.Client({ connectionString: target.url });
+    await targetDb.connect();
+    try {
+      expect(
+        (await targetDb.query("SELECT email FROM identity.users WHERE id = $1", [userId])).rows,
+      ).toEqual([{ email: "dumped@example.com" }]);
+    } finally {
+      await targetDb.end();
     }
   });
 });

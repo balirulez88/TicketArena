@@ -426,6 +426,15 @@ reaches only deployments made after the change, so the web app is deployed again
    stop a writer: a connection that authenticated before it keeps working, on Neon and through its
    pooler, so the compute is restarted and the sessions are ended too.
 
+   Choose the **old cluster's record** first, in the Neon console: the endpoint host of the
+   production project (the direct host, not its `-pooler` form) and the name of the database the
+   apps use, as the console shows them (not verified), never a host or a name read from a URL you
+   type. Every query of this step but one, and the dump, run through the record-bound block on it
+   ([Running psql on the recorded target](#running-psql-on-the-recorded-target)): `STEP='session'`
+   for the queries, `STEP='dump'` for the dump. The one that does not is 3's check that the old
+   password is refused: it deliberately runs psql on typed URLs, the direct and the `-pooler` one,
+   because it only has to fail.
+
    Before 1, list every role that has a session, as the operator's role:
 
    ```sql
@@ -465,8 +474,8 @@ reaches only deployments made after the change, so the web app is deployed again
 
       Each psql must fail with a password authentication error.
    4. With the **new** password, after the restart, list every role that has a session again
-      (as in [Passing the database password to psql](#passing-the-database-password-to-psql)),
-      with the query above: the same rule applies to its result.
+      (in the record-bound block with `STEP='session'`, the password typed into it), with the query
+      above: the same rule applies to its result.
    5. End every other session of the role:
 
       ```sql
@@ -485,12 +494,10 @@ reaches only deployments made after the change, so the web app is deployed again
    still holds it: find it before going on, with
    `SELECT pid, application_name, client_addr FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`.
    If any of these checks cannot be shown, do not take the dump: stop here and follow **If you
-   stop** below. Write down the **old cluster's record** when you take the dump, from the
-   connection `pg_dump` uses: the host of the URL you give `pg_dump` and what
-   `SELECT current_database();` returns on that same URL, run right before `pg_dump`. Check that the
-   recorded host is the endpoint host of the production project, as the Neon console shows it (not
-   verified); on any difference, stop. **If you stop** checks the URLs it gives back against this
-   record. When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it
+   stop** below. Take the dump with that block, `STEP='dump'` and `DUMP_FILE` set to a path
+   outside the checkout: it runs `pg_dump` on the connection built from the old cluster's record,
+   and only once `SELECT current_database()` returns the recorded database. **If you stop** checks
+   the URLs it gives back against this record. When `pg_dump` finishes, run the count of 6 again: it must still return 0. If it
    does not, run the `pid, application_name, client_addr` query above, treat the dump as invalid
    and repeat step 4 before taking a new one. Then run the deploy-freeze block of step 1 again: it
    must print `no unfinished Deploy run`. If it does not, a Deploy run may have migrated the old
@@ -561,8 +568,8 @@ of digits, and it stops on a second `?`: `sslmode=disable`, `allow` or `prefer` 
 connect without TLS. A record value holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace
 stops the block too, before it reads the URL: inside a URL such a value would end the host or the
 database early, or name a port or a second host.
-Toward the new cluster the record is the target record written down when the dump was loaded; from
-**If you stop**, the old cluster's record.
+Toward the new cluster the record is the target record chosen in the Neon console before the dump
+was loaded; from **If you stop**, the old cluster's record.
 
 Before the first run of step 1, run the deploy-freeze block of step 1 of "Take the apps off" once
 more: go on only when it prints `no unfinished Deploy run`. Otherwise stop before any app is given a
@@ -578,8 +585,8 @@ URL, and do what the block printed.
    worker's `pg` driver sends the URL's `application_name` to Postgres as the session's own
    (`packages/db/src/logical-restore-runbook.test.ts` shows it through the worker's own client on a
    local Postgres). The operator's own sessions, for this count and for the session query after
-   the start, run on the **check URL**, built from the target record written down when the
-   dump was loaded ([database docs](../database/index.md#identity-schema), step 2 of the logical
+   the start, run on the **check URL**, built from the target record chosen in the Neon console
+   before the dump was loaded ([database docs](../database/index.md#identity-schema), step 2 of the logical
    restore), never from the URL the worker is given:
    `postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`, password-free, with
    the password in `PGPASSWORD` ([Passing the database password to psql](#passing-the-database-password-to-psql)),
@@ -717,8 +724,8 @@ URL, and do what the block printed.
      and whether or not the count before the start was 0. No row means the check fails, even when
      the log and `/health` checks pass. The query also returns no row when the check URL reaches
      another database than the recorded one, even one where the worker's session carries this
-     run's name: `current_database()` must equal the recorded name, which comes from the
-     connection that loaded the dump, not from the worker's URL. The host is checked by building the check URL from the
+     run's name: `current_database()` must equal the recorded name, which is the target record's,
+     chosen in the Neon console, not taken from the worker's URL. The host is checked by building the check URL from the
      record and by the block's own comparison of the worker's URL with it; `inet_server_addr()` is not
      compared: behind Neon's proxy it is expected to return the compute's internal address, which
      the record does not hold (not verified).
@@ -899,11 +906,9 @@ the old cluster") is about the new cluster and does not apply when step 1 is run
 `fix and re-run this block with the old cluster's URL`. Steps 2 and 3 print only
 `fix and re-run this step`: here that means with the old cluster's URL; none of them sends you to
 the new cluster.
-On this path the target record is the **old cluster's record**, written down at the dump in step 4
-of "Take the apps off" from the connection `pg_dump` used and checked against the production
-project's endpoint host in the Neon console, never one built from a URL you type here. If you stop
-before the dump was taken, write it down the same way now, on the URL you would have given
-`pg_dump`, before running any block. Each block below takes it as `RECORD_HOST` and `RECORD_DB`,
+On this path the target record is the **old cluster's record**, chosen in the Neon console at the
+start of step 4 of "Take the apps off" and the one the dump was taken on, never one built from a URL
+you type here. If you stop before step 4, choose it the same way now, before running any block. Each block below takes it as `RECORD_HOST` and `RECORD_DB`,
 and the check URL of step 1 is built from it.
 
 - the worker, if it was stopped: as in step 1 of "Bring them back" (the same `read -rs WORKER_URL`
@@ -963,10 +968,10 @@ on `--force`.
   Postgres is not verified (the worker's client sends it, as shown on a local Postgres); if it does
   not, the query finds no row and the check fails, so it can stop a restore but not pass a wrong one.
   The name stays in the worker's `DATABASE_URL` secret after the restore; it is only a label.
-- The target record is only as good as the URL the restore step loaded the dump through: every
-  later comparison is made against it, and it is itself checked only against the endpoint host the
-  Neon console shows for the project or branch created for this restore (not verified), which
-  covers the host, not the database name.
+- The records are only as good as the operator's reading of the Neon console: every later
+  comparison is made against them, and the record-bound block proves that each connection reaches
+  a server holding a certificate for the recorded host and a database of the recorded name, not
+  that the record names the right project or branch (not verified).
 - Past the point of no return there is no way back to the old cluster: a step that cannot be fixed
   leaves the apps it has not brought back off, on the new cluster, until it is. Its results are
   kept, not undone.
@@ -984,35 +989,56 @@ psql "$DATABASE_URL" -X -c 'SELECT 1'
 unset PGPASSWORD
 ```
 
-On the logical restore's target, the runbooks and the operator's checks do this inside the block
-below, which also fixes where psql connects.
+On a logical restore, the dump, the load, the runbooks and the operator's checks do this inside the
+block below, which also fixes where they connect.
 
 #### Running psql on the recorded target
 
-The logical restore's runbooks (step 3 and step 4 of the
-[database docs](../database/index.md#identity-schema)), their checks and the operator's sessions of
-step 1 of "Bring them back" run psql only through this block, never on a typed URL. libpq takes a
+The logical restore's dump (step 4 of "Take the apps off", on the old cluster's record), its load,
+its runbooks (steps 2 to 4 of the [database docs](../database/index.md#identity-schema)), their
+checks, the session queries of step 4 and the operator's sessions of step 1 of "Bring them back" run
+only through this block, never on a typed URL; the same holds for `pg_dump` and `pg_restore`. libpq takes a
 connection setting from the URL first and, where the URL leaves one out, from a `PG*` variable
 (`PGPORT`, `PGHOSTADDR`, `PGSERVICE`, `PGOPTIONS`, …), and a query parameter of a typed URL can
-override its host and database. So the block builds psql's URL from the target record alone,
+override its host and database. So the block builds the URL from the record alone,
 `postgresql://<role>@<recorded host>/<recorded database>?sslmode=verify-full&sslrootcert=system`, drops every exported
 `PG*` variable of the shell before it reads the password into `PGPASSWORD`, stops if `compgen -e`
 still lists a `PG*` name afterwards (`unset` cannot drop a readonly variable, and its failure does
 not stop the block), and asks psql for
-`SELECT current_database()` first: it runs a runbook or opens the session only when that returns the
-recorded database, and stops on any difference or failure. psql's URL asks for
+`SELECT current_database()` first: it runs anything else only when that returns the recorded
+database, and stops on any difference or failure. The block reads the list of `compgen -e` one name
+per line (`while IFS= read -r name`) and the password with `IFS= read -rs`, so neither the clearing,
+its re-check nor the password depends on the caller's `IFS`. psql's URL asks for
 `sslmode=verify-full&sslrootcert=system`: libpq then checks that the server's certificate is signed
 by a CA the system trusts and names the recorded host, where `sslmode=require` encrypts but accepts
-any certificate. `sslrootcert=system` needs psql and libpq 16 or newer (`psql --version`); an older
-libpq takes `system` for a file name, finds no such file and refuses to connect, so the block stops
-at the probe. With an older psql, replace `sslrootcert=system` in the block with the path of the
+any certificate. `sslrootcert=system` needs psql, pg_dump, pg_restore and libpq 16 or newer
+(`psql --version`, `pg_dump --version`, `pg_restore --version`); an older libpq takes `system` for a
+file name, finds no such file and refuses to connect, so the block stops at the probe. With an older
+one, replace `sslrootcert=system` in the block with the path of the
 system's CA bundle, keeping `sslmode=verify-full`: `sslrootcert=/etc/ssl/certs/ca-certificates.crt`
 on Debian and Ubuntu, `sslrootcert=/etc/pki/tls/certs/ca-bundle.crt` on Fedora and RHEL. The limit:
 the check proves that the server holds a certificate for the recorded host; that the recorded host
 is the right one rests on the record's own check against the Neon console. Set at its top the record, as the
-bring-back blocks take it, the role you connect as, and `STEP`: `3` runs the logical-restore
-runbook, `4` the reset-token runbook and then the session runbook, stopping at the first that fails,
-and `session` opens an interactive psql for the checks of 3 and 4 and the session counts of step 1.
+bring-back blocks take it, the role you connect as, `STEP` and, for the dump and the load,
+`DUMP_FILE`: `dump` writes the dump to `DUMP_FILE`, `restore` loads it from there, `3` runs the
+logical-restore runbook, `4` the reset-token runbook and then the session runbook, stopping at the
+first that fails, and `session` opens an interactive psql for the queries of step 4, the checks of 3
+and 4 and the session counts of step 1. `dump` runs
+`pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL"`
+and `restore` runs
+`pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE"`,
+each with the password in `PGPASSWORD`, never in argv. These two command lines are conservative and
+not verified against Neon: `--no-owner` and `--no-privileges` leave out the old cluster's owners and
+grants, which the new one need not have, and `--single-transaction` with `--exit-on-error` makes a
+load that fails leave nothing behind. `DUMP_FILE` is an absolute path outside the checkout: the dump
+holds every row, password hashes included. Only `dump` and `restore` read it. `dump` and `restore`
+stop before they read the password unless `DUMP_FILE` starts with `/`, holds no control character
+and is not under the current directory, the recovery checkout's root: a value starting with `-`
+would reach pg_restore as an option, where a later `--dbname=` would take the load away from the
+record, and the `--` before `"$DUMP_FILE"` ends pg_restore's options as well. `dump`
+also stops when `DUMP_FILE` already exists, so it overwrites nothing, and sets `umask 077` before
+`pg_dump`, so only your user can read the file it writes. Delete the dump (`rm -- "$DUMP_FILE"`)
+once the restore is verified, when the apps run on the new cluster.
 A placeholder left in or an empty value stops it before it reads the password. A record value or role
 holding `?`, `/`, `@`, `#`, `,`, `:`, `&`, `%` or whitespace stops it too, before it reads the
 password. Run it from the
@@ -1024,7 +1050,8 @@ password nor the dropped variables leave it.
   RECORD_HOST='<recorded host>'
   RECORD_DB='<recorded database>'
   DB_ROLE='<role>'
-  STEP='<3, 4 or session>'
+  STEP='<dump, restore, 3, 4 or session>'
+  DUMP_FILE='<dump file>'
   for value in "$RECORD_HOST" "$RECORD_DB" "$DB_ROLE"; do
     case "$value" in
       ''|*'<'*|*'>'*) echo "RECORD_HOST, RECORD_DB or DB_ROLE is empty or a placeholder: stop" >&2; exit 1 ;;
@@ -1033,18 +1060,31 @@ password nor the dropped variables leave it.
     esac
   done
   case "$STEP" in
+    dump|restore)
+      case "$DUMP_FILE" in
+        ''|*'<'*|*'>'*) echo "DUMP_FILE is empty or a placeholder: stop" >&2; exit 1 ;;
+        *[[:cntrl:]]*) echo "DUMP_FILE holds a control character: stop" >&2; exit 1 ;;
+        /*) ;;
+        *) echo "DUMP_FILE is not an absolute path: stop" >&2; exit 1 ;;
+      esac
+      case "$DUMP_FILE" in
+        "$PWD"/*) echo "DUMP_FILE is under the current directory, the checkout: stop" >&2; exit 1 ;;
+      esac
+      if [ "$STEP" = dump ] && { [ -e "$DUMP_FILE" ] || [ -L "$DUMP_FILE" ]; }; then
+        echo "DUMP_FILE already exists, and dump overwrites nothing: stop" >&2; exit 1
+      fi ;;
     3|4|session) ;;
-    *) echo "STEP is neither 3, 4 nor session: stop" >&2; exit 1 ;;
+    *) echo "STEP is neither dump, restore, 3, 4 nor session: stop" >&2; exit 1 ;;
   esac
   exported=$(compgen -e) || { echo "cannot list the exported variables: stop" >&2; exit 1; }
-  for name in $exported; do
+  while IFS= read -r name; do
     case "$name" in PG*) unset "$name" ;; esac
-  done
+  done <<< "$exported"
   exported=$(compgen -e) || { echo "cannot list the exported variables: stop" >&2; exit 1; }
-  for name in $exported; do
+  while IFS= read -r name; do
     case "$name" in PG*) echo "$name is still exported, so it may be readonly: stop" >&2; exit 1 ;; esac
-  done
-  read -rs PGPASSWORD && [ -n "$PGPASSWORD" ] || { echo "no password read: stop" >&2; exit 1; }
+  done <<< "$exported"
+  IFS= read -rs PGPASSWORD && [ -n "$PGPASSWORD" ] || { echo "no password read: stop" >&2; exit 1; }
   export PGPASSWORD
   DATABASE_URL="postgresql://$DB_ROLE@$RECORD_HOST/$RECORD_DB?sslmode=verify-full&sslrootcert=system"
   connected=$(psql "$DATABASE_URL" -X -A -t -v ON_ERROR_STOP=1 -c 'SELECT current_database()') ||
@@ -1053,6 +1093,13 @@ password nor the dropped variables leave it.
     echo "psql reached another database than RECORD_DB: stop, nothing was changed" >&2; exit 1
   fi
   case "$STEP" in
+    dump)
+      umask 077
+      pg_dump --format=custom --no-owner --no-privileges --file="$DUMP_FILE" --dbname="$DATABASE_URL" ||
+        { echo "pg_dump failed: stop, this dump is not valid" >&2; exit 1; } ;;
+    restore)
+      pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$DATABASE_URL" -- "$DUMP_FILE" ||
+        { echo "pg_restore failed: stop" >&2; exit 1; } ;;
     3)
       psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f packages/db/prisma/runbooks/logical-restore-reset-requests.sql ||
         { echo "the logical-restore runbook failed: stop" >&2; exit 1; } ;;
@@ -1073,5 +1120,10 @@ URL holds nothing else and no `PG*` variable is left to override it, while `inet
 not compared, for the reason given in step 1 of "Bring them back". The block's tests run it with
 `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGSERVICE`, `PGOPTIONS` and a wrong
 `PGPASSWORD` exported in the parent shell, through real psql on a local Postgres, and it still
-reaches the recorded database (`the record-bound psql block`,
-`packages/db/src/logical-restore-runbook.test.ts`).
+reaches the recorded database, and run `dump` and then `restore` through real `pg_dump` and
+`pg_restore` from one fixture database into an empty one (`the record-bound psql block`,
+`packages/db/src/logical-restore-runbook.test.ts`). The tests also run it with stubbed tools under a
+parent `IFS` of `G` and of the empty string. They run `dump` and `restore` with a
+`DUMP_FILE` of `--dbname=postgresql://other/x`, of `-x`, relative, holding a newline or a tab, or under
+the current directory, and `dump` with one that exists: each stops before psql, pg_dump or pg_restore
+runs, and the stubbed pg_dump sees `umask` 0077.

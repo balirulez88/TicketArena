@@ -162,14 +162,17 @@ Identity's own code reads and writes the `identity` schema, in the web app and i
        `DATABASE_URL`, and every app writer proven stopped: each app role's password rotated, the Neon compute restarted so that no client that
        authenticated before stays connected, directly or through the pooler, the old password refused on
        the direct and the pooled endpoint, and no other session of it left; without that proof no dump is taken).
-    2. **Load the dump into the new cluster** with `pg_restore`, on a password-free URL of the
-       database created for this restore (the password in `PGPASSWORD`). Write down the **target
-       record** when the dump is loaded, from the connection that loaded it: the host of the URL
-       you give `pg_restore` and what `SELECT current_database();` returns on that same URL, run
-       right after the load. Check that the recorded host is the endpoint host of the Neon project
-       or branch you created for this restore, as the Neon console shows it where you created it
-       (not verified); on any difference, stop. The worker's session check after its start and the
-       checks of the URLs the apps are given are built from this record, never from those URLs.
+    2. **Load the dump into the new cluster** with `pg_restore`, into the database created for this
+       restore. Choose the **target record** in the Neon console before the load: the endpoint host
+       of the Neon project or branch you created for this restore and the name of the database you
+       created there, as the console shows them (not verified), never a host or a name read from a
+       URL you type. Load the dump only through the record-bound block
+       ([Running psql on the recorded target](../operations/deployment.md#running-psql-on-the-recorded-target))
+       with `STEP='restore'`: it builds the connection from the record, drops every inherited `PG*`
+       variable and runs `pg_restore` only once `SELECT current_database()` returns the recorded
+       database. The dump itself was taken the same way, on the old cluster's record. The worker's
+       session check after its start and the checks of the URLs the apps are given are built from
+       this record, never from those URLs.
     3. **Run the logical-restore runbook**
        [`packages/db/prisma/runbooks/logical-restore-reset-requests.sql`](../../packages/db/prisma/runbooks/logical-restore-reset-requests.sql)
        with psql set to stop at the first error. Run it with the record-bound psql block
